@@ -1,0 +1,47 @@
+{
+  "name": "@polymarket/bot",
+  "version": "0.1.0",
+  "description": "Polymarket LP bot — liquidity rewards farming with fixed-ratio spread",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "prestart": "npm run db:migrate",
+    "start": "exec tsx src/main.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:coverage": "vitest run --coverage",
+    "lint": "eslint",
+    "lint:fix": "eslint --fix",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
+    "export-db": "tsx src/scripts/export-db.ts"
+  },
+  "dependencies": {
+    "@polymarket/shared": "*",
+    "dotenv": "^16.4.0",
+    "drizzle-kit": "^0.30.0",
+    "drizzle-orm": "^0.38.0",
+    "eventemitter3": "^5.0.1",
+    "pino": "^9.6.0",
+    "postgres": "^3.4.5",
+    "tsx": "^4.19.0",
+    "viem": "^2.46.3",
+    "ws": "^8.19.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.18.1",
+    "eslint": "^9.0.0",
+    "jiti": "^2.4.0",
+    "prettier": "^3.4.0",
+    "typescript": "^5.7.0",
+    "typescript-eslint": "^8.0.0",
+    "vitest": "^3.0.0"
+  }
+}

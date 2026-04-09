@@ -1,0 +1,343 @@
+import { env } from "./env";
+import { config } from "./config";
+import { bus } from "./core/event-bus";
+import { createStateStore } from "./core/state";
+import { reconcile } from "./core/reconciler";
+import { createLogAdapter } from "./adapters/log";
+import { createWsClobMarketAdapter, createWsClobUserAdapter } from "./adapters/ws-clob";
+import { createHttpClobAdapter } from "./adapters/http-clob";
+import { createChainAdapter } from "./adapters/chain";
+import { createDbAdapter } from "./adapters/db";
+import { createEventLogger } from "./core/event-logger";
+import { createHttpRewardsAdapter } from "./adapters/http-rewards";
+import {
+  createTickEngine,
+  createDataFeedEngine,
+  createLpSpreadEngine,
+  createOrderManagerEngine,
+  createCircuitBreakerEngine,
+  createFillHandlerEngine,
+  createSnapshotEngine,
+  createRewardScannerEngine,
+  createEventScheduleEngine,
+  createRewardTrackerEngine,
+} from "./engines";
+
+import type { Engine } from "./engines";
+
+/**
+ * Bootstrap the Polymarket LP Bot.
+ *
+ * Startup sequence:
+ * 1. Create adapters (chain, CLOB HTTP, rewards API, DB)
+ * 2. Reconcile state from chain + CLOB API + DB
+ * 3. Start event logger (before engines — no events missed)
+ * 4. Wire state store (reducer + event bus) with reconciled state
+ * 5. Create WS adapters
+ * 6. Create and start engines (reward scanner first, tick engine last)
+ * 7. Graceful shutdown: cancel all orders, stop engines, close DB
+ *
+ * Key differences from MM bot:
+ *  - No A-S spread engine (replaced by lp-spread-engine)
+ *  - No merge engine (we want to stay flat; merges are optional)
+ *  - New: reward-scanner-engine, event-schedule-engine, reward-tracker-engine
+ *  - Market configs are populated dynamically by the reward scanner,
+ *    not hardcoded at startup.
+ */
+async function main(): Promise<void> {
+  const log = createLogAdapter({ level: env.LOG_LEVEL, nodeEnv: env.NODE_ENV });
+
+  log.info({ tickIntervalMs: config.tickIntervalMs }, "Starting Polymarket LP Bot");
+
+  // ── Shutdown handler — registered immediately so Ctrl+C is caught at any
+  // point during startup, not just after all engines have started.
+  // `clobAdapter` and `engines` are captured by reference and populated below.
+  let clobAdapterRef: Awaited<ReturnType<typeof createHttpClobAdapter>> | undefined;
+  let enginesRef: ReadonlyArray<{ stop(): Promise<void> }> = [];
+  let eventLoggerRef: { destroy(): void } | undefined;
+  let storeRef: { destroy(): void } | undefined;
+  let dbRef: { close(): Promise<void> } | undefined;
+  let shuttingDown = false;
+
+  const shutdown = async (signal: string): Promise<void> => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+
+    log.info({ signal }, "Shutting down...");
+
+    if (clobAdapterRef !== undefined) {
+      try {
+        log.info({}, "Cancelling all open orders on exchange...");
+        const result = await clobAdapterRef.cancelAll();
+        if (result.failed.length === 0) {
+          log.info({}, "All open orders cancelled");
+        } else {
+          log.warn({ failed: result.failed }, `${result.failed.length} order(s) failed to cancel`);
+        }
+      } catch (err: unknown) {
+        log.error({ err: err instanceof Error ? err.message : String(err) }, "Failed to cancel orders");
+      }
+    }
+
+    for (const engine of [...enginesRef].reverse()) {
+      await engine.stop();
+    }
+
+    eventLoggerRef?.destroy();
+    storeRef?.destroy();
+    await dbRef?.close();
+
+    log.info({}, "LP Bot shutdown complete. Goodbye.");
+    await log.flush();
+    process.exit(0);
+  };
+
+  process.on("SIGINT",  () => { if (!shuttingDown) void shutdown("SIGINT");  });
+  process.on("SIGTERM", () => { if (!shuttingDown) void shutdown("SIGTERM"); });
+  process.on("uncaughtException",  (err)    => { log.error({ err }, "Uncaught exception");  void shutdown("uncaughtException");  });
+  process.on("unhandledRejection", (reason) => { log.error({ reason }, "Unhandled rejection"); void shutdown("unhandledRejection"); });
+
+  // ── 1. Create Adapters ──────────────────────────────────────────────
+  const chainAdapter = createChainAdapter({
+    env,
+    chainConfig: config.chain,
+  });
+  const l1Headers = await chainAdapter.signL1Headers(0);
+  const clobAdapter = await createHttpClobAdapter({
+    apiConfig: config.api,
+    l1Headers,
+    signatureType: chainAdapter.signatureType,
+    proxyAddress: env.PROXY_WALLET_ADDRESS,
+    log: log.child("clob"),
+  });
+  clobAdapterRef = clobAdapter;
+
+  const rewardsAdapter = createHttpRewardsAdapter({
+    apiConfig: config.api,
+    clobAdapter,
+    capitalPerMarket: config.orderSizing.totalCapital / config.rewardScanner.maxActiveMarkets,
+    minRatePerDay: config.rewardScanner.minRatePerDay,
+    allowedTagSlugs: config.rewardScanner.allowedTagSlugs,
+    skipMarketsStartingWithinMs:
+      config.rewardScanner.skipMarketsStartingWithinHours !== undefined
+        ? config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000
+        : undefined,
+    minRewardsMaxSpread: config.rewardScanner.minRewardsMaxSpread,
+    maxExpectedSvRatio: config.rewardScanner.maxExpectedSvRatio,
+    minCompetitiveness: config.rewardScanner.minCompetitiveness,
+    bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
+    log: log.child("rewards"),
+  });
+
+  const db = createDbAdapter(env.DATABASE_URL);
+  dbRef = db;
+
+  // ── 1b. Startup prerequisite checks (live mode only) ──────────────
+  // Fail fast before touching any state if the wallet isn't ready.
+
+  // ── MATIC balance ──
+  // Orders are signed off-chain (EIP-712) but on-chain merges (merge positions
+  // after a dump) require gas. 0.05 MATIC covers hundreds of merge txs on Polygon
+  // at typical gas prices. Below 0.005 MATIC we can't reliably sign anything.
+  const MATIC_WARN  = 0.1; // log.warn + continue
+  const MATIC_ERROR = 1.0; // throw — refuse to start
+  const maticBalance = await chainAdapter.getNativeBalance();
+  if (maticBalance < MATIC_ERROR) {
+    throw new Error(
+      `Insufficient MATIC for gas: ${maticBalance.toFixed(4)} MATIC in wallet ${chainAdapter.address}. ` +
+      `Minimum required: ${MATIC_ERROR} MATIC. Top up the wallet before starting.`,
+    );
+  }
+  if (maticBalance < MATIC_WARN) {
+    log.warn(
+      { maticBalance: maticBalance.toFixed(6), wallet: chainAdapter.address, threshold: MATIC_WARN },
+      "Low MATIC balance — consider topping up to avoid running out of gas mid-session",
+    );
+  } else {
+    log.info({ maticBalance: maticBalance.toFixed(4) }, "MATIC balance OK");
+  }
+
+  // Log signing mode so it's clear from the logs whether orders will appear in the UI
+  if (env.PROXY_WALLET_ADDRESS !== undefined) {
+    log.info(
+      { eoaAddress: chainAdapter.address, proxyAddress: env.PROXY_WALLET_ADDRESS },
+      "Signing mode: POLY_PROXY — orders visible in Polymarket web UI",
+    );
+  } else {
+    log.info(
+      { eoaAddress: chainAdapter.address },
+      "Signing mode: EOA — set PROXY_WALLET_ADDRESS in .env to enable web UI visibility",
+    );
+  }
+
+  // ── USDC approval ──
+  // The CTF Exchange and NegRisk CTF Exchange must be approved to spend
+  // USDC on our behalf. Check and auto-approve (once, with maxUint256) if needed.
+  const { ctfApproved, negRiskApproved } = await chainAdapter.ensureUsdcApproved(
+    config.orderSizing.totalCapital,
+  );
+  if (ctfApproved || negRiskApproved) {
+    // EOA mode only — proxy mode never sends approval txs.
+    log.info(
+      { ctfApproved, negRiskApproved },
+      "USDC approval sent — waiting for on-chain confirmation before proceeding",
+    );
+  } else {
+    log.info(
+      { proxyMode: env.PROXY_WALLET_ADDRESS !== undefined },
+      "USDC approvals already in place",
+    );
+  }
+
+  // ── 2. Reconcile State ─────────────────────────────────────────────
+  // Note: on first run, marketConfigs will be empty — the reward scanner
+  // will populate them after starting. Reconcile handles this gracefully.
+  const { state: reconciledState } = await reconcile({
+    clob: clobAdapter,
+    chain: chainAdapter,
+    db,
+    log: log.child("reconciler"),
+    maxActiveMarkets: config.rewardScanner.maxActiveMarkets,
+  });
+
+  // ── 3. Start Event Logger ──────────────────────────────────────────
+  const eventLogger = createEventLogger({
+    db,
+    bus,
+    log: log.child("event-logger"),
+  });
+  eventLoggerRef = eventLogger;
+
+  // ── 4. Wire State Store ────────────────────────────────────────────
+  const store = createStateStore(bus, config, reconciledState);
+  storeRef = store;
+
+  // ── 5. Create WS Adapters ──────────────────────────────────────────
+  const marketWs = createWsClobMarketAdapter({
+    apiConfig: config.api,
+    log: log.child("market-ws"),
+  });
+  const userWs = createWsClobUserAdapter({
+    apiConfig: config.api,
+    log: log.child("user-ws"),
+  });
+
+  // ── 6. Create & Start Engines ──────────────────────────────────────
+  // Order matters:
+  //   data-feed → fill-handler → snapshot → circuit-breaker →
+  //   reward-scanner → event-schedule → lp-spread → order-manager →
+  //   reward-tracker → tick (last)
+  //
+  // reward-scanner is before event-schedule so markets are populated
+  // before the scheduler checks their event times.
+  //
+  // lp-spread is before order-manager so spread events are emitted
+  // before the manager tries to place orders.
+
+  const userWsAuth = {
+    credentials: clobAdapter.credentials,
+    markets: Object.keys(store.getState().markets),
+  };
+
+  const dataFeedEngine = createDataFeedEngine({
+    bus,
+    store,
+    wsAdapter: marketWs,
+    log: log.child("data-feed"),
+  });
+
+  const engines: ReadonlyArray<Engine> = [
+    dataFeedEngine,
+    createFillHandlerEngine({
+      bus,
+      store,
+      wsAdapter: userWs,
+      clobAdapter,
+      chainAdapter,
+      auth: userWsAuth,
+      log: log.child("fill-handler"),
+    }),
+    createSnapshotEngine({
+      bus,
+      store,
+      db,
+      log: log.child("snapshot"),
+    }),
+    createCircuitBreakerEngine({
+      bus,
+      store,
+      config,
+      log: log.child("circuit-breaker"),
+    }),
+    createRewardScannerEngine({
+      bus,
+      store,
+      config,
+      rewardsAdapter,
+      db,
+      log: log.child("reward-scanner"),
+    }),
+    createEventScheduleEngine({
+      bus,
+      store,
+      config,
+      log: log.child("event-schedule"),
+    }),
+    createLpSpreadEngine({
+      bus,
+      store,
+      config,
+      log: log.child("lp-spread"),
+    }),
+    createOrderManagerEngine({
+      bus,
+      store,
+      config,
+      clobAdapter,
+      chainAdapter,
+      getBook: (marketId) => dataFeedEngine.getBook(marketId),
+      log: log.child("order-manager"),
+    }),
+    createRewardTrackerEngine({
+      bus,
+      store,
+      config,
+      rewardsAdapter,
+      clobAdapter,
+      db,
+      log: log.child("reward-tracker"),
+    }),
+    createTickEngine({
+      bus,
+      store,
+      config,
+      db,
+      log: log.child("tick"),
+    }),
+  ];
+  enginesRef = engines;
+
+  for (const engine of engines) {
+    await engine.start();
+  }
+
+  // All engines are listening — run onReady hooks (e.g. spread startup sweep)
+  for (const engine of engines) {
+    engine.onReady?.();
+  }
+
+  log.info(
+    {
+      activeMarkets: Object.keys(store.getState().markets).length,
+      maxMarkets: config.rewardScanner.maxActiveMarkets,
+      liveMode: config.eventSchedule.enableLiveMode,
+    },
+    "LP Bot is running",
+  );
+}
+
+main().catch((err: unknown) => {
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error(`\n[FATAL] LP Bot failed to start: ${msg}\n`);
+  process.exit(1);
+});

@@ -1,0 +1,10 @@
+{
+  "name": "@polymarket/shared",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    "./schema": "./src/schema.ts",
+    "./domain": "./src/domain.ts",
+    "./constants": "./src/constants.ts"
+  }
+}
