@@ -79,10 +79,6 @@ const tables = [
   { name: "circuit_tripped_events", orderBy: "id" },
   { name: "circuit_reset_events", orderBy: "id" },
 
-  // ── Event schedule ───────────────────────────────────────────
-  { name: "schedule_pre_game_exit_events", orderBy: "id" },
-  { name: "schedule_event_started_events", orderBy: "id" },
-
   // ── Market data ──────────────────────────────────────────────
   { name: "midpoint_events", orderBy: "id" },
 
@@ -125,8 +121,6 @@ async function main(): Promise<void> {
   const dumps = result["lp_dump_completed_events"] ?? [];
   const phaseChanges = result["market_phase_log"] ?? [];
   const rewardFetches = result["reward_earnings_fetched_events"] ?? [];
-  const preGameExits = result["schedule_pre_game_exit_events"] ?? [];
-
   console.log("\n── Summary ──");
   console.log(`  Midpoint updates:     ${String(midpoints.length)}`);
   console.log(`  LP spreads calc'd:    ${String(lpSpreads.length)}`);
@@ -138,7 +132,6 @@ async function main(): Promise<void> {
   console.log(`  Scanner runs:         ${String(scannerRuns.length)}`);
   console.log(`  Phase transitions:    ${String(phaseChanges.length)}`);
   console.log(`  Reward fetches:       ${String(rewardFetches.length)}`);
-  console.log(`  Pre-game exits:       ${String(preGameExits.length)}`);
 
   // ── Write JSON ───────────────────────────────────────────────
 

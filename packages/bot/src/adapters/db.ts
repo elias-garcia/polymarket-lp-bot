@@ -22,8 +22,6 @@ import type {
   TickSpreadEvent,
   TickRiskEvent,
   RewardEarningsFetchedEvent,
-  PreGameExitEvent,
-  EventStartedEvent,
 } from "../domain/events";
 
 export type Database = ReturnType<typeof drizzle<typeof schema>>;
@@ -31,12 +29,10 @@ export type Database = ReturnType<typeof drizzle<typeof schema>>;
 // ─── Internal validators ──────────────────────────────────────────
 
 // Validates a DB status string into the MarketPhase union without a cast.
-// Unknown values (e.g. from a future migration on an older binary) fall back to ELIGIBLE.
+// Unknown values (e.g. from a previous schema) fall back to ELIGIBLE.
 const marketPhaseSchema = z.enum([
   "ELIGIBLE",
   "ACTIVE",
-  "PRE_GAME_EXIT",
-  "LIVE",
   "DISABLED",
 ]);
 
@@ -149,9 +145,6 @@ export type DbAdapter = {
     capitalDeployed: number;
     efficiency: number;
   }): Promise<void>;
-  insertSchedulePreGameExitEvent(event: PreGameExitEvent): Promise<void>;
-  insertScheduleEventStartedEvent(event: EventStartedEvent): Promise<void>;
-
   /**
    * Insert one batch of scanner candidates.
    * All rows share the same scannedAt timestamp (the batch grouping key).
@@ -170,6 +163,10 @@ export type DbAdapter = {
       eventStartTime?: string | null;
       minOrderSize?: number | null;
       volume24h?: number;
+      depthBidUsdc?: number;
+      depthAskUsdc?: number;
+      fillRisk?: number;
+      compositeScore?: number;
     }>,
     scannedAt: Date,
   ): Promise<void>;
@@ -210,7 +207,11 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           maxPosition: row.maxPosition,
           eventStartTime: row.eventStartTime ?? null,
           makerFeeRate: row.makerFeeRate ?? 0,
-          volume24h: 0, // DB-restored configs don't have volume — refreshed on next scan
+          volume24h: 0, // DB-restored configs don't have live data — refreshed on next scan
+          depthBidUsdc: 0,
+          depthAskUsdc: 0,
+          fillRisk: 0,
+          compositeScore: Number(row.rewardScore), // fallback to rewardScore until first scan
           status: parsePhase(row.status),
           rewardScore: Number(row.rewardScore),
         };
@@ -549,23 +550,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         });
     },
 
-    async insertSchedulePreGameExitEvent(e: PreGameExitEvent): Promise<void> {
-      await db.insert(schema.schedulePreGameExitEvents).values({
-        marketId: e.marketId,
-        eventStartTime: e.eventStartTime,
-        minutesRemaining: String(e.minutesRemaining),
-        timestamp: e.timestamp,
-      });
-    },
-
-    async insertScheduleEventStartedEvent(e: EventStartedEvent): Promise<void> {
-      await db.insert(schema.scheduleEventStartedEvents).values({
-        marketId: e.marketId,
-        liveModeEnabled: e.liveModeEnabled,
-        timestamp: e.timestamp,
-      });
-    },
-
     async insertScannerCandidates(
       candidates: Array<{
         rank: number;
@@ -580,6 +564,10 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         eventStartTime?: string | null;
         minOrderSize?: number | null;
         volume24h?: number;
+        depthBidUsdc?: number;
+        depthAskUsdc?: number;
+        fillRisk?: number;
+        compositeScore?: number;
       }>,
       scannedAt: Date,
     ): Promise<void> {
@@ -599,6 +587,10 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           eventStartTime: c.eventStartTime ?? null,
           minOrderSize: c.minOrderSize ?? null,
           volume24h: String(c.volume24h ?? 0),
+          depthBidUsdc: String(c.depthBidUsdc ?? 0),
+          depthAskUsdc: String(c.depthAskUsdc ?? 0),
+          fillRisk: String(c.fillRisk ?? 0),
+          compositeScore: String(c.compositeScore ?? 0),
         })),
       );
     },

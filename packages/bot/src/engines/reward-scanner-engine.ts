@@ -29,7 +29,7 @@ import type { Engine } from "./index";
  *  6. Sync DB
  *
  * Immediate re-scan is also triggered when a market transitions to
- * PRE_GAME_EXIT or DISABLED — a slot has freed and we want to fill it
+ * DISABLED — a slot has freed and we want to fill it
  * without waiting up to pollIntervalMs.
  */
 
@@ -43,7 +43,7 @@ export type RewardScannerEngineDeps = {
 };
 
 // Phases that free a quoting slot and should trigger an immediate re-scan
-const SLOT_FREEING_PHASES = new Set<MarketPhase>(["PRE_GAME_EXIT", "DISABLED"]);
+const SLOT_FREEING_PHASES = new Set<MarketPhase>(["DISABLED"]);
 
 export function createRewardScannerEngine({
   bus,
@@ -55,6 +55,11 @@ export function createRewardScannerEngine({
 }: RewardScannerEngineDeps): Engine {
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let isScanning = false;
+
+  // Tracks how many consecutive scans each currently-active market has been
+  // absent from the rewards API. Reset to 0 when the market reappears.
+  // A market is only removed once this count reaches absentScanTolerance.
+  const absentScanCounts = new Map<string, number>();
 
   // ─── Scanner Candidates Write ─────────────────────────────────────
 
@@ -71,10 +76,11 @@ export function createRewardScannerEngine({
     currentConfigs: Record<string, LpMarketConfig>,
     desiredIds: Set<string>,
     scannedAt: Date,
+    tolerance: number,
   ): Promise<void> {
     const toAddSet = new Set(toAdd.map((m) => m.marketId));
     const toUpdateSet = new Set(toUpdate.map((m) => m.marketId));
-    const apiIds = new Set<string>(allConfigs.map((m) => m.marketId));
+    const candidateApiIds = new Set<string>(allConfigs.map((m) => m.marketId));
 
     type Row = {
       marketId: string;
@@ -88,6 +94,10 @@ export function createRewardScannerEngine({
       eventStartTime: string | null;
       minOrderSize: number | null;
       volume24h: number;
+      depthBidUsdc: number;
+      depthAskUsdc: number;
+      fillRisk: number;
+      compositeScore: number;
     };
 
     const rows: Row[] = [];
@@ -116,6 +126,10 @@ export function createRewardScannerEngine({
         eventStartTime: cfg.eventStartTime ?? null,
         minOrderSize: cfg.minOrderSize,
         volume24h: cfg.volume24h,
+        depthBidUsdc: cfg.depthBidUsdc,
+        depthAskUsdc: cfg.depthAskUsdc,
+        fillRisk: cfg.fillRisk,
+        compositeScore: cfg.compositeScore,
       });
     }
 
@@ -123,7 +137,8 @@ export function createRewardScannerEngine({
     // (e.g. game just started, transient API gap). Without this the debug
     // page would show nothing for them even though the bot is still quoting.
     for (const [id, cfg] of Object.entries(currentConfigs)) {
-      if (!apiIds.has(id)) {
+      if (!candidateApiIds.has(id)) {
+        const absentCount = absentScanCounts.get(id) ?? 0;
         rows.push({
           marketId: id,
           title: cfg.title,
@@ -132,10 +147,14 @@ export function createRewardScannerEngine({
           rewardScore: cfg.rewardScore,
           rewardsMaxSpread: cfg.rewardsMaxSpread,
           outcome: "active_absent",
-          outcomeDetail: "absent from rewards API",
+          outcomeDetail: `absent from rewards API (${absentCount.toString()}/${tolerance.toString()} scans)`,
           eventStartTime: cfg.eventStartTime ?? null,
           minOrderSize: cfg.minOrderSize,
           volume24h: cfg.volume24h,
+          depthBidUsdc: cfg.depthBidUsdc,
+          depthAskUsdc: cfg.depthAskUsdc,
+          fillRisk: cfg.fillRisk,
+          compositeScore: cfg.compositeScore,
         });
       }
     }
@@ -163,10 +182,14 @@ export function createRewardScannerEngine({
         eventStartTime: sk.eventStartTime ?? null,
         minOrderSize: sk.minOrderSize ?? null,
         volume24h: sk.volume24h ?? 0,
+        depthBidUsdc: sk.depthBidUsdc ?? 0,
+        depthAskUsdc: sk.depthAskUsdc ?? 0,
+        fillRisk: sk.fillRisk ?? 0,
+        compositeScore: sk.compositeScore ?? 0,
       });
     }
 
-    rows.sort((a, b) => b.rewardScore - a.rewardScore);
+    rows.sort((a, b) => b.compositeScore - a.compositeScore);
     const ranked = rows.map((r, i) => ({ ...r, rank: i + 1 }));
 
     await db.insertScannerCandidates(ranked, scannedAt).catch((err: unknown) => {
@@ -201,15 +224,11 @@ export function createRewardScannerEngine({
 
     try {
       const { rewardScanner } = config;
-      const maxCandidates = Math.max(
-        rewardScanner.maxActiveMarkets,
-        rewardScanner.scannerCandidateCount ?? 10,
-      );
 
       log.info({}, "Reward scanner: fetching market configs");
 
       const { configs: allConfigs, skipped } =
-        await rewardsAdapter.fetchMarketConfigs(maxCandidates);
+        await rewardsAdapter.fetchMarketConfigs();
 
       // ── Capital warning ─────────────────────────────────────────
       const capitalSkipped = skipped.filter((s) => s.reason === "capital_too_low");
@@ -232,7 +251,9 @@ export function createRewardScannerEngine({
       }
 
       // ── Desired set = top maxActiveMarkets valid markets ─────────
-      // allConfigs is already sorted DESC by rewardScore by the adapter.
+      // Sort by compositeScore (rewardScore adjusted for fill risk).
+      // Markets with low volume and deep books rank higher.
+      allConfigs.sort((a, b) => b.compositeScore - a.compositeScore);
       const desired = allConfigs.slice(0, rewardScanner.maxActiveMarkets);
       const desiredIds = new Set<string>(desired.map((m) => m.marketId));
 
@@ -241,7 +262,46 @@ export function createRewardScannerEngine({
       const currentIds = new Set(Object.keys(currentConfigs));
 
       // ── Diff ─────────────────────────────────────────────────────
-      const toRemove = [...currentIds].filter((id) => !desiredIds.has(id)) as MarketId[];
+      // apiIds = every market the rewards API returned this scan, regardless of
+      // whether it passed filters. An active market is only "absent" if the API
+      // didn't return it at all — not just because it failed a depth/spread check.
+      const apiIds = new Set<string>([
+        ...allConfigs.map((m) => m.marketId),
+        ...skipped.map((s) => s.conditionId),
+      ]);
+      const tolerance = rewardScanner.absentScanTolerance ?? 2;
+
+      // Update absent-scan counters for currently-active markets.
+      // Markets present in the API reset to 0; absent ones increment.
+      for (const id of currentIds) {
+        if (apiIds.has(id)) {
+          absentScanCounts.delete(id);
+        } else {
+          absentScanCounts.set(id, (absentScanCounts.get(id) ?? 0) + 1);
+          const absentCount = absentScanCounts.get(id)!;
+          if (absentCount < tolerance) {
+            log.info(
+              { marketId: id, absentCount, tolerance, title: currentConfigs[id]?.title },
+              "Active market absent from rewards API — applying grace period",
+            );
+          }
+        }
+      }
+
+      const toRemove = [...currentIds].filter((id) => {
+        if (desiredIds.has(id)) return false;          // still desired — keep it
+        if (!apiIds.has(id)) {
+          // Absent from API — only remove once tolerance is reached
+          return (absentScanCounts.get(id) ?? 0) >= tolerance;
+        }
+        return true; // present in API but outranked — remove immediately
+      }) as MarketId[];
+
+      // Clean up counters for markets that are actually being removed
+      for (const id of toRemove) {
+        absentScanCounts.delete(id);
+      }
+
       const toAdd = desired.filter((m) => !currentIds.has(m.marketId));
       const toUpdate = desired.filter(
         (m) => currentIds.has(m.marketId) && hasParamsChanged(m, currentConfigs[m.marketId]),
@@ -254,18 +314,21 @@ export function createRewardScannerEngine({
         {
           active: desired.map((m) => ({
             title: m.title,
-            score: parseFloat(m.rewardScore.toFixed(2)),
+            score: parseFloat(m.compositeScore.toFixed(2)),
+            reward: parseFloat(m.rewardScore.toFixed(2)),
+            fillRisk: parseFloat(m.fillRisk.toFixed(1)),
             rate: m.ratePerDay,
             competitiveness: parseFloat(m.competitiveness.toFixed(3)),
             isNew: !currentIds.has(m.marketId),
           })),
           removing: toRemove.map((id) => ({
             title: currentConfigs[id]?.title ?? id,
-            score: parseFloat((currentConfigs[id]?.rewardScore ?? 0).toFixed(2)),
+            score: parseFloat((currentConfigs[id]?.compositeScore ?? 0).toFixed(2)),
           })),
           nextBest: allConfigs.slice(rewardScanner.maxActiveMarkets, rewardScanner.maxActiveMarkets + 3).map((m) => ({
             title: m.title,
-            score: parseFloat(m.rewardScore.toFixed(2)),
+            score: parseFloat(m.compositeScore.toFixed(2)),
+            fillRisk: parseFloat(m.fillRisk.toFixed(1)),
           })),
           validTotal: allConfigs.length,
           skippedTotal: skipped.length,
@@ -278,7 +341,7 @@ export function createRewardScannerEngine({
       // ── Write debug candidates (always, even on no-change) ───────
       await writeScannerCandidates(
         allConfigs, skipped, toAdd, toUpdate,
-        currentIds, currentConfigs, desiredIds, now,
+        currentIds, currentConfigs, desiredIds, now, tolerance,
       );
 
       // ── Early exit if nothing changed ────────────────────────────

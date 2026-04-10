@@ -11,6 +11,11 @@ import {
   Zap,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import useSWR from "swr";
+
+function fetcher<T>(url: string): Promise<T> {
+  return fetch(url).then((r) => r.json() as Promise<T>);
+}
 
 const nav = [
   { href: "/", label: "Cockpit", icon: LayoutDashboard },
@@ -23,6 +28,8 @@ const nav = [
 
 export function Sidebar(): React.JSX.Element {
   const pathname = usePathname();
+  const { data } = useSWR<{ tradingMode: "paper" | "live" }>("/api/cockpit", fetcher, { refreshInterval: 10_000 });
+  const isLive = data?.tradingMode === "live";
 
   return (
     <>
@@ -61,10 +68,17 @@ export function Sidebar(): React.JSX.Element {
         </nav>
 
         <div className="px-3 pb-1 pt-4">
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 ring-1 ring-inset ring-emerald-600/20 dark:bg-emerald-950 dark:text-emerald-400 dark:ring-emerald-500/30">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 dark:bg-emerald-400" />
-            Paper mode
-          </span>
+          {isLive ? (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-green-50 px-2 py-1 text-[11px] font-medium text-green-700 ring-1 ring-inset ring-green-600/20 dark:bg-green-950 dark:text-green-400 dark:ring-green-500/30">
+              <span className="h-1.5 w-1.5 rounded-full bg-green-500 dark:bg-green-400" />
+              Live mode
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-700 ring-1 ring-inset ring-amber-600/20 dark:bg-amber-950 dark:text-amber-400 dark:ring-amber-500/30">
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-500 dark:bg-amber-400" />
+              Paper mode
+            </span>
+          )}
         </div>
       </aside>
 

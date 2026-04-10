@@ -187,7 +187,7 @@ export const tickRiskEvents = pgTable(
 );
 
 // ─── LP: market phase log ─────────────────────────────────────────
-// Audit trail of phase transitions (ELIGIBLE → ACTIVE → PRE_GAME_EXIT → LIVE → DISABLED).
+// Audit trail of phase transitions (ELIGIBLE → ACTIVE → DISABLED).
 // Written by the state store's snapshot trigger on market:phase-changed.
 
 export const marketPhaseLog = pgTable(
@@ -466,8 +466,16 @@ export const scannerCandidates = pgTable(
     eventStartTime: text("event_start_time"),
     /** Minimum order size in tokens required to earn rewards (from rewards_min_size). */
     minOrderSize: integer("min_order_size"),
-    /** 24-hour USDC trading volume from Gamma API. 0 when Gamma lookup fails. */
+    /** 24-hour USDC trading volume from rewards API. */
     volume24h: numeric("volume_24h").notNull().default("0"),
+    /** USDC depth at best bid level. */
+    depthBidUsdc: numeric("depth_bid_usdc").notNull().default("0"),
+    /** USDC depth at best ask level. */
+    depthAskUsdc: numeric("depth_ask_usdc").notNull().default("0"),
+    /** Fill risk ratio: volume24h / (min(depthBid, depthAsk) + 1). */
+    fillRisk: numeric("fill_risk").notNull().default("0"),
+    /** Composite score: rewardScore / (1 + fillRisk). */
+    compositeScore: numeric("composite_score").notNull().default("0"),
   },
   (table) => [
     index("idx_scanner_candidates_scanned_at").on(table.scannedAt),

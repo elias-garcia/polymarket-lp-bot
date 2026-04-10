@@ -10,17 +10,6 @@ export type MarketPhase =
   | "ELIGIBLE"
   /** Actively quoting — orders are in the book accumulating score. */
   | "ACTIVE"
-  /**
-   * Pre-game exit triggered: all orders cancelled, waiting for event to start.
-   * The market stays in this phase until re-entry logic (live mode) or until
-   * the reward period ends and it's removed.
-   */
-  | "PRE_GAME_EXIT"
-  /**
-   * Event is live. Orders cancelled (pre-game-only mode).
-   * If enableLiveMode = true, orders are re-posted at wide spreads instead.
-   */
-  | "LIVE"
   /** Hard-disabled: circuit breaker or reward period ended. */
   | "DISABLED";
 

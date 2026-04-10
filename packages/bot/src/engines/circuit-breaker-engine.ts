@@ -103,8 +103,8 @@ export function createCircuitBreakerEngine({
     const market = state.markets[event.marketId];
     if (market === undefined || market.circuitBreaker.tripped) return;
 
-    // Skip markets that are no longer active (removed or parked pre-game)
-    if (market.phase === "DISABLED" || market.phase === "PRE_GAME_EXIT") return;
+    // Skip markets that are no longer active
+    if (market.phase === "DISABLED") return;
 
     // Skip on first midpoint (bootstrap from 0 → real price)
     if (event.oldPrice === 0) return;

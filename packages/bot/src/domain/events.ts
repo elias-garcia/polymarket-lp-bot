@@ -51,7 +51,6 @@ export type OrderCancelledEvent = Readonly<{
   reason:
     | "stale"
     | "drift"          // midpoint drifted outside comfort band
-    | "pre_game_exit"  // event about to start
     | "circuit_breaker"
     | "exchange"
     | "market_disabled";
@@ -195,24 +194,6 @@ export type RewardEarningsFetchedEvent = Readonly<{
   timestamp: Date;
 }>;
 
-// ─── Event Schedule Events ────────────────────────────────────────────
-
-export type PreGameExitEvent = Readonly<{
-  marketId: MarketId;
-  /** Scheduled event start time. */
-  eventStartTime: Date;
-  /** Minutes remaining until event starts. */
-  minutesRemaining: number;
-  timestamp: Date;
-}>;
-
-export type EventStartedEvent = Readonly<{
-  marketId: MarketId;
-  /** Whether the bot will re-enter in live mode (wide spreads). */
-  liveModeEnabled: boolean;
-  timestamp: Date;
-}>;
-
 // ─── Market Lifecycle Events (adapted from MM bot) ────────────────────
 
 export type MarketPhaseChangedEvent = Readonly<{
@@ -305,9 +286,6 @@ export type BotEvents = {
   "reward:markets-updated": [event: RewardMarketsUpdatedEvent];
   "reward:scan-run": [event: ScannerRunEvent];
   "reward:earnings-fetched": [event: RewardEarningsFetchedEvent];
-  // Event schedule
-  "schedule:pre-game-exit": [event: PreGameExitEvent];
-  "schedule:event-started": [event: EventStartedEvent];
   // Market lifecycle
   "market:phase-changed": [event: MarketPhaseChangedEvent];
   "market:removed": [event: MarketRemovedEvent];

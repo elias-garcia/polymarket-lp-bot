@@ -177,7 +177,11 @@ CREATE TABLE "scanner_candidates" (
 	"outcome_detail" text,
 	"event_start_time" text,
 	"min_order_size" integer,
-	"volume_24h" numeric DEFAULT '0' NOT NULL
+	"volume_24h" numeric DEFAULT '0' NOT NULL,
+	"depth_bid_usdc" numeric DEFAULT '0' NOT NULL,
+	"depth_ask_usdc" numeric DEFAULT '0' NOT NULL,
+	"fill_risk" numeric DEFAULT '0' NOT NULL,
+	"composite_score" numeric DEFAULT '0' NOT NULL
 );
 --> statement-breakpoint
 CREATE TABLE "scanner_run_events" (

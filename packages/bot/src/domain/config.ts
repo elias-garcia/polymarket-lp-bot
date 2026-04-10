@@ -6,7 +6,6 @@ export type ApiConfig = {
   clobUrl: string;
   wsUrl: string;
   gammaUrl: string;
-  rateLimitPerMinute: number;
   placeBatchLimit: number;
   cancelBatchLimit: number;
 };
@@ -33,28 +32,27 @@ export type ChainConfig = {
 
 export type LpConfig = {
   /**
-   * How many ticks behind the best bid/ask to place orders.
-   *   0 = quote AT best bid/ask (maximum fill risk, best rewards score)
-   *   1 = one tick behind (fewer fills, slightly wider spread captured)
-   *   2 = two ticks behind (even fewer fills, further from best)
-   * Acts as a floor: depth-shield logic may push further back, never closer.
-   * Default: 0.
+   * Fraction of the market's 24h USDC volume that must be queued ahead of our
+   * order as a depth shield. The bot walks back from bestBid (for buys) one
+   * tick at a time, accumulating (tokens × price) at each level. It stops as
+   * soon as the running total meets `volume24h × depthShieldMultiplier`.
+   *
+   * Scaling with volume: at 10% a $1,120/day market requires ~$112 of shield.
+   * The rewards-zone boundary acts as a natural ceiling — if the shield can't
+   * be satisfied within the zone, the order is skipped entirely.
+   *
+   * 0 = disabled.
+   * Suggested: 0.10 (10% of 24h volume).
    */
-  spreadTickOffset: number;
+  depthShieldMultiplier: number;
   /**
-   * Minimum cumulative USDC value that must be queued ahead of our order.
-   * The bot walks back from bestBid (for buys) / bestAsk (for sells) one tick
-   * at a time, accumulating (tokens × price) at each level (including the
-   * target level, since those tokens arrive before ours in FIFO order).
-   * It stops as soon as the running total meets this threshold.
+   * Minimum depth shield in USDC, applied when `volume24h × multiplier` would
+   * be too small (e.g. new or very low-volume markets). Ensures every market
+   * has at least baseline protection.
    *
-   * Denominating in USDC makes the threshold price-independent: 400 USDC of
-   * depth means the same protection whether the market is at 5¢ or 95¢.
-   *
-   * 0 = disabled (use spreadTickOffset only).
-   * Suggested: 400 for sports markets. Adjust per market depth profile.
+   * Suggested: 100.
    */
-  depthShieldUsdc: number;
+  depthShieldMinUsdc: number;
 };
 
 // ─── Order Sizing ────────────────────────────────────────────────────
@@ -70,12 +68,10 @@ export type OrderSizingConfig = {
   totalCapital: number;
   /**
    * When true, bypass the capital_too_low guard during market selection and
-   * use minOrderSize as the order size floor instead of skipping the order.
-   * Useful for low-capital testing where the budget is below the market's
-   * minimum order size but you still want to participate.
-   * Default: false.
+   * place orders even if the computed size is below rewards_min_size.
+   * Set to true only for low-capital testing. Default: false.
    */
-  bypassMinOrderSizeCheck?: boolean;
+  bypassMinOrderSizeCheck: boolean;
 };
 
 // ─── Reward Scanner ──────────────────────────────────────────────────
@@ -98,7 +94,7 @@ export type RewardScannerConfig = {
   allowedTagSlugs?: string[];
   /**
    * Skip markets whose event starts within this many hours from now.
-   * Prevents adding a market that would immediately transition to PRE_GAME_EXIT
+   * Prevents adding a market that will be removed on the next scanner cycle
    * without ever quoting, wasting a slot and burning a CLOB-enrich call.
    * Applies only to markets with a non-null `game_start_time`.
    * When undefined, only already-started markets are skipped.
@@ -137,40 +133,17 @@ export type RewardScannerConfig = {
    */
   minCompetitiveness?: number;
   /**
-   * How many total candidates (valid + skipped) to fetch per scan for the
-   * scanner debug page. Must be >= maxActiveMarkets.
-   * The first maxActiveMarkets valid configs are eligible for activation;
-   * the rest are shown in the debug table with outcome "slots_full".
+   * Number of consecutive scans a currently-active market must be absent from
+   * the rewards API before it is removed. Protects against transient API blips
+   * where a market temporarily disappears but reappears on the next poll.
    *
-   * Default: 10.
+   * A value of 2 means the market survives 1 missed scan and is only removed
+   * if it is still absent on the following scan (~10 min with a 5 min poll).
+   * Set to 1 to remove immediately (original behaviour).
+   *
+   * Default: 2.
    */
-  scannerCandidateCount?: number;
-};
-
-// ─── Event Schedule ──────────────────────────────────────────────────
-
-export type EventScheduleConfig = {
-  /**
-   * Cancel all orders this many minutes before the event starts.
-   * Guards against adverse selection from live-event volatility.
-   */
-  preGameExitMinutes: number;
-  /**
-   * If true, re-enter with ultra-wide spreads after the event starts.
-   * Only worthwhile if live reward pools are very large. Default: false.
-   */
-  enableLiveMode: boolean;
-  /**
-   * Spread ratio used during live mode (s/v). Must be > 0.70.
-   * Only used when enableLiveMode = true.
-   */
-  liveSpreadRatio: number;
-  /**
-   * Number of ticks behind best bid/ask during live mode.
-   * In live mode, orders are placed further from the book to reduce fill risk.
-   * Default: 3.
-   */
-  liveTicksBehind?: number;
+  absentScanTolerance?: number;
 };
 
 // ─── Risk Config ─────────────────────────────────────────────────────
@@ -227,8 +200,8 @@ type LpMarketConfigBase = {
   /** Max position cap in tokens. Fills beyond this suppress the filling side. */
   maxPosition: number;
   /**
-   * Scheduled event start time (ISO 8601). Orders are cancelled within
-   * preGameExitMinutes of this. Null = no scheduled exit.
+   * Scheduled event start time (ISO 8601). Informational only — used for
+   * display in the scanner debug page. Null = no known event start.
    */
   eventStartTime: string | null;
   /**
@@ -238,8 +211,28 @@ type LpMarketConfigBase = {
    * LP reward markets typically have 0.
    */
   makerFeeRate: number;
-  /** 24-hour trading volume in USDC (from rewards API). Display-only — not used for trading decisions. */
+  /** 24-hour trading volume in USDC (from rewards API). */
   volume24h: number;
+  /**
+   * USDC depth at the best bid level (sum of tokens × price for all orders at best bid).
+   * Measures how much capital shields our BUY order from being filled.
+   */
+  depthBidUsdc: number;
+  /**
+   * USDC depth at the best ask level (sum of tokens × price for all orders at best ask).
+   * Measures how much capital shields our SELL order from being filled.
+   */
+  depthAskUsdc: number;
+  /**
+   * Fill risk ratio: volume24h / (min(depthBidUsdc, depthAskUsdc) + 1).
+   * Lower = safer. Used in composite score to penalize high-volume/thin-depth markets.
+   */
+  fillRisk: number;
+  /**
+   * Composite ranking score: rewardScore / (1 + fillRisk).
+   * Balances reward efficiency against fill risk. Used for final market ranking.
+   */
+  compositeScore: number;
 };
 
 export type BinaryLpMarketConfig = LpMarketConfigBase & { negRisk: false };
@@ -253,7 +246,6 @@ export type Config = {
   lp: LpConfig;
   orderSizing: OrderSizingConfig;
   rewardScanner: RewardScannerConfig;
-  eventSchedule: EventScheduleConfig;
   risk: RiskConfig;
   api: ApiConfig;
   chain: ChainConfig;

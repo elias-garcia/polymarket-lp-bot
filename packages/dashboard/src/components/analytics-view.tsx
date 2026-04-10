@@ -94,11 +94,9 @@ function fetcher<T>(url: string): Promise<T> {
 
 const RANGES: Range[] = ["24h", "7d", "all"];
 
-function phaseColor(phase: string): "success" | "warning" | "danger" | "secondary" | "violet" {
+function phaseColor(phase: string): "success" | "danger" | "secondary" {
   switch (phase.toLowerCase()) {
     case "active": return "success";
-    case "pre_game_exit": return "violet";
-    case "live": return "warning";
     case "disabled": return "danger";
     default: return "secondary";
   }

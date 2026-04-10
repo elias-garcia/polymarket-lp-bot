@@ -125,6 +125,9 @@ async function main(): Promise<void> {
     minRewardsMaxSpread: config.rewardScanner.minRewardsMaxSpread,
     maxExpectedSvRatio: config.rewardScanner.maxExpectedSvRatio,
     minCompetitiveness: config.rewardScanner.minCompetitiveness,
+    bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
+    depthShieldMultiplier: config.lp.depthShieldMultiplier,
+    depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
     log: log.child("rewards"),
   });
 
@@ -173,8 +176,8 @@ async function main(): Promise<void> {
       db,
       log: log.child("reward-scanner"),
     }),
-    createEventScheduleEngine({ bus, store, config, log: log.child("event-schedule") }),
-    createLpSpreadEngine({ bus, store, config, log: log.child("lp-spread") }),
+    createEventScheduleEngine({ bus, store, log: log.child("event-schedule") }),
+    createLpSpreadEngine({ bus, store, log: log.child("lp-spread") }),
     createOrderManagerEngine({
       bus,
       store,

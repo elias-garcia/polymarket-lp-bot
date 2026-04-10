@@ -209,7 +209,7 @@ export const reduceCircuitReset: Reducer<"circuit:reset"> = (state, payload) => 
 /**
  * market:phase-changed reducer.
  *
- * Updates the market phase (ELIGIBLE → ACTIVE → PRE_GAME_EXIT → LIVE → DISABLED).
+ * Updates the market phase (ELIGIBLE → ACTIVE → DISABLED).
  */
 export const reduceMarketPhaseChanged: Reducer<"market:phase-changed"> = (
   state,
@@ -258,11 +258,7 @@ export const reduceMarketsRefreshed: Reducer<"markets:refreshed"> = (state, payl
       // Case 1: brand-new market — initialize from scratch
       if (!hasChanges) { markets = { ...markets }; hasChanges = true; }
       markets[marketId] = initialMarketState();
-    } else if (
-      existing.phase === "DISABLED" ||
-      existing.phase === "PRE_GAME_EXIT" ||
-      existing.phase === "LIVE"
-    ) {
+    } else if (existing.phase === "DISABLED") {
       // Case 2: re-added market — reset to ELIGIBLE, preserve everything else
       if (!hasChanges) { markets = { ...markets }; hasChanges = true; }
       markets[marketId] = { ...existing, phase: "ELIGIBLE" };

@@ -33,6 +33,10 @@ export async function GET(): Promise<Response> {
       event_start_time: string | null;
       min_order_size: number | null;
       volume_24h: string;
+      depth_bid_usdc: string;
+      depth_ask_usdc: string;
+      fill_risk: string;
+      composite_score: string;
     }>(sql`
       SELECT
         scanned_at,
@@ -47,7 +51,11 @@ export async function GET(): Promise<Response> {
         outcome_detail,
         event_start_time,
         min_order_size,
-        COALESCE(volume_24h, 0) AS volume_24h
+        COALESCE(volume_24h, 0) AS volume_24h,
+        COALESCE(depth_bid_usdc, 0) AS depth_bid_usdc,
+        COALESCE(depth_ask_usdc, 0) AS depth_ask_usdc,
+        COALESCE(fill_risk, 0) AS fill_risk,
+        COALESCE(composite_score, 0) AS composite_score
       FROM scanner_candidates
       WHERE scanned_at = (SELECT MAX(scanned_at) FROM scanner_candidates)
       ORDER BY rank ASC
@@ -72,6 +80,10 @@ export async function GET(): Promise<Response> {
       eventStartTime: r.event_start_time ?? null,
       minOrderSize: r.min_order_size ?? null,
       volume24h: Number(r.volume_24h),
+      depthBidUsdc: Number(r.depth_bid_usdc),
+      depthAskUsdc: Number(r.depth_ask_usdc),
+      fillRisk: Number(r.fill_risk),
+      compositeScore: Number(r.composite_score),
     }));
 
     return NextResponse.json({ scannedAt, candidates });

@@ -1,8 +1,14 @@
 import type { LpMarketConfig } from "../domain/config";
 import type { LogAdapter } from "../domain/log";
 import type { HttpClobAdapter, ClobMarket } from "./http-clob";
+import type { Orderbook } from "../domain/market";
 import type { Hex } from "viem";
 import { z } from "zod";
+import {
+  computeShieldThreshold,
+  lookupFromArray,
+  canSatisfyBidShield as canSatisfyBidShieldPure,
+} from "../pure/depth-shield";
 
 // ─── Zod Schemas ──────────────────────────────────────────────────────
 //
@@ -63,7 +69,7 @@ const rewardMarketRawSchema = z
     event_slug: z.string().optional(),
     event_id: z.string().optional(),
     rewards_max_spread: z.number(),
-    rewards_min_size: z.number(),
+    rewards_min_size: z.number().optional(),
     market_competitiveness: z.number().default(0.01),
     /** Current bid-ask spread in price units (e.g. 0.07 = 7 cents). */
     spread: z.number().optional(),
@@ -105,7 +111,7 @@ const rewardMarketRawSchema = z
       competitiveness,
       rewardEndDate,
       rewardScore: ratePerDay / competitiveness,
-      volume24h: raw.volume_24hr ?? 0,
+      volume24h: raw.volume_24hr,
       rewards_config: raw.rewards_config,
     };
   });
@@ -140,7 +146,11 @@ export type SkippedMarket = {
   competitiveness: number;
   /** 24-hour trading volume in USDC. */
   volume24h?: number;
-  reason: "capital_too_low" | "starts_too_soon" | "no_event_schedule" | "spread_too_narrow" | "sv_too_high" | "no_depth_room" | "low_competitiveness" | "clob_failed" | "token_ids";
+  depthBidUsdc?: number;
+  depthAskUsdc?: number;
+  fillRisk?: number;
+  compositeScore?: number;
+  reason: "capital_too_low" | "starts_too_soon" | "no_event_schedule" | "spread_too_narrow" | "sv_too_high" | "no_depth_room" | "low_competitiveness" | "clob_failed" | "token_ids" | "no_min_size" | "insufficient_bid_depth" | "midpoint_out_of_range";
   /** For capital_too_low: the minimum order size required. */
   minOrderSize?: number;
   /** For capital_too_low: the minimum capitalPerMarket needed to trade this market. */
@@ -205,9 +215,20 @@ export type HttpRewardsAdapterDeps = {
   /**
    * When true, skip the capital_too_low guard so markets are not rejected
    * due to capitalPerMarket being below the minOrderSize threshold.
-   * Used for low-capital testing. Default: false.
+   * Set to true only for low-capital testing. Default: false.
    */
-  bypassMinOrderSizeCheck?: boolean | undefined;
+  bypassMinOrderSizeCheck: boolean;
+  /**
+   * Fraction of the market's 24h volume used as the BUY-side depth shield.
+   * Markets where this threshold can't be met are skipped during scanning.
+   * When 0, the depth-shield filter is disabled. Default: 0.
+   */
+  depthShieldMultiplier?: number | undefined;
+  /**
+   * Floor for the depth shield in USDC, used when volume × multiplier is too small.
+   * Default: 0.
+   */
+  depthShieldMinUsdc?: number | undefined;
   log: LogAdapter;
 };
 
@@ -247,7 +268,7 @@ export type HttpRewardsAdapter = {
    *   - YES/NO token IDs unresolvable from both rewards and CLOB responses
    *   - CLOB fetch fails entirely
    */
-  fetchMarketConfigs(maxCandidates: number): Promise<FetchMarketConfigsResult>;
+  fetchMarketConfigs(): Promise<FetchMarketConfigsResult>;
 
   /**
    * Fetch current reward earnings estimate for a specific market.
@@ -267,6 +288,8 @@ export function createHttpRewardsAdapter({
   maxExpectedSvRatio,
   minCompetitiveness,
   bypassMinOrderSizeCheck,
+  depthShieldMultiplier = 0,
+  depthShieldMinUsdc = 0,
   log,
 }: HttpRewardsAdapterDeps): HttpRewardsAdapter {
   const baseUrl = apiConfig.clobUrl;
@@ -297,17 +320,141 @@ export function createHttpRewardsAdapter({
     | { ok: true; config: LpMarketConfig }
     | { ok: false; skip: SkippedMarket };
 
+  type BookData = { yesBook?: Orderbook; noBook?: Orderbook };
+
+  /**
+   * Sum USDC depth within the rewards zone on one side of the book.
+   *
+   * For bids: walks from bestBid downward, stopping at the rewards boundary
+   * (bestBid - boundaryTicks × tickSize). This matches exactly what the depth
+   * shield walk evaluates, so the displayed metric is consistent with the filter.
+   *
+   * For asks: mirrors the same logic from bestAsk upward.
+   *
+   * Markets with a huge spread (e.g. best bid 6¢, best ask 72¢) will correctly
+   * show $0 zone depth because rewardsBoundaryTicks collapses to 0 and no bids
+   * sit within the rewards zone.
+   */
+  function zoneBidDepthUsdc(
+    bids: ReadonlyArray<{ price: number; size: number }>,
+    asks: ReadonlyArray<{ price: number; size: number }>,
+    rewardsMaxSpread: number,
+    tickSize: number,
+  ): number {
+    if (bids.length === 0) return 0;
+    const bestBid = bids[0]!.price;
+    const bestAsk = asks.length > 0 ? asks[0]!.price : bestBid + tickSize;
+    const inv = Math.round(1 / tickSize);
+    const spreadTicks = Math.round((bestAsk - bestBid) * inv);
+    const maxSpreadTicks = Math.round(rewardsMaxSpread * inv);
+    const slackTicks2x = 2 * maxSpreadTicks - spreadTicks;
+    const boundaryTicks = slackTicks2x <= 0 ? 0 : Math.floor(slackTicks2x / 2);
+    const boundaryPrice = Math.round((bestBid - boundaryTicks * tickSize) * inv) / inv;
+
+    let total = 0;
+    for (const lvl of bids) {
+      if (lvl.price < boundaryPrice) break;
+      total += lvl.size * lvl.price;
+    }
+    return total;
+  }
+
+  function zoneAskDepthUsdc(
+    asks: ReadonlyArray<{ price: number; size: number }>,
+    bids: ReadonlyArray<{ price: number; size: number }>,
+    rewardsMaxSpread: number,
+    tickSize: number,
+  ): number {
+    if (asks.length === 0) return 0;
+    const bestAsk = asks[0]!.price;
+    const bestBid = bids.length > 0 ? bids[0]!.price : bestAsk - tickSize;
+    const inv = Math.round(1 / tickSize);
+    const spreadTicks = Math.round((bestAsk - bestBid) * inv);
+    const maxSpreadTicks = Math.round(rewardsMaxSpread * inv);
+    const slackTicks2x = 2 * maxSpreadTicks - spreadTicks;
+    const boundaryTicks = slackTicks2x <= 0 ? 0 : Math.floor(slackTicks2x / 2);
+    const boundaryPrice = Math.round((bestAsk + boundaryTicks * tickSize) * inv) / inv;
+
+    let total = 0;
+    for (const lvl of asks) {
+      if (lvl.price > boundaryPrice) break;
+      total += lvl.size * lvl.price;
+    }
+    return total;
+  }
+
+  function computeDepthMetrics(
+    bookData: BookData | undefined,
+    rewardsMaxSpread: number,
+    tickSize: number,
+  ): { depthBidUsdc: number; depthAskUsdc: number } {
+    if (!bookData?.yesBook) return { depthBidUsdc: 0, depthAskUsdc: 0 };
+    const { bids, asks } = bookData.yesBook;
+    // Depth within the rewards zone — consistent with what the shield walk measures.
+    const depthBidUsdc = zoneBidDepthUsdc(bids, asks, rewardsMaxSpread, tickSize);
+    const depthAskUsdc = zoneAskDepthUsdc(asks, bids, rewardsMaxSpread, tickSize);
+    return { depthBidUsdc, depthAskUsdc };
+  }
+
+  /**
+   * Check whether the BUY-side depth shield can be satisfied within the
+   * rewards zone. Delegates to the pure depth-shield module, adapting the
+   * flat CLOB snapshot array to the generic DepthLookup interface.
+   */
+  function canSatisfyBidShield(
+    bookData: BookData | undefined,
+    rewardsMaxSpread: number,
+    tickSize: number,
+    volume24h: number,
+  ): boolean {
+    const shieldUsdc = computeShieldThreshold(volume24h, depthShieldMultiplier, depthShieldMinUsdc);
+    if (shieldUsdc <= 0) return true;
+    const bids = bookData?.yesBook?.bids;
+    if (!bids || bids.length === 0) return false;
+
+    const bestBid = bids[0]!.price;
+    // Use the real best ask from the book. Approximating as bestBid + 1 tick is
+    // wrong for wide-spread markets (e.g. bid 6¢, ask 72¢) — it inflates
+    // rewardsBoundaryTicks and lets markets through that have no depth in the
+    // actual rewards zone.
+    const asks = bookData?.yesBook?.asks ?? [];
+    const bestAsk = asks.length > 0 ? asks[0]!.price : bestBid + tickSize;
+
+    const lookup = lookupFromArray(bids, tickSize);
+    return canSatisfyBidShieldPure(bestBid, bestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup);
+  }
+
   function buildConfig(
     market: RewardMarket,
     clobMarket: ClobMarket | undefined,
+    bookData?: BookData,
   ): BuildResult {
+    // volume24h is guaranteed defined here — Phase 2 filtered markets without it.
+    const volume24h = market.volume24h!;
+    // Use clobMarket tickSize when available; fall back to 0.01 (most common on Polymarket).
+    const tickSizeForDepth = clobMarket?.tickSize ?? 0.01;
+    const { depthBidUsdc, depthAskUsdc } = computeDepthMetrics(
+      bookData,
+      market.rewardsMaxSpread / 100, // convert % → price units (0–1), same as canSatisfyBidShield
+      tickSizeForDepth,
+    );
+    // Use BUY-side depth only — we're a one-sided LP placing BUY orders on YES token.
+    // Fill risk measures how exposed our BUY order is to volume relative to the
+    // depth shielding it on the bid side.
+    const fillRisk = volume24h / (depthBidUsdc + 1);
+    const compositeScore = market.rewardScore / (1 + fillRisk);
+
     const baseSkip = {
       conditionId: market.conditionId,
       title: market.question,
       rewardScore: market.rewardScore,
       ratePerDay: market.ratePerDay,
       competitiveness: market.competitiveness,
-      volume24h: market.volume24h,
+      volume24h,
+      depthBidUsdc,
+      depthAskUsdc,
+      fillRisk,
+      compositeScore,
     } as const;
 
     if (clobMarket === undefined) {
@@ -318,9 +465,16 @@ export function createHttpRewardsAdapter({
       return { ok: false, skip: { ...baseSkip, reason: "clob_failed" } };
     }
 
-    // Once we have clobMarket, extend baseSkip with the event start time so the
-    // debug table can show "Starts In" for skipped markets too.
-    const clobBaseSkip = { ...baseSkip, eventStartTime: clobMarket.gameStartTime } as const;
+    // rewardsMinSize is guaranteed defined here — Phase 2 filtered markets without it.
+    const rewardsMinSize = market.rewardsMinSize!;
+
+    // Once we have clobMarket, extend baseSkip with event start time and min order
+    // size so the debug table can show these fields for all skipped markets.
+    const clobBaseSkip = {
+      ...baseSkip,
+      eventStartTime: clobMarket.gameStartTime,
+      minOrderSize: rewardsMinSize,
+    } as const;
 
     // Prefer rewards API token IDs (already filtered), fall back to CLOB
     const yesTokenId = market.yesTokenId ?? clobMarket.yesTokenId;
@@ -336,6 +490,17 @@ export function createHttpRewardsAdapter({
     const mid = market.midpointPrice;
     if (mid === undefined || mid <= 0) {
       return { ok: false, skip: { ...clobBaseSkip, reason: "clob_failed" } };
+    }
+
+    // Guard: skip markets whose midpoint is outside the safe quoting range [0.10, 0.90].
+    // The LP spread engine enforces the same range — markets outside it create
+    // asymmetric payoff risk and the spread engine will silently refuse to quote them.
+    if (mid < 0.10 || mid > 0.90) {
+      log.debug(
+        { conditionId: market.conditionId, title: market.question, mid },
+        "Skipping market — midpoint outside safe quoting range [0.10, 0.90]",
+      );
+      return { ok: false, skip: { ...clobBaseSkip, reason: "midpoint_out_of_range" } };
     }
 
     // Guard: skip markets with too little LP competition.
@@ -361,14 +526,14 @@ export function createHttpRewardsAdapter({
     // Worst-case cost per token = 0.90 (BUY at 0.90, or SELL where cost = 1 − ask ≤ 0.90).
     // Skipped when bypassMinOrderSizeCheck = true (low-capital testing mode).
     const worstCaseTokens = Math.floor(capitalPerMarket / 0.90);
-    if (!bypassMinOrderSizeCheck && worstCaseTokens < market.rewardsMinSize) {
+    if (!bypassMinOrderSizeCheck && worstCaseTokens < rewardsMinSize) {
       // Calculate the minimum capital needed: minOrderSize × 0.90 (worst-case price)
-      const capitalNeeded = Math.ceil(market.rewardsMinSize * 0.90);
+      const capitalNeeded = Math.ceil(rewardsMinSize * 0.90);
       log.warn(
         {
           conditionId: market.conditionId,
           title: market.question,
-          minOrderSize: market.rewardsMinSize,
+          minOrderSize: rewardsMinSize,
           worstCaseTokens,
           capitalPerMarket,
           capitalNeeded,
@@ -380,7 +545,7 @@ export function createHttpRewardsAdapter({
         skip: {
           ...clobBaseSkip,
           reason: "capital_too_low",
-          minOrderSize: market.rewardsMinSize,
+          minOrderSize: rewardsMinSize,
           capitalNeeded,
         },
       };
@@ -534,6 +699,25 @@ export function createHttpRewardsAdapter({
       }
     }
 
+    // Guard: skip markets where the BUY-side depth shield can't be satisfied
+    // within the rewards zone. Uses the actual CLOB book snapshot to walk the
+    // bid side and check if cumulative USDC meets the volume-based shield threshold.
+    if (!canSatisfyBidShield(bookData, market.rewardsMaxSpread / 100, clobMarket.tickSize, volume24h)) {
+      const shieldUsdc = Math.max(volume24h * depthShieldMultiplier, depthShieldMinUsdc);
+      log.debug(
+        {
+          conditionId: market.conditionId,
+          title: market.question,
+          depthShieldUsdc: Math.round(shieldUsdc),
+          volume24h: Math.round(volume24h),
+          tickSize: clobMarket.tickSize,
+          rewardsMaxSpread: (market.rewardsMaxSpread / 100).toFixed(4),
+        },
+        "Skipping market — insufficient BUY-side depth within rewards zone to satisfy shield",
+      );
+      return { ok: false, skip: { ...clobBaseSkip, reason: "insufficient_bid_depth" } };
+    }
+
     const maxPosition = Math.ceil((capitalPerMarket / mid) * 3);
 
     const base = {
@@ -541,7 +725,7 @@ export function createHttpRewardsAdapter({
       marketId: market.conditionId,
       yesTokenId,
       noTokenId,
-      minOrderSize: market.rewardsMinSize,
+      minOrderSize: market.rewardsMinSize!,
       // API returns rewardsMaxSpread as a percentage (e.g. 4.5 = 4.5%).
       // calcLpSpread expects it in price units (0–1), so divide by 100.
       rewardsMaxSpread: market.rewardsMaxSpread / 100,
@@ -553,7 +737,11 @@ export function createHttpRewardsAdapter({
       // Maker fee rate in bps — must match the signed order or exchange rejects it.
       // LP reward markets are almost always 0; carry the real value from the CLOB.
       makerFeeRate: clobMarket.makerFeeRate,
-      volume24h: market.volume24h,
+      volume24h,
+      depthBidUsdc,
+      depthAskUsdc,
+      fillRisk,
+      compositeScore,
     };
 
     const config: LpMarketConfig = clobMarket.negRisk
@@ -569,8 +757,8 @@ export function createHttpRewardsAdapter({
 
   // ─── Public Methods ───────────────────────────────────────────────
 
-  async function fetchMarketConfigs(maxCandidates: number): Promise<FetchMarketConfigsResult> {
-    log.info({ maxCandidates }, "Fetching market configs...");
+  async function fetchMarketConfigs(): Promise<FetchMarketConfigsResult> {
+    log.info({}, "Fetching market configs...");
 
     // ── Phase 1: collect all pre-CLOB candidates ─────────────────────
     // Each tag slug is queried independently so results stay rate-sorted DESC,
@@ -665,6 +853,11 @@ export function createHttpRewardsAdapter({
     const now = Date.now();
 
     const cheapFiltered = allCandidates.filter((m) => {
+      // Markets without a min size are not properly configured for LP rewards.
+      if (m.rewardsMinSize === undefined) return false;
+      // Markets without volume data can't have fill risk computed — unknown
+      // volume could hide dangerous activity, so don't treat it as zero.
+      if (m.volume24h === undefined) return false;
       if (minCompetitiveness !== undefined && m.competitiveness < minCompetitiveness) return false;
       if (minRewardsMaxSpread !== undefined && m.rewardsMaxSpread < minRewardsMaxSpread) return false;
       if (m.rewardEndDate !== undefined && new Date(m.rewardEndDate).getTime() < now) return false;
@@ -682,33 +875,55 @@ export function createHttpRewardsAdapter({
     cheapFiltered.sort((a, b) => b.rewardScore - a.rewardScore);
 
     log.info(
-      { total: cheapFiltered.length, maxCandidates },
-      "All pages fetched — CLOB-enriching top candidates",
+      { total: cheapFiltered.length },
+      "All pages fetched — CLOB-enriching all candidates",
     );
 
     // ── Phase 3: CLOB-enrich in batches, apply post-CLOB filters ────────
-    // Candidates are already sorted by rewardScore. We fetch in batches of
-    // CLOB_BATCH_SIZE to avoid saturating the connection pool (firing 180+
-    // parallel requests in one burst causes mass clob_failed outcomes). We
-    // stop fetching as soon as we have enough valid configs — in the common
-    // case the first batch of 30 is sufficient.
+    // All cheapFiltered candidates are enriched so compositeScore (which
+    // accounts for fill risk via live order book depth) can rank the full
+    // pool. We deliberately do NOT stop early — a market with lower rewardScore
+    // but zero volume and deep book can easily outrank a high-rewardScore market
+    // with heavy volume. Batching of CLOB_BATCH_SIZE avoids saturating the pool.
     const CLOB_BATCH_SIZE = 30;
     const configs: LpMarketConfig[] = [];
     const skipped: SkippedMarket[] = [];
 
-    for (let i = 0; i < cheapFiltered.length && configs.length < maxCandidates; i += CLOB_BATCH_SIZE) {
+    for (let i = 0; i < cheapFiltered.length; i += CLOB_BATCH_SIZE) {
       const batch = cheapFiltered.slice(i, i + CLOB_BATCH_SIZE);
 
       const enriched = await Promise.all(
-        batch.map(async (market) => ({
-          market,
-          clobMarket: await clobAdapter.getMarket(market.conditionId).catch(() => undefined),
-        })),
+        batch.map(async (market) => {
+          const clobMarket = await clobAdapter.getMarket(market.conditionId).catch(() => undefined);
+          // Fetch YES book for depth metrics. Only need YES side — our LP orders
+          // are placed on the YES token. Skip if CLOB fetch failed or no token ID.
+          let bookData: BookData | undefined;
+          const yesTokenId = market.yesTokenId ?? clobMarket?.yesTokenId;
+          if (yesTokenId) {
+            const yesBook = await clobAdapter.getOrderbook(yesTokenId).catch(() => undefined);
+            bookData = yesBook ? { yesBook } : undefined;
+            // Diagnostic: log the raw bid levels returned by the CLOB for this market
+            // so we can verify the snapshot is complete (not just top-level).
+            if (yesBook) {
+              const allBids = yesBook.bids.map((b) => `${(b.price * 100).toFixed(0)}¢×${b.size.toFixed(2)}`);
+              log.debug(
+                {
+                  conditionId: market.conditionId,
+                  title: market.question,
+                  bidLevels: yesBook.bids.length,
+                  askLevels: yesBook.asks.length,
+                  bids: allBids,
+                },
+                "scanner: CLOB book snapshot",
+              );
+            }
+          }
+          return { market, clobMarket, bookData };
+        }),
       );
 
-      for (const { market, clobMarket } of enriched) {
-        if (configs.length >= maxCandidates) break;
-        const result = buildConfig(market, clobMarket);
+      for (const { market, clobMarket, bookData } of enriched) {
+        const result = buildConfig(market, clobMarket, bookData);
         if (result.ok) {
           configs.push(result.config);
         } else {

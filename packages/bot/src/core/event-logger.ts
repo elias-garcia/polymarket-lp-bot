@@ -26,7 +26,9 @@ export function createEventLogger({
   log: LogAdapter;
 }): EventLogger {
   const err = (event: string) => (e: unknown) => {
-    log.error({ error: e, event }, "Failed to write event to DB");
+    // Pino serializes plain objects as {} — stringify non-Error rejections explicitly
+    const error = e instanceof Error ? e.message : String(e);
+    log.error({ error, event }, "Failed to write event to DB");
   };
 
   const handlers = {
@@ -78,12 +80,6 @@ export function createEventLogger({
     "reward:earnings-fetched": (e: BotEvents["reward:earnings-fetched"][0]) => {
       db.insertRewardEarningsFetchedEvent(e).catch(err("reward:earnings-fetched"));
     },
-    "schedule:pre-game-exit": (e: BotEvents["schedule:pre-game-exit"][0]) => {
-      db.insertSchedulePreGameExitEvent(e).catch(err("schedule:pre-game-exit"));
-    },
-    "schedule:event-started": (e: BotEvents["schedule:event-started"][0]) => {
-      db.insertScheduleEventStartedEvent(e).catch(err("schedule:event-started"));
-    },
   } as const;
 
   bus.on("midpoint:updated", handlers["midpoint:updated"]);
@@ -102,8 +98,6 @@ export function createEventLogger({
   bus.on("tick:spread", handlers["tick:spread"]);
   bus.on("tick:risk", handlers["tick:risk"]);
   bus.on("reward:earnings-fetched", handlers["reward:earnings-fetched"]);
-  bus.on("schedule:pre-game-exit", handlers["schedule:pre-game-exit"]);
-  bus.on("schedule:event-started", handlers["schedule:event-started"]);
 
   return {
     destroy(): void {
@@ -123,8 +117,6 @@ export function createEventLogger({
       bus.off("tick:spread", handlers["tick:spread"]);
       bus.off("tick:risk", handlers["tick:risk"]);
       bus.off("reward:earnings-fetched", handlers["reward:earnings-fetched"]);
-      bus.off("schedule:pre-game-exit", handlers["schedule:pre-game-exit"]);
-      bus.off("schedule:event-started", handlers["schedule:event-started"]);
     },
   };
 }

@@ -1,10 +1,11 @@
 "use client";
 
+import { useState } from "react";
 import useSWR from "swr";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn, fmtRelTime, fmtCountdown } from "@/lib/utils";
-import { ScanSearch, RefreshCw } from "lucide-react";
+import { ScanSearch, RefreshCw, ChevronUp, ChevronDown, ChevronsUpDown } from "lucide-react";
 
 // ─── Types ────────────────────────────────────────────────────────
 
@@ -21,6 +22,10 @@ type Candidate = {
   eventStartTime: string | null;
   minOrderSize: number | null;
   volume24h: number;
+  depthBidUsdc: number;
+  depthAskUsdc: number;
+  fillRisk: number;
+  compositeScore: number;
 };
 
 type ScanData = {
@@ -37,11 +42,17 @@ type OutcomeStyle = {
 };
 
 const OUTCOME_STYLES: Record<string, OutcomeStyle> = {
-  activated:               { label: "Active",        variant: "default",     className: "bg-emerald-600 text-white border-0" },
+  // Active states
+  activated:               { label: "Activated",     variant: "default",     className: "bg-emerald-600 text-white border-0" },
   already_active:          { label: "Active",        variant: "default",     className: "bg-emerald-600 text-white border-0" },
-  active_managed:          { label: "Active",        variant: "default",     className: "bg-emerald-600 text-white border-0" },
-  updated:                 { label: "Active",        variant: "default",     className: "bg-emerald-600 text-white border-0" },
+  updated:                 { label: "Updated",       variant: "default",     className: "bg-emerald-600 text-white border-0" },
+  // Valid but not selected (ranked below the top-N cutoff)
+  not_selected:            { label: "Not Selected",  variant: "secondary",   className: "text-muted-foreground" },
+  // Currently managed but absent from this scan's API response
+  active_absent:           { label: "API Absent",    variant: "outline",     className: "text-amber-600 border-amber-400" },
+  // Waiting for a slot
   slots_full:              { label: "Slots Full",    variant: "secondary",   className: "bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-900/30 dark:text-amber-300 dark:border-amber-700" },
+  // Skipped reasons
   skipped_capital_too_low:         { label: "Capital Low",    variant: "outline",  className: "text-rose-600 border-rose-400" },
   skipped_starts_too_soon:         { label: "Starts Soon",    variant: "outline",  className: "text-orange-600 border-orange-400" },
   skipped_no_event_schedule:       { label: "No Schedule",    variant: "outline",  className: "text-slate-500 border-slate-400" },
@@ -49,8 +60,10 @@ const OUTCOME_STYLES: Record<string, OutcomeStyle> = {
   skipped_sv_too_high:             { label: "S/V Too High",   variant: "outline",  className: "text-slate-500 border-slate-400" },
   skipped_no_depth_room:           { label: "No Depth Room",  variant: "outline",  className: "text-slate-500 border-slate-400" },
   skipped_low_competitiveness:     { label: "Low Comp",       variant: "outline",  className: "text-slate-500 border-slate-400" },
-  skipped_clob_failed:             { label: "CLOB Failed",    variant: "outline",  className: "text-rose-600 border-rose-400" },
-  skipped_token_ids:               { label: "Token IDs",      variant: "outline",  className: "text-rose-600 border-rose-400" },
+  skipped_clob_failed:             { label: "CLOB Error",     variant: "outline",  className: "text-rose-600 border-rose-400" },
+  skipped_token_ids:               { label: "Missing Tokens", variant: "outline",  className: "text-rose-600 border-rose-400" },
+  skipped_insufficient_bid_depth:  { label: "Low Bid Depth",  variant: "outline",  className: "text-orange-600 border-orange-400" },
+  skipped_midpoint_out_of_range:   { label: "Mid Out of Range", variant: "outline", className: "text-slate-500 border-slate-400" },
 };
 
 function getOutcomeStyle(outcome: string): OutcomeStyle {
@@ -77,17 +90,88 @@ function fmtSpread(n: number): string {
 }
 
 function fmtVolume(n: number): string {
-  if (n === 0) return "—";
+  if (n === 0) return "$0";
   if (n >= 1_000_000) return `$${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `$${(n / 1_000).toFixed(1)}K`;
   return `$${n.toFixed(0)}`;
 }
 
+function fmtDepth(n: number): string {
+  if (n === 0) return "—";
+  if (n >= 1_000) return `$${(n / 1_000).toFixed(1)}K`;
+  return `$${n.toFixed(0)}`;
+}
+
+function fmtFillRisk(n: number): string {
+  return n.toFixed(1);
+}
+
 const fetcher = (url: string) => fetch(url).then((r) => r.json()) as Promise<ScanData>;
+
+// ─── Sorting ──────────────────────────────────────────────────────
+
+type SortKey = "rank" | "ratePerDay" | "competitiveness" | "compositeScore" | "rewardScore" | "rewardsMaxSpread" | "depthBidUsdc" | "fillRisk" | "minOrderSize" | "volume24h";
+type SortDir = "asc" | "desc";
+
+function sortCandidates(candidates: Candidate[], key: SortKey, dir: SortDir): Candidate[] {
+  return [...candidates].sort((a, b) => {
+    let av: number, bv: number;
+    if (key === "minOrderSize") {
+      av = a.minOrderSize ?? 0;
+      bv = b.minOrderSize ?? 0;
+    } else {
+      av = a[key] as number;
+      bv = b[key] as number;
+    }
+    return dir === "asc" ? av - bv : bv - av;
+  });
+}
+
+function SortIcon({ col, sortKey, sortDir }: { col: SortKey; sortKey: SortKey; sortDir: SortDir }) {
+  if (col !== sortKey) return <ChevronsUpDown className="h-3 w-3 shrink-0 opacity-30" />;
+  return sortDir === "asc"
+    ? <ChevronUp className="h-3 w-3 shrink-0" />
+    : <ChevronDown className="h-3 w-3 shrink-0" />;
+}
+
+function Th({ col, label, align = "right", sortKey, sortDir, onSort }: {
+  col: SortKey; label: string; align?: "left" | "right";
+  sortKey: SortKey; sortDir: SortDir; onSort: (k: SortKey) => void;
+}) {
+  const isActive = col === sortKey;
+  return (
+    <th
+      onClick={() => onSort(col)}
+      className={cn(
+        "px-4 py-3 text-xs font-medium cursor-pointer select-none whitespace-nowrap",
+        "text-muted-foreground hover:text-foreground",
+        isActive && "text-foreground",
+      )}
+    >
+      <span className={cn("flex items-center gap-1", align === "right" && "justify-end")}>
+        {label}
+        <SortIcon col={col} sortKey={sortKey} sortDir={sortDir} />
+      </span>
+    </th>
+  );
+}
 
 // ─── Component ────────────────────────────────────────────────────
 
 export function MarketsView() {
+  const [sortKey, setSortKey] = useState<SortKey>("rank");
+  const [sortDir, setSortDir] = useState<SortDir>("asc");
+
+  function handleSort(key: SortKey) {
+    if (key === sortKey) {
+      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+    } else {
+      setSortKey(key);
+      // Numeric cols default desc (highest first), rank defaults asc
+      setSortDir(key === "rank" || key === "competitiveness" || key === "fillRisk" ? "asc" : "desc");
+    }
+  }
+
   const { data, isLoading, error } = useSWR<ScanData>("/api/markets", fetcher, {
     refreshInterval: 60_000,
     revalidateOnFocus: true,
@@ -121,8 +205,10 @@ export function MarketsView() {
 
   const { scannedAt, candidates } = data;
 
+  const sorted = sortCandidates(candidates, sortKey, sortDir);
+
   // Summary counts
-  const active = candidates.filter((c) => c.outcome === "activated" || c.outcome === "already_active" || c.outcome === "active_managed" || c.outcome === "updated").length;
+  const active = candidates.filter((c) => c.outcome === "activated" || c.outcome === "already_active" || c.outcome === "updated").length;
   const skipped = candidates.filter((c) => c.outcome.startsWith("skipped_")).length;
   const slotsFull = candidates.filter((c) => c.outcome === "slots_full").length;
 
@@ -161,23 +247,26 @@ export function MarketsView() {
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b bg-muted/30">
-                  <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground w-10">#</th>
+                  <Th col="rank"            label="#"        align="left"  sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Market</th>
-                  <th className="px-4 py-3 text-right text-xs font-medium text-muted-foreground w-24">Rate/Day</th>
-                  <th className="px-4 py-3 text-right text-xs font-medium text-muted-foreground w-20">Comp</th>
-                  <th className="px-4 py-3 text-right text-xs font-medium text-muted-foreground w-20">Score</th>
-                  <th className="px-4 py-3 text-right text-xs font-medium text-muted-foreground w-20">Max Sprd</th>
-                  <th className="px-4 py-3 text-right text-xs font-medium text-muted-foreground w-24">Min Size</th>
+                  <Th col="ratePerDay"      label="Rate/Day"             sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="competitiveness" label="Comp"                 sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="compositeScore"  label="C.Score"              sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="rewardScore"     label="R.Score"              sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="rewardsMaxSpread" label="Max Sprd"            sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="depthBidUsdc"    label="Bid Depth"            sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="fillRisk"        label="Fill Risk"            sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="minOrderSize"    label="Min Size"             sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <th className="px-4 py-3 text-right text-xs font-medium text-muted-foreground w-28">Starts In</th>
-                  <th className="px-4 py-3 text-right text-xs font-medium text-muted-foreground w-24">Vol 24h</th>
+                  <Th col="volume24h"       label="Vol 24h"              sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground w-36 pl-6">Outcome</th>
                   <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Detail</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/50">
-                {candidates.map((c) => {
+                {sorted.map((c) => {
                   const style = getOutcomeStyle(c.outcome);
-                  const isActive = c.outcome === "activated" || c.outcome === "already_active" || c.outcome === "active_managed" || c.outcome === "updated";
+                  const isActive = c.outcome === "activated" || c.outcome === "already_active" || c.outcome === "updated";
                   const isSkipped = c.outcome.startsWith("skipped_");
 
                   return (
@@ -227,14 +316,40 @@ export function MarketsView() {
                         {fmtCompetitiveness(c.competitiveness)}
                       </td>
 
-                      {/* Reward score */}
+                      {/* Composite score */}
                       <td className="px-4 py-3 text-right tabular-nums font-mono text-xs font-semibold">
+                        {fmtScore(c.compositeScore)}
+                      </td>
+
+                      {/* Reward score */}
+                      <td className="px-4 py-3 text-right tabular-nums font-mono text-xs text-muted-foreground">
                         {fmtScore(c.rewardScore)}
                       </td>
 
                       {/* rewardsMaxSpread */}
                       <td className="px-4 py-3 text-right tabular-nums font-mono text-xs text-muted-foreground">
                         {fmtSpread(c.rewardsMaxSpread)}
+                      </td>
+
+                      {/* Bid Depth (BUY-side only — where we place LP orders) */}
+                      <td className={cn(
+                        "px-4 py-3 text-right tabular-nums font-mono text-xs",
+                        c.depthBidUsdc === 0 ? "text-muted-foreground/40" :
+                        c.depthBidUsdc >= 300 ? "text-emerald-600 dark:text-emerald-400" :
+                        "text-muted-foreground",
+                      )}>
+                        {fmtDepth(c.depthBidUsdc)}
+                      </td>
+
+                      {/* Fill Risk */}
+                      <td className={cn(
+                        "px-4 py-3 text-right tabular-nums font-mono text-xs",
+                        c.fillRisk === 0 ? "text-emerald-600 dark:text-emerald-400" :
+                        c.fillRisk < 10 ? "text-muted-foreground" :
+                        c.fillRisk < 50 ? "text-amber-500" :
+                        "text-rose-500",
+                      )}>
+                        {fmtFillRisk(c.fillRisk)}
                       </td>
 
                       {/* Min order size */}

@@ -1,5 +1,5 @@
 {
-  "id": "f6dbaa79-e122-4c8a-962a-91cf7c4d54ee",
+  "id": "2cddfaa0-f402-432b-a884-12843ee917c6",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -1613,6 +1613,34 @@
         },
         "volume_24h": {
           "name": "volume_24h",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'0'"
+        },
+        "depth_bid_usdc": {
+          "name": "depth_bid_usdc",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'0'"
+        },
+        "depth_ask_usdc": {
+          "name": "depth_ask_usdc",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'0'"
+        },
+        "fill_risk": {
+          "name": "fill_risk",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'0'"
+        },
+        "composite_score": {
+          "name": "composite_score",
           "type": "numeric",
           "primaryKey": false,
           "notNull": true,

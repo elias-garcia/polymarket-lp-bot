@@ -233,6 +233,9 @@ const orderbookSchema = z.object({
   asks: z.array(orderbookLevelSchema),
 });
 
+/** POST /books returns an array — one entry per requested token_id. */
+const orderbookBatchSchema = z.array(orderbookSchema);
+
 const midpointSchema = z
   .object({ mid: z.string() })
   .transform((res) => parseFloat(res.mid));
@@ -754,21 +757,50 @@ export async function createHttpClobAdapter({
   // ── read ──────────────────────────────────────────────────────
 
   async function getOrderbook(tokenId: TokenId): Promise<Orderbook> {
-    const path = `/book?token_id=${tokenId}`;
-    const book = await request(
-      apiUrl,
-      "GET",
-      path,
-      headers("GET", path),
-      orderbookSchema,
-      log,
-    );
+    // Use POST /books instead of GET /book.
+    // The GET endpoint is aggressively CDN-cached and frequently returns stale
+    // or incomplete (raw single-token) data. The POST endpoint bypasses CDN
+    // caching entirely and always returns the full MERGED order book — the same
+    // data the Polymarket website uses.
+    const path = `/books`;
+    const url = `${apiUrl}${path}`;
+    const body = JSON.stringify([{ token_id: tokenId }]);
+
+    log.debug({ method: "POST", path, body }, "HTTP → request");
+
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body,
+    });
+
+    if (!res.ok) {
+      const text = await res.text();
+      log.warn({ method: "POST", path, status: res.status, responseBody: text }, "HTTP ← error response");
+      throw new Error(`POST ${path} failed (${res.status.toString()}): ${text}`);
+    }
+
+    const json: unknown = await res.json();
+    log.debug({ method: "POST", path, status: res.status, body: json }, "HTTP ← response");
+    const books = orderbookBatchSchema.parse(json);
+
+    if (books.length === 0) {
+      throw new Error(`POST ${path} returned empty array for token ${tokenId}`);
+    }
+
+    const book = books[0]!;
+
+    // The CLOB API returns bids in ASCENDING order (worst→best) and asks in
+    // DESCENDING order (worst→best). Downstream code expects bids[0] = best
+    // bid (highest) and asks[0] = best ask (lowest), so sort them here.
+    const sortedBids = [...book.bids].sort((a, b) => b.price - a.price);
+    const sortedAsks = [...book.asks].sort((a, b) => a.price - b.price);
 
     return {
       marketId: book.asset_id,
       tokenId,
-      bids: book.bids,
-      asks: book.asks,
+      bids: sortedBids,
+      asks: sortedAsks,
       timestamp: new Date(),
     };
   }

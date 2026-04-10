@@ -207,13 +207,17 @@ export function createDataFeedEngine({
     }
 
     if (bestBid === undefined || bestAsk === undefined) {
-      log.debug(
+      log.info(
         { market: msg.market, bestBid, bestAsk, changeCount: msg.price_changes.length },
-        "price_change: missing best_bid or best_ask for YES token",
+        "price_change: missing best_bid or best_ask for YES token — skipping midpoint update",
       );
       return;
     }
 
+    log.info(
+      { marketId: msg.market, bestBid, bestAsk, currentMid: market.midpoint },
+      "price_change: received best_bid/best_ask",
+    );
     emitMidpointIfChanged(msg.market, market, bestBid, bestAsk, new Date());
   }
 
@@ -277,25 +281,35 @@ export function createDataFeedEngine({
     timestamp: Date,
   ): void {
     if (bestBid <= 0 || bestAsk <= 0) {
+      log.info(
+        { marketId, bestBid, bestAsk },
+        "emitMidpointIfChanged: skipping — bestBid or bestAsk is zero",
+      );
       return;
     }
 
     const mid = (bestBid + bestAsk) / 2;
 
-    if (mid !== market.midpoint) {
+    if (mid === market.midpoint) {
       log.info(
-        { marketId, oldMid: market.midpoint, newMid: mid, bestBid, bestAsk },
-        "Midpoint updated",
+        { marketId, mid, bestBid, bestAsk },
+        "emitMidpointIfChanged: midpoint unchanged — no event emitted",
       );
-      bus.emit("midpoint:updated", {
-        marketId,
-        oldPrice: market.midpoint,
-        newPrice: mid,
-        bestBid,
-        bestAsk,
-        timestamp,
-      });
+      return;
     }
+
+    log.info(
+      { marketId, oldMid: market.midpoint, newMid: mid, bestBid, bestAsk },
+      "Midpoint updated",
+    );
+    bus.emit("midpoint:updated", {
+      marketId,
+      oldPrice: market.midpoint,
+      newPrice: mid,
+      bestBid,
+      bestAsk,
+      timestamp,
+    });
   }
 
   // ─── Lifecycle ────────────────────────────────────────────────

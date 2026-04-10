@@ -17,5 +17,4 @@ export type Env = {
    * When absent, orders use signatureType=0 (EOA) — functional but not visible in the UI.
    */
   PROXY_WALLET_ADDRESS?: Hex | undefined;
-
 };

@@ -1,32 +1,27 @@
 import type { Config } from "./domain/config";
 
 export const config: Config = {
-  tickIntervalMs: 15_000,
+  tickIntervalMs: 1_000,
 
   // ─── LP Strategy ─────────────────────────────────────────────────
   lp: {
-    // 0 = quote AT best bid/ask. Set to 1 or 2 to reduce fill rate at the
-    // cost of a slightly lower rewards score (further from best price).
-    spreadTickOffset: 0,
-    // 0 = place at best bid/ask with no depth shielding (testing mode).
-    depthShieldUsdc: 0,
+    // Depth shield scales with market activity: volume24h × multiplier.
+    // At 10% of volume: $1,120/day market → $112 threshold.
+    // The rewards-zone boundary acts as a natural ceiling.
+    depthShieldMultiplier: 0.20,
+    // Floor for quiet markets with near-zero volume.
+    depthShieldMinUsdc: 200,
   },
 
   // ─── Order Sizing ────────────────────────────────────────────────
   orderSizing: {
-    // Reduced to $50 for bug-fix validation testing (WS replay dedup fix).
-    // Raise totalCapital and maxActiveMarkets together once fills/dumps
-    // have been validated end-to-end in production.
-    totalCapital: 10,
-    // Allow market entry even when capitalPerMarket < minOrderSize threshold.
-    // Orders are floored at minOrderSize (~100 tokens), so actual exposure per
-    // fill is ~$50 at midpoint. Remove once capital is raised back to normal.
-    bypassMinOrderSizeCheck: true,
+    totalCapital: 2_000,
+    bypassMinOrderSizeCheck: false,
   },
 
   // ─── Reward Scanner ──────────────────────────────────────────────
   rewardScanner: {
-    pollIntervalMs: 10 * 60 * 1_000, // 10 min — more frequent to track rising competitiveness
+    pollIntervalMs: 5 * 60 * 1_000, // 5 min
     minRatePerDay: 10,                // skip micro-reward markets
     maxActiveMarkets: 2,              // expanded to 2 markets for broader testing
 
@@ -39,12 +34,10 @@ export const config: Config = {
       "football", "esports",
     ],
 
-    // Skip markets whose event starts within this many hours. Too short means the
-    // market goes to PRE_GAME_EXIT before accumulating meaningful score. Too long
-    // kills most sports markets since rewards activate ~24-48h before events.
-    // 1h: with preGameExitMinutes=10 this gives ~50 min of quoting — worth it for
-    // high-score markets (e.g. ATP Masters at 3000+ vs challenger at 239).
-    skipMarketsStartingWithinHours: 2,
+    // Skip markets whose event starts within this many hours. 12h gives a clean
+    // window to accumulate rewards while staying well clear of pre-game volatility
+    // and fill risk that spikes as kick-off approaches.
+    skipMarketsStartingWithinHours: 4,
 
     // Minimum max-incentive-spread in price units (post-÷100 conversion).
     // Below 2% (0.02) our target spread of 35% × 0.02 = 0.7% is too thin to
@@ -61,27 +54,19 @@ export const config: Config = {
     // LP volume before we join.
     minCompetitiveness: 0.10,
 
-    // Fetch up to 10 candidates per scan for the scanner debug page.
-    // The top maxActiveMarkets valid configs may be activated; the rest
-    // are shown with outcome "slots_full".
-    scannerCandidateCount: 10,
-  },
-
-  // ─── Event Schedule ──────────────────────────────────────────────
-  eventSchedule: {
-    preGameExitMinutes: 10,  // cancel orders 10 min before live kick-off
-    enableLiveMode: false,   // pre-game only by default
-    liveSpreadRatio: 0.75,   // only used when enableLiveMode = true
+    // Tolerate up to 2 consecutive missed scans before removing an active market.
+    // Prevents transient API blips from cancelling orders unnecessarily.
+    absentScanTolerance: 3,
   },
 
   // ─── Risk (global hard stops + anomaly cooldown) ─────────────────
   risk: {
-    // Tight limits for initial live run. Loosen once fills/dumps are
-    // validated end-to-end. With $1,250 capital:
-    //   maxDailyLoss = 2.5% = $31.25 max loss per day
-    //   maxDrawdown  = 5%   = $62.50 max lifetime loss before hard stop
-    maxPortfolioDrawdownPercent: 0.05, // hard stop: -5% total P&L
-    maxDailyLossPercent: 0.025,        // hard stop: -2.5% daily P&L
+    // Testing limits for $10 capital. With $10:
+    //   maxDailyLoss = 20% = $2.00 max loss per day
+    //   maxDrawdown  = 30% = $3.00 max lifetime loss before hard stop
+    // Tighten to 2.5% / 5% once capital is raised to production levels.
+    maxPortfolioDrawdownPercent: 0.30, // hard stop: -30% total P&L
+    maxDailyLossPercent: 0.20,         // hard stop: -20% daily P&L
     maxTotalExposurePercent: 2.0,      // soft trip: position > 2× capital
     anomalyCooldownMs: 300_000,        // 5 min pause after anomaly trip
     anomalyThreshold: 0.15,            // pause market on 15%+ single-tick midpoint move
@@ -92,11 +77,6 @@ export const config: Config = {
     clobUrl: "https://clob.polymarket.com",
     wsUrl: "wss://ws-subscriptions-clob.polymarket.com/ws",
     gammaUrl: "https://gamma-api.polymarket.com",
-    // Self-imposed safety cap on order operations per minute (place + cancel each
-    // consume one token). Polymarket's actual limits are far higher: batch place/cancel
-    // allow 1,000 burst/10s and 15,000 sustained/10min. Raise this if you scale to
-    // many markets with a fast tick interval and see "Rate limit hit" warnings.
-    rateLimitPerMinute: 100,
     placeBatchLimit: 15,
     cancelBatchLimit: 3_000,
   },

@@ -4,11 +4,9 @@ import type {
   MidpointUpdatedEvent,
   LpSpreadCalculatedEvent,
   LpDumpCompletedEvent,
-  EventStartedEvent,
   MarketPhaseChangedEvent,
 } from "../domain/events";
 import type { MarketId } from "../domain/market";
-import type { Config } from "../domain/config";
 import type { StateStore } from "../core/state";
 import type { LogAdapter } from "../domain/log";
 import type { Engine } from "./index";
@@ -32,26 +30,21 @@ import { isMidpointSafeToQuote } from "../pure/lp-spread";
  *   - Initial placement (no orders yet)
  *   - Best bid/ask changed (book moved, our orders are stale)
  *   - Dump completed (orders were cancelled, need fresh ones)
- *   - Live mode started (switch to wider spread offset)
  */
 
 export type LpSpreadEngineDeps = {
   bus: EventEmitter<BotEvents>;
   store: StateStore;
-  config: Config;
   log: LogAdapter;
 };
 
 export function createLpSpreadEngine({
   bus,
   store,
-  config,
   log,
 }: LpSpreadEngineDeps): Engine {
   // Track last emitted spread per market to avoid redundant re-posts
   const lastEmitted = new Map<MarketId, LpSpreadCalculatedEvent>();
-  // Track markets that are in live mode (wider offset)
-  const liveModeMarkets = new Set<MarketId>();
 
   // ─── Core Calculation ─────────────────────────────────────────────
 
@@ -66,7 +59,7 @@ export function createLpSpreadEngine({
     if (market === undefined || marketConfig === undefined) return;
     if (market.midpoint === 0) return;
     if (market.circuitBreaker.tripped) return;
-    if (market.phase !== "ACTIVE" && market.phase !== "LIVE") return;
+    if (market.phase !== "ACTIVE") return;
 
     // Don't quote at extreme midpoints (< 0.10 or > 0.90)
     if (!isMidpointSafeToQuote(market.midpoint)) {
@@ -108,17 +101,11 @@ export function createLpSpreadEngine({
 
     const effectiveTrigger = trigger ?? "drift";
 
-    // Normal mode: place AT the best bid/ask (ticksBehind = 0) to minimise s/v.
-    // We sit at the back of the queue behind existing resting depth.
-    // Live mode: wider offset to reduce fill risk on in-play markets.
-    const isLive = liveModeMarkets.has(marketId);
-    const ticksBehind = isLive
-      ? config.eventSchedule.liveTicksBehind ?? 3
-      : config.lp.spreadTickOffset;
-
+    // Quote AT the best bid/ask. The depth-shield walk in order-manager-engine
+    // steps us back only as far as needed to have enough USDC queued ahead.
     const tick = market.tickSize;
-    const bidPrice = computeBidPrice(market.bestBid, tick, ticksBehind);
-    const askPrice = computeAskPrice(market.bestAsk, tick, ticksBehind);
+    const bidPrice = computeBidPrice(market.bestBid, tick);
+    const askPrice = computeAskPrice(market.bestAsk, tick);
 
     const totalSpread = askPrice - bidPrice;
     const spreadRatio = marketConfig.rewardsMaxSpread > 0
@@ -182,9 +169,7 @@ export function createLpSpreadEngine({
         bestAsk: market.bestAsk.toFixed(4),
         totalSpread: totalSpread.toFixed(4),
         spreadRatio: spreadRatio.toFixed(3),
-        ticksBehind,
         trigger: effectiveTrigger,
-        isLive,
       },
       "LP spread calculated",
     );
@@ -245,21 +230,10 @@ export function createLpSpreadEngine({
     }
   }
 
-  function onEventStarted(event: EventStartedEvent): void {
-    if (event.liveModeEnabled) {
-      liveModeMarkets.add(event.marketId);
-      log.info({ marketId: event.marketId }, "Live mode enabled — switching to wide spreads");
-      calculateForMarket(event.marketId, "initial");
-    } else {
-      log.info({ marketId: event.marketId }, "Event started, live mode off — staying flat");
-    }
-  }
-
   return {
     start(): Promise<void> {
       bus.on("midpoint:updated", onMidpointUpdated);
       bus.on("lp:dump-completed", onDumpCompleted);
-      bus.on("schedule:event-started", onEventStarted);
       bus.on("market:phase-changed", onPhaseChanged);
       log.info({}, "LP Spread engine started (book-anchored mode)");
       return Promise.resolve();
@@ -282,7 +256,7 @@ export function createLpSpreadEngine({
         const market = state.markets[marketId];
         if (
           market !== undefined &&
-          (market.phase === "ACTIVE" || market.phase === "LIVE") &&
+          market.phase === "ACTIVE" &&
           market.midpoint > 0
         ) {
           calculateForMarket(marketId, "initial");
@@ -300,10 +274,8 @@ export function createLpSpreadEngine({
     stop(): Promise<void> {
       bus.removeListener("midpoint:updated", onMidpointUpdated);
       bus.removeListener("lp:dump-completed", onDumpCompleted);
-      bus.removeListener("schedule:event-started", onEventStarted);
       bus.removeListener("market:phase-changed", onPhaseChanged);
       lastEmitted.clear();
-      liveModeMarkets.clear();
       log.info({}, "LP Spread engine stopped");
       return Promise.resolve();
     },

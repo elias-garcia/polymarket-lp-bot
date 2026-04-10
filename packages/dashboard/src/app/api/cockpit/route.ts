@@ -9,8 +9,6 @@ import {
   midpointEvents,
   fillEvents,
   lpDumpCompletedEvents,
-  schedulePreGameExitEvents,
-  scheduleEventStartedEvents,
   circuitTrippedEvents,
 } from "@polymarket/shared/schema";
 import { desc, eq, not, gte, sql } from "drizzle-orm";
@@ -25,7 +23,7 @@ import { NextResponse } from "next/server";
  *   - Quoting info (order ladder, s/v ratio, 24h spread history)
  *   - Fill/dump accounting (fill count, total spread cost)
  *   - Reward earnings (epoch totals, efficiency)
- *   - Schedule info (pre-game exit countdown, live mode flag)
+ *   - Event start time (for display)
  *
  * Unrealized P&L is intentionally omitted — this bot dumps immediately
  * after fills and we only care about realized spread costs.
@@ -41,8 +39,6 @@ export async function GET(): Promise<Response> {
     states,
     latestResets,
     recentSpreads,
-    recentExits,
-    recentStarts,
     recentTrips,
     latestMidpoints,
     earningsRows,
@@ -74,20 +70,6 @@ export async function GET(): Promise<Response> {
       .from(lpSpreadEvents)
       .where(gte(lpSpreadEvents.timestamp, twentyFourHoursAgo))
       .orderBy(lpSpreadEvents.timestamp),
-
-    // Recent pre-game exits (countdown info)
-    db
-      .select()
-      .from(schedulePreGameExitEvents)
-      .where(gte(schedulePreGameExitEvents.timestamp, twentyFourHoursAgo))
-      .orderBy(desc(schedulePreGameExitEvents.timestamp)),
-
-    // Recent event starts (live mode status)
-    db
-      .select()
-      .from(scheduleEventStartedEvents)
-      .where(gte(scheduleEventStartedEvents.timestamp, twentyFourHoursAgo))
-      .orderBy(desc(scheduleEventStartedEvents.timestamp)),
 
     // Recent circuit trips (alerts panel)
     db
@@ -204,30 +186,10 @@ export async function GET(): Promise<Response> {
     spreadHistoryMap.set(sp.marketId, hist);
   }
 
-  // Most recent pre-game exit per market
-  const exitMap = new Map<string, { eventStartTime: string; minutesRemaining: number; timestamp: string }>();
-  for (const ex of recentExits) {
-    if (!exitMap.has(ex.marketId)) {
-      exitMap.set(ex.marketId, {
-        eventStartTime: ex.eventStartTime.toISOString(),
-        minutesRemaining: Number(ex.minutesRemaining),
-        timestamp: ex.timestamp.toISOString(),
-      });
-    }
-  }
-
-  // Live mode flag per market
-  const liveModeMap = new Map<string, boolean>();
-  for (const ev of recentStarts) {
-    if (!liveModeMap.has(ev.marketId)) {
-      liveModeMap.set(ev.marketId, ev.liveModeEnabled);
-    }
-  }
-
   // ── Phase priority sort ──────────────────────────────────────────
 
   const phasePriority: Record<string, number> = {
-    ACTIVE: 0, LIVE: 1, ELIGIBLE: 2, PRE_GAME_EXIT: 3, DISABLED: 4,
+    ACTIVE: 0, ELIGIBLE: 1, DISABLED: 2,
   };
 
   // ── Build market rows ────────────────────────────────────────────
@@ -238,8 +200,6 @@ export async function GET(): Promise<Response> {
     const spread = latestSpreadMap.get(c.marketId) ?? null;
     const spreadHistory = spreadHistoryMap.get(c.marketId) ?? [];
     const book = bookMap.get(c.marketId) ?? null;
-    const preGameExit = exitMap.get(c.marketId) ?? null;
-    const liveMode = liveModeMap.get(c.marketId) ?? false;
     const fillCount = fillCountMap.get(c.marketId) ?? 0;
     const dump = dumpMap.get(c.marketId) ?? { dumpCount: 0, totalDumpCost: 0 };
 
@@ -286,8 +246,6 @@ export async function GET(): Promise<Response> {
       svRatio,
       spreadHistory,
       book,
-      preGameExit,
-      liveMode,
       fillCount,
       dumpCount: dump.dumpCount,
       totalDumpCost: dump.totalDumpCost,
@@ -322,6 +280,7 @@ export async function GET(): Promise<Response> {
   }));
 
   return NextResponse.json({
+    tradingMode: (process.env.TRADING_MODE ?? "paper") as "paper" | "live",
     markets,
     totals: {
       totalRealized,

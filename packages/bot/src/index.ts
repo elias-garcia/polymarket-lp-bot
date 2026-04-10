@@ -126,6 +126,8 @@ async function main(): Promise<void> {
     maxExpectedSvRatio: config.rewardScanner.maxExpectedSvRatio,
     minCompetitiveness: config.rewardScanner.minCompetitiveness,
     bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
+    depthShieldMultiplier: config.lp.depthShieldMultiplier,
+    depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
     log: log.child("rewards"),
   });
 
@@ -280,13 +282,11 @@ async function main(): Promise<void> {
     createEventScheduleEngine({
       bus,
       store,
-      config,
       log: log.child("event-schedule"),
     }),
     createLpSpreadEngine({
       bus,
       store,
-      config,
       log: log.child("lp-spread"),
     }),
     createOrderManagerEngine({
@@ -330,7 +330,6 @@ async function main(): Promise<void> {
     {
       activeMarkets: Object.keys(store.getState().markets).length,
       maxMarkets: config.rewardScanner.maxActiveMarkets,
-      liveMode: config.eventSchedule.enableLiveMode,
     },
     "LP Bot is running",
   );

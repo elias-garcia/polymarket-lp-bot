@@ -81,8 +81,6 @@ type MarketRow = {
   svRatio: number | null;
   spreadHistory: SpreadEvent[];
   book: { bestBid: number; bestAsk: number } | null;
-  preGameExit: { eventStartTime: string; minutesRemaining: number; timestamp: string } | null;
-  liveMode: boolean;
   fillCount: number;
   dumpCount: number;
   totalDumpCost: number;
@@ -105,6 +103,7 @@ type Totals = {
 };
 
 type CockpitData = {
+  tradingMode: "paper" | "live";
   markets: MarketRow[];
   totals: Totals;
   circuitTrips: CircuitTrip[];
@@ -167,8 +166,6 @@ function MarketStatusBadge({
 }): React.JSX.Element {
   if (state?.hardTripped) return <Badge variant="danger">Hard Tripped</Badge>;
   if (state?.tripped) return <Badge variant="warning">Tripped</Badge>;
-  if (config.status === "PRE_GAME_EXIT") return <Badge variant="violet">Pre-Game</Badge>;
-  if (config.status === "LIVE") return <Badge variant="warning">Live</Badge>;
   if (config.status === "ACTIVE") return <Badge variant="success">Active</Badge>;
   if (config.status === "DISABLED") return <Badge variant="danger">Disabled</Badge>;
   if (config.status === "ELIGIBLE") return <Badge variant="secondary">Eligible</Badge>;
@@ -289,7 +286,6 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
     svRatio,
     spreadHistory,
     book,
-    preGameExit,
     fillCount,
     dumpCount,
     totalDumpCost,
