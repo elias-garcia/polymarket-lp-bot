@@ -57,6 +57,10 @@ export const config: Config = {
     // Tolerate up to 2 consecutive missed scans before removing an active market.
     // Prevents transient API blips from cancelling orders unnecessarily.
     absentScanTolerance: 3,
+
+    // All genuine LP reward markets carry 0 bps maker fees.
+    // Any non-zero value is an anomaly — skip it to avoid paying fees on fills.
+    maxMakerFeeBps: 0,
   },
 
   // ─── Risk (global hard stops + anomaly cooldown) ─────────────────

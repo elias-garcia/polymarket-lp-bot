@@ -144,6 +144,14 @@ export type RewardScannerConfig = {
    * Default: 2.
    */
   absentScanTolerance?: number;
+  /**
+   * Maximum maker fee in basis points to accept for a market.
+   * Markets with a higher maker_base_fee from the CLOB are skipped — even a
+   * single adverse fill at 1000 bps (10%) wipes out many hours of LP rewards.
+   * Most genuine reward markets carry 0 bps. Suggested: 50 (0.5%).
+   * When undefined, no cap is applied.
+   */
+  maxMakerFeeBps?: number;
 };
 
 // ─── Risk Config ─────────────────────────────────────────────────────

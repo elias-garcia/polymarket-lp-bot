@@ -150,7 +150,7 @@ export type SkippedMarket = {
   depthAskUsdc?: number;
   fillRisk?: number;
   compositeScore?: number;
-  reason: "capital_too_low" | "starts_too_soon" | "no_event_schedule" | "spread_too_narrow" | "sv_too_high" | "no_depth_room" | "low_competitiveness" | "clob_failed" | "token_ids" | "no_min_size" | "insufficient_bid_depth" | "midpoint_out_of_range";
+  reason: "capital_too_low" | "starts_too_soon" | "no_event_schedule" | "spread_too_narrow" | "sv_too_high" | "no_depth_room" | "low_competitiveness" | "clob_failed" | "token_ids" | "no_min_size" | "insufficient_bid_depth" | "midpoint_out_of_range" | "high_maker_fee";
   /** For capital_too_low: the minimum order size required. */
   minOrderSize?: number;
   /** For capital_too_low: the minimum capitalPerMarket needed to trade this market. */
@@ -229,6 +229,14 @@ export type HttpRewardsAdapterDeps = {
    * Default: 0.
    */
   depthShieldMinUsdc?: number | undefined;
+  /**
+   * Maximum maker fee rate in basis points to accept. Markets with a higher
+   * maker_base_fee are skipped — the fee erodes fill P&L and makes the LP
+   * strategy unprofitable on any adverse fill.
+   * Typical reward markets: 0 bps. Avoid anything above ~50 bps.
+   * When undefined, no cap is applied.
+   */
+  maxMakerFeeBps?: number | undefined;
   log: LogAdapter;
 };
 
@@ -290,6 +298,7 @@ export function createHttpRewardsAdapter({
   bypassMinOrderSizeCheck,
   depthShieldMultiplier = 0,
   depthShieldMinUsdc = 0,
+  maxMakerFeeBps,
   log,
 }: HttpRewardsAdapterDeps): HttpRewardsAdapter {
   const baseUrl = apiConfig.clobUrl;
@@ -716,6 +725,22 @@ export function createHttpRewardsAdapter({
         "Skipping market — insufficient BUY-side depth within rewards zone to satisfy shield",
       );
       return { ok: false, skip: { ...clobBaseSkip, reason: "insufficient_bid_depth" } };
+    }
+
+    // Guard: skip markets with an excessive maker fee. A fill at, say, 1000 bps
+    // (10%) turns any LP profit into a guaranteed loss and makes dump orders
+    // prohibitively expensive. Most legitimate reward markets carry 0 bps.
+    if (maxMakerFeeBps !== undefined && clobMarket.makerFeeRate > maxMakerFeeBps) {
+      log.debug(
+        {
+          conditionId: market.conditionId,
+          title: market.question,
+          makerFeeRate: clobMarket.makerFeeRate,
+          maxMakerFeeBps,
+        },
+        "Skipping market — maker fee exceeds maximum allowed",
+      );
+      return { ok: false, skip: { ...clobBaseSkip, reason: "high_maker_fee" } };
     }
 
     const maxPosition = Math.ceil((capitalPerMarket / mid) * 3);
