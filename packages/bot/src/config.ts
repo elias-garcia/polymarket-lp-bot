@@ -23,7 +23,7 @@ export const config: Config = {
   rewardScanner: {
     pollIntervalMs: 5 * 60 * 1_000, // 5 min
     minRatePerDay: 10,                // skip micro-reward markets
-    maxActiveMarkets: 2,              // expanded to 2 markets for broader testing
+    maxActiveMarkets: 2,
 
     // Category filter: one API call is made per slug (results are rate-sorted
     // per slug — combining them in a single request breaks the sort order).
@@ -37,7 +37,7 @@ export const config: Config = {
     // Skip markets whose event starts within this many hours. 12h gives a clean
     // window to accumulate rewards while staying well clear of pre-game volatility
     // and fill risk that spikes as kick-off approaches.
-    skipMarketsStartingWithinHours: 4,
+    skipMarketsStartingWithinHours: 6,
 
     // Minimum max-incentive-spread in price units (post-÷100 conversion).
     // Below 2% (0.02) our target spread of 35% × 0.02 = 0.7% is too thin to
@@ -61,12 +61,11 @@ export const config: Config = {
 
   // ─── Risk (global hard stops + anomaly cooldown) ─────────────────
   risk: {
-    // Testing limits for $10 capital. With $10:
-    //   maxDailyLoss = 20% = $2.00 max loss per day
-    //   maxDrawdown  = 30% = $3.00 max lifetime loss before hard stop
-    // Tighten to 2.5% / 5% once capital is raised to production levels.
-    maxPortfolioDrawdownPercent: 0.30, // hard stop: -30% total P&L
-    maxDailyLossPercent: 0.20,         // hard stop: -20% daily P&L
+    // Hard stops scaled for $2,000 capital:
+    //   maxDailyLoss =  5% = $100/day before daily halt
+    //   maxDrawdown  = 10% = $200 lifetime loss before emergency stop
+    maxPortfolioDrawdownPercent: 0.10, // hard stop: -10% total P&L  ($200)
+    maxDailyLossPercent: 0.05,         // hard stop:  -5% daily P&L  ($100)
     maxTotalExposurePercent: 2.0,      // soft trip: position > 2× capital
     anomalyCooldownMs: 300_000,        // 5 min pause after anomaly trip
     anomalyThreshold: 0.15,            // pause market on 15%+ single-tick midpoint move
