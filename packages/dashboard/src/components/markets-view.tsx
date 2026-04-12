@@ -25,6 +25,7 @@ type Candidate = {
   depthBidUsdc: number;
   depthAskUsdc: number;
   fillRisk: number;
+  marketShareFactor: number;
   compositeScore: number;
 };
 
@@ -64,6 +65,7 @@ const OUTCOME_STYLES: Record<string, OutcomeStyle> = {
   skipped_token_ids:               { label: "Missing Tokens", variant: "outline",  className: "text-rose-600 border-rose-400" },
   skipped_insufficient_bid_depth:  { label: "Low Bid Depth",  variant: "outline",  className: "text-orange-600 border-orange-400" },
   skipped_midpoint_out_of_range:   { label: "Mid Out of Range", variant: "outline", className: "text-slate-500 border-slate-400" },
+  skipped_high_maker_fee:          { label: "High Maker Fee",   variant: "outline", className: "text-rose-600 border-rose-400" },
 };
 
 function getOutcomeStyle(outcome: string): OutcomeStyle {
@@ -106,11 +108,25 @@ function fmtFillRisk(n: number): string {
   return n.toFixed(1);
 }
 
+function fmtShare(n: number): string {
+  if (n === 0) return "—";
+  if (n < 0.0001) return "<0.01%";
+  if (n >= 0.10) return `${(n * 100).toFixed(1)}%`;
+  return `${(n * 100).toFixed(2)}%`;
+}
+
+function fmtEstEarnings(ratePerDay: number, marketShareFactor: number): string {
+  const daily = ratePerDay * marketShareFactor;
+  if (daily === 0) return "—";
+  if (daily < 0.01) return "<$0.01";
+  return `$${daily.toFixed(2)}`;
+}
+
 const fetcher = (url: string) => fetch(url).then((r) => r.json()) as Promise<ScanData>;
 
 // ─── Sorting ──────────────────────────────────────────────────────
 
-type SortKey = "rank" | "ratePerDay" | "competitiveness" | "compositeScore" | "rewardScore" | "rewardsMaxSpread" | "depthBidUsdc" | "fillRisk" | "minOrderSize" | "volume24h";
+type SortKey = "rank" | "ratePerDay" | "competitiveness" | "compositeScore" | "rewardScore" | "rewardsMaxSpread" | "depthBidUsdc" | "fillRisk" | "marketShareFactor" | "minOrderSize" | "volume24h";
 type SortDir = "asc" | "desc";
 
 function sortCandidates(candidates: Candidate[], key: SortKey, dir: SortDir): Candidate[] {
@@ -143,7 +159,7 @@ function Th({ col, label, align = "right", sortKey, sortDir, onSort }: {
     <th
       onClick={() => onSort(col)}
       className={cn(
-        "px-4 py-3 text-xs font-medium cursor-pointer select-none whitespace-nowrap",
+        "px-4 py-3 text-sm font-medium cursor-pointer select-none whitespace-nowrap",
         "text-muted-foreground hover:text-foreground",
         isActive && "text-foreground",
       )}
@@ -179,7 +195,7 @@ export function MarketsView() {
 
   if (isLoading) {
     return (
-      <div className="flex items-center justify-center py-20 text-muted-foreground text-sm gap-2">
+      <div className="flex items-center justify-center py-20 text-muted-foreground text-base gap-2">
         <RefreshCw className="h-4 w-4 animate-spin" />
         Loading scan data…
       </div>
@@ -188,7 +204,7 @@ export function MarketsView() {
 
   if (error || !data) {
     return (
-      <div className="flex items-center justify-center py-20 text-destructive text-sm">
+      <div className="flex items-center justify-center py-20 text-destructive text-base">
         Failed to load scanner data
       </div>
     );
@@ -198,7 +214,7 @@ export function MarketsView() {
     return (
       <div className="flex flex-col items-center justify-center py-20 gap-3 text-muted-foreground">
         <ScanSearch className="h-8 w-8 opacity-40" />
-        <p className="text-sm">No scan data yet — waiting for first scanner run.</p>
+        <p className="text-base">No scan data yet — waiting for first scanner run.</p>
       </div>
     );
   }
@@ -218,10 +234,10 @@ export function MarketsView() {
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-3">
           <ScanSearch className="h-4 w-4 text-muted-foreground" />
-          <span className="text-sm font-medium">Last scan</span>
-          <span className="text-sm text-muted-foreground">{fmtRelTime(scannedAt)}</span>
+          <span className="text-base font-medium">Last scan</span>
+          <span className="text-base text-muted-foreground">{fmtRelTime(scannedAt)}</span>
         </div>
-        <div className="flex items-center gap-3 text-xs text-muted-foreground">
+        <div className="flex items-center gap-3 text-sm text-muted-foreground">
           <span>
             <span className="font-semibold text-foreground">{active}</span> active
           </span>
@@ -243,24 +259,26 @@ export function MarketsView() {
       {/* Candidate table */}
       <Card>
         <CardContent className="p-0">
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b bg-muted/30">
+          <div className="overflow-auto max-h-[calc(100vh-10rem)]">
+            <table className="w-full text-base">
+              <thead className="sticky top-0 z-10">
+                <tr className="border-b bg-muted/30 backdrop-blur-sm">
                   <Th col="rank"            label="#"        align="left"  sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Market</th>
+                  <th className="px-4 py-3 text-left text-sm font-medium text-muted-foreground">Market</th>
                   <Th col="ratePerDay"      label="Rate/Day"             sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="competitiveness" label="Comp"                 sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="compositeScore"  label="C.Score"              sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="rewardScore"     label="R.Score"              sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="rewardsMaxSpread" label="Max Sprd"            sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="depthBidUsdc"    label="Bid Depth"            sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="fillRisk"        label="Fill Risk"            sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="minOrderSize"    label="Min Size"             sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <th className="px-4 py-3 text-right text-xs font-medium text-muted-foreground w-28">Starts In</th>
+                  <Th col="depthBidUsdc"      label="Bid Depth"          sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="fillRisk"          label="Fill Risk"          sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="marketShareFactor" label="My Share"           sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <th className="px-4 py-3 text-right text-sm font-medium text-muted-foreground">Est. $/day</th>
+                  <Th col="minOrderSize"      label="Min Size"           sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <th className="px-4 py-3 text-right text-sm font-medium text-muted-foreground w-28">Starts In</th>
                   <Th col="volume24h"       label="Vol 24h"              sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground w-36 pl-6">Outcome</th>
-                  <th className="px-4 py-3 text-left text-xs font-medium text-muted-foreground">Detail</th>
+                  <th className="px-4 py-3 text-left text-sm font-medium text-muted-foreground w-36 pl-6">Outcome</th>
+                  <th className="px-4 py-3 text-left text-sm font-medium text-muted-foreground">Detail</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/50">
@@ -279,7 +297,7 @@ export function MarketsView() {
                       )}
                     >
                       {/* Rank */}
-                      <td className="px-4 py-3 tabular-nums text-muted-foreground text-xs font-mono">
+                      <td className="px-4 py-3 tabular-nums text-muted-foreground text-sm font-mono">
                         {c.rank}
                       </td>
 
@@ -287,20 +305,20 @@ export function MarketsView() {
                       <td className="px-4 py-3 max-w-xs">
                         <span
                           className={cn(
-                            "text-sm leading-tight line-clamp-2",
+                            "text-base leading-tight line-clamp-2",
                             isActive ? "font-medium text-foreground" : "text-muted-foreground",
                           )}
                           title={c.title}
                         >
                           {c.title}
                         </span>
-                        <span className="block text-[10px] text-muted-foreground/60 font-mono mt-0.5">
+                        <span className="block text-sm text-muted-foreground/60 font-mono mt-0.5">
                           {c.marketId.slice(0, 10)}…
                         </span>
                       </td>
 
                       {/* Rate/day */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-xs">
+                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
                         {fmtRate(c.ratePerDay)}
                       </td>
 
@@ -308,7 +326,7 @@ export function MarketsView() {
                           amber=moderate, red=crowded (over-served, comp > 1.0 means
                           total LP activity exceeds the reward pool benchmark) */}
                       <td className={cn(
-                        "px-4 py-3 text-right tabular-nums font-mono text-xs",
+                        "px-4 py-3 text-right tabular-nums font-mono text-sm",
                         c.competitiveness > 1.00 ? "text-rose-500" :
                         c.competitiveness > 0.50 ? "text-amber-500" :
                         "text-emerald-600 dark:text-emerald-400",
@@ -317,23 +335,23 @@ export function MarketsView() {
                       </td>
 
                       {/* Composite score */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-xs font-semibold">
+                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm font-semibold">
                         {fmtScore(c.compositeScore)}
                       </td>
 
                       {/* Reward score */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-xs text-muted-foreground">
+                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm text-muted-foreground">
                         {fmtScore(c.rewardScore)}
                       </td>
 
                       {/* rewardsMaxSpread */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-xs text-muted-foreground">
+                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm text-muted-foreground">
                         {fmtSpread(c.rewardsMaxSpread)}
                       </td>
 
                       {/* Bid Depth (BUY-side only — where we place LP orders) */}
                       <td className={cn(
-                        "px-4 py-3 text-right tabular-nums font-mono text-xs",
+                        "px-4 py-3 text-right tabular-nums font-mono text-sm",
                         c.depthBidUsdc === 0 ? "text-muted-foreground/40" :
                         c.depthBidUsdc >= 300 ? "text-emerald-600 dark:text-emerald-400" :
                         "text-muted-foreground",
@@ -343,7 +361,7 @@ export function MarketsView() {
 
                       {/* Fill Risk */}
                       <td className={cn(
-                        "px-4 py-3 text-right tabular-nums font-mono text-xs",
+                        "px-4 py-3 text-right tabular-nums font-mono text-sm",
                         c.fillRisk === 0 ? "text-emerald-600 dark:text-emerald-400" :
                         c.fillRisk < 10 ? "text-muted-foreground" :
                         c.fillRisk < 50 ? "text-amber-500" :
@@ -352,13 +370,33 @@ export function MarketsView() {
                         {fmtFillRisk(c.fillRisk)}
                       </td>
 
+                      {/* My Share — our estimated fraction of the reward pool.
+                          Green = meaningful (>5%), amber = thin (1–5%), red = diluted (<1%). */}
+                      <td className={cn(
+                        "px-4 py-3 text-right tabular-nums font-mono text-sm",
+                        c.marketShareFactor === 0    ? "text-muted-foreground/40" :
+                        c.marketShareFactor >= 0.05  ? "text-emerald-600 dark:text-emerald-400" :
+                        c.marketShareFactor >= 0.01  ? "text-amber-500" :
+                        "text-rose-500",
+                      )}>
+                        {fmtShare(c.marketShareFactor)}
+                      </td>
+
+                      {/* Estimated daily earnings = ratePerDay × marketShareFactor */}
+                      <td className={cn(
+                        "px-4 py-3 text-right tabular-nums font-mono text-sm",
+                        c.marketShareFactor === 0 ? "text-muted-foreground/40" : "text-foreground",
+                      )}>
+                        {fmtEstEarnings(c.ratePerDay, c.marketShareFactor)}
+                      </td>
+
                       {/* Min order size */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-xs text-muted-foreground">
+                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm text-muted-foreground">
                         {c.minOrderSize !== null ? c.minOrderSize.toLocaleString() : "—"}
                       </td>
 
                       {/* Event start time */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-xs">
+                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
                         {c.eventStartTime
                           ? (() => {
                               const started = new Date(c.eventStartTime).getTime() <= Date.now();
@@ -374,7 +412,7 @@ export function MarketsView() {
 
                       {/* 24h volume */}
                       <td className={cn(
-                        "px-4 py-3 text-right tabular-nums font-mono text-xs",
+                        "px-4 py-3 text-right tabular-nums font-mono text-sm",
                         c.volume24h === 0 ? "text-muted-foreground/40" :
                         c.volume24h < 1_000 ? "text-emerald-600 dark:text-emerald-400" :
                         c.volume24h < 10_000 ? "text-muted-foreground" :
@@ -387,14 +425,14 @@ export function MarketsView() {
                       <td className="px-4 py-3 pl-6">
                         <Badge
                           variant={style.variant}
-                          className={cn("text-xs whitespace-nowrap", style.className)}
+                          className={cn("text-sm whitespace-nowrap", style.className)}
                         >
                           {style.label}
                         </Badge>
                       </td>
 
                       {/* Detail */}
-                      <td className="px-4 py-3 text-xs text-muted-foreground font-mono">
+                      <td className="px-4 py-3 text-sm text-muted-foreground font-mono">
                         {c.outcomeDetail ?? "—"}
                       </td>
                     </tr>

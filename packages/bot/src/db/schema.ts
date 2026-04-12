@@ -225,6 +225,12 @@ export const rewardEarnings = pgTable(
      * Higher is better — used to rank markets for capital allocation.
      */
     efficiency: numeric("efficiency").notNull().default("0"),
+    /**
+     * Our wallet's share of the total reward pool for this market (0–100).
+     * Populated from the per-wallet /rewards/user/markets endpoint.
+     * Only available after epoch settlement (00:30 UTC); 0 during the day.
+     */
+    earningPercentage: numeric("earning_percentage").notNull().default("0"),
     fetchedAt: timestamp("fetched_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -300,6 +306,27 @@ export const lpDumpRequestedEvents = pgTable(
   (table) => [
     index("idx_lp_dump_requested_market").on(table.marketId),
     index("idx_lp_dump_requested_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── LP: lp:dump-failed ───────────────────────────────────────────
+// Written when all dump retry attempts are exhausted or the book is empty.
+// Position is stranded — manual review required.
+
+export const lpDumpFailedEvents = pgTable(
+  "lp_dump_failed_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    dumpSide: text("dump_side").notNull(),       // "BUY" | "SELL"
+    size: numeric("size").notNull(),
+    /** Number of FAK placement attempts made before giving up (0 = book was empty). */
+    attempts: integer("attempts").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_lp_dump_failed_market").on(table.marketId),
+    index("idx_lp_dump_failed_timestamp").on(table.timestamp),
   ],
 );
 
@@ -472,9 +499,22 @@ export const scannerCandidates = pgTable(
     depthBidUsdc: numeric("depth_bid_usdc").notNull().default("0"),
     /** USDC depth at best ask level. */
     depthAskUsdc: numeric("depth_ask_usdc").notNull().default("0"),
-    /** Fill risk ratio: volume24h / (min(depthBid, depthAsk) + 1). */
+    /** Fill risk ratio: volume24h / (depthBidUsdc + 1). Structural/historical signal. */
     fillRisk: numeric("fill_risk").notNull().default("0"),
-    /** Composite score: rewardScore / (1 + fillRisk). */
+    /**
+     * Recent fill risk: p90(notional) / shieldUsdc across the last 50 public trades.
+     * Current-activity signal — high when individual trades regularly approach or
+     * exceed the depth shield threshold.
+     */
+    recentFillRisk: numeric("recent_fill_risk").notNull().default("0"),
+    /**
+     * Estimated fraction of the rewards pool our capital captures.
+     * Computed via the S(v,s) = ((v-s)/v)² scoring formula:
+     *   marketShareFactor = our_Q / (existing_Q + our_Q)
+     * where Q values are score-weighted token sizes across all bid levels in zone.
+     */
+    marketShareFactor: numeric("market_share_factor").notNull().default("0"),
+    /** Composite score: rewardScore × marketShareFactor / (1 + fillRisk + recentFillRiskWeight × recentFillRisk). */
     compositeScore: numeric("composite_score").notNull().default("0"),
   },
   (table) => [
@@ -482,3 +522,42 @@ export const scannerCandidates = pgTable(
     index("idx_scanner_candidates_market").on(table.marketId),
   ],
 );
+
+// ─── Wallet credentials ───────────────────────────────────────────────────
+//
+// Single-row table. The bot upserts this on every startup after deriving L2
+// credentials from the private key. The dashboard reads from here so the four
+// POLY_* env vars (POLY_ADDRESS, POLY_API_KEY, POLY_API_SECRET,
+// POLY_API_PASSPHRASE) no longer need to be set in the dashboard environment.
+//
+// "id" is always the constant string "singleton" — there is exactly one wallet
+// per bot instance and therefore one row.
+
+export const walletCredentials = pgTable("wallet_credentials", {
+  id: text("id").primaryKey().default("singleton"),
+  /** Ethereum wallet address (0x-prefixed). Matches POLY_ADDRESS in CLOB auth headers. */
+  address: text("address").notNull(),
+  /** Derived L2 API key. */
+  apiKey: text("api_key").notNull(),
+  /** Derived L2 API secret. */
+  apiSecret: text("api_secret").notNull(),
+  /** Derived L2 API passphrase. */
+  apiPassphrase: text("api_passphrase").notNull(),
+  /** CLOB base URL, defaults to https://clob.polymarket.com */
+  clobUrl: text("clob_url").notNull().default("https://clob.polymarket.com"),
+  /**
+   * Polymarket signature type for POLY_SIGNATURE_TYPE header.
+   * 0 = EOA (plain private key), 1 = Magic proxy, 2 = Gnosis Safe proxy.
+   * Determined by the chain adapter on bot startup.
+   */
+  signatureType: integer("signature_type").notNull().default(0),
+  /**
+   * Gnosis Safe proxy wallet address (0x-prefixed), if PROXY_WALLET_ADDRESS is set.
+   * Rewards are credited to the proxy address — the rewards endpoint requires this
+   * address in POLY_ADDRESS when signatureType = 2 (Safe mode).
+   * Null for plain EOA wallets (signatureType = 0).
+   */
+  proxyAddress: text("proxy_address"),
+  /** When these credentials were last written by the bot. */
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+});

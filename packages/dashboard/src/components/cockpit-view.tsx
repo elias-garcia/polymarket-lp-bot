@@ -1,26 +1,19 @@
 "use client";
 
 import useSWR from "swr";
-import {
-  LineChart,
-  Line,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  ResponsiveContainer,
-  ReferenceLine,
-} from "recharts";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Progress } from "@/components/ui/progress";
+import { useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
   Clock,
   TrendingUp,
   Zap,
   Activity,
+  Wifi,
+  WifiOff,
 } from "lucide-react";
 import { cn, fmtUsdc, fmtPct, fmtCents, fmtRelTime, fmtCountdown } from "@/lib/utils";
 
@@ -31,6 +24,17 @@ type SpreadEvent = {
   spreadRatio: number;
   bidPrice: number;
   askPrice: number;
+};
+
+type BookLevel = { price: number; size: number };
+type LiveBook = { bids: BookLevel[]; asks: BookLevel[] } | null;
+
+type OpenOrder = {
+  id: string;
+  tokenId: string;
+  side: "BUY" | "SELL";
+  price: number;
+  sizeRemaining: number;
 };
 
 type MarketConfig = {
@@ -45,6 +49,17 @@ type MarketConfig = {
   eventStartTime: string | null;
   negRisk: boolean;
   minOrderSize: number;
+  yesTokenId: string;
+  noTokenId: string;
+  volume24h: number;
+  /**
+   * Reward pool share (0–1). Preferred source: real-time computation from
+   * actual open orders + live book (both YES bids and NO bids).
+   * Falls back to the scanner's stale estimate when no orders are placed.
+   */
+  marketShareFactor: number;
+  /** Scanner estimate (stale, bid-side only). 0 when no scan data. */
+  scannerShareFactor: number;
 };
 
 type MarketState = {
@@ -62,9 +77,17 @@ type MarketState = {
 
 type MarketEarnings = {
   rewardsUsdc: string;
-  efficiency: string;
   ratePerDay: string;
+  earningPercentage: string;
 } | null;
+
+type MarketTrade = {
+  id: string;
+  side: "BUY" | "SELL";
+  price: number;
+  size: number;
+  timestamp: string;
+};
 
 type MarketRow = {
   config: MarketConfig;
@@ -80,10 +103,16 @@ type MarketRow = {
   } | null;
   svRatio: number | null;
   spreadHistory: SpreadEvent[];
+  liveBook: LiveBook;
+  openOrders: OpenOrder[];
   book: { bestBid: number; bestAsk: number } | null;
   fillCount: number;
   dumpCount: number;
   totalDumpCost: number;
+  recentTrades: MarketTrade[];
+  shieldUsdc: number;
+  fillRisk: number;
+  recentFillRisk: number;
 };
 
 type CircuitTrip = {
@@ -104,6 +133,8 @@ type Totals = {
 
 type CockpitData = {
   tradingMode: "paper" | "live";
+  hasLiveData: boolean;
+  liveApiErrors: string[];
   markets: MarketRow[];
   totals: Totals;
   circuitTrips: CircuitTrip[];
@@ -123,32 +154,36 @@ function StatCard({
   sub,
   positive,
   icon: Icon,
+  accent,
 }: {
   label: string;
   value: string;
   sub?: string;
   positive?: boolean | null;
   icon?: React.ComponentType<{ className?: string }>;
+  /** "blue" renders the value in blue regardless of positive/negative. */
+  accent?: "blue";
 }): React.JSX.Element {
   return (
     <Card>
       <CardContent className="pt-5">
         <div className="flex items-start justify-between">
-          <p className="text-xs font-medium text-muted-foreground">{label}</p>
+          <p className="text-sm font-medium text-muted-foreground">{label}</p>
           {Icon && <Icon className="h-4 w-4 text-muted-foreground" />}
         </div>
         <p
           className={cn(
-            "mt-1 text-2xl font-semibold tabular-nums",
-            positive === true && "text-emerald-600",
-            positive === false && "text-rose-600",
-            positive === null && "text-foreground",
+            "mt-1 text-[26px] font-semibold tabular-nums",
+            accent === "blue"   && "text-blue-600 dark:text-blue-400",
+            accent === undefined && positive === true  && "text-emerald-600",
+            accent === undefined && positive === false && "text-rose-600",
+            accent === undefined && positive === null  && "text-foreground",
           )}
         >
           {value}
         </p>
         {sub !== undefined && (
-          <p className="mt-0.5 text-xs text-muted-foreground">{sub}</p>
+          <p className="mt-0.5 text-sm text-muted-foreground">{sub}</p>
         )}
       </CardContent>
     </Card>
@@ -172,110 +207,415 @@ function MarketStatusBadge({
   return <Badge variant="secondary">{config.status}</Badge>;
 }
 
-// ─── S/V Ratio Badge ──────────────────────────────────────────────
+// ─── Live Depth Ladder ────────────────────────────────────────────
+//
+// Polymarket-style cumulative depth book.
+//
+// Layout: asks above mid (reversed so best ask is closest), bids below.
+// Bars represent CUMULATIVE liquidity — each step aggregates all levels
+// between it and the mid. This gives the characteristic depth-chart
+// staircase: bars grow as you move away from the mid price.
+//
+// Our orders are ALWAYS shown (injected if outside top-N) and get:
+//   • A solid 3px left-border accent in emerald (bid) or rose (ask)
+//   • A ◆ marker that sits above the depth bar via z-index
+//   • An "ours X" badge showing our size at that level
+//
+// Bid bars: grow from left edge.   Ask bars: grow from right edge.
 
-function SVRatioBadge({ svRatio }: { svRatio: number | null }): React.JSX.Element {
-  if (svRatio === null) return <Badge variant="secondary">No spread</Badge>;
-  const color =
-    svRatio >= 0.25 && svRatio <= 0.55
-      ? "success"
-      : svRatio < 0.25
-        ? "violet"
-        : svRatio <= 0.7
-          ? "warning"
-          : "danger";
-  return <Badge variant={color}>s/v = {fmtPct(svRatio)}</Badge>;
-}
+const MAX_LEVELS = 7; // book levels shown per side (our orders always added)
 
-// ─── Order Ladder ─────────────────────────────────────────────────
+type LevelWithCum = BookLevel & { cumulative: number };
 
-function OrderLadder({
+function DepthLadder({
+  liveBook,
+  openOrders,
+  yesTokenId,
+  noTokenId,
   midpoint,
-  ourBid,
-  ourAsk,
-  bestBid,
-  bestAsk,
+  rewardsMaxSpread,
 }: {
-  midpoint: number;
-  ourBid: number;
-  ourAsk: number;
-  bestBid: number;
-  bestAsk: number;
+  liveBook: LiveBook;
+  openOrders: OpenOrder[];
+  yesTokenId: string;
+  noTokenId: string;
+  midpoint: number | null;
+  rewardsMaxSpread: number;
 }): React.JSX.Element {
-  type LevelType = "our-ask" | "our-bid" | "mid" | "market-ask" | "market-bid";
-  type Level = { label: string; price: number; type: LevelType };
-  const levels: Level[] = ([
-    { label: "Mkt Ask", price: bestAsk, type: "market-ask" as const },
-    { label: "Our Ask", price: ourAsk, type: "our-ask" as const },
-    { label: "Mid", price: midpoint, type: "mid" as const },
-    { label: "Our Bid", price: ourBid, type: "our-bid" as const },
-    { label: "Mkt Bid", price: bestBid, type: "market-bid" as const },
-  ] satisfies Level[]).sort((a, b) => b.price - a.price);
+  if (!liveBook) {
+    return (
+      <div className="flex items-center justify-center h-32 rounded-md bg-secondary/50 text-sm text-muted-foreground">
+        Fetching live book…
+      </div>
+    );
+  }
 
-  const allPrices = levels.map((l) => l.price);
-  const minP = Math.min(...allPrices);
-  const maxP = Math.max(...allPrices);
-  const range = maxP - minP || 0.01;
-  const pad = range * 0.15;
-  const lo = minP - pad;
-  const hi = maxP + pad;
+  // ── Index our orders by YES-equivalent price ───────────────────
+  // YES BUY  → bid side at order.price
+  // YES SELL → ask side at order.price
+  // NO  BUY  → ask side at (1 − order.price)   [NO bid = YES ask equiv]
+  // NO  SELL → bid side at (1 − order.price)   [NO ask = YES bid equiv]
+  const ourBids = new Map<number, number>(); // YES-equiv price → our size
+  const ourAsks = new Map<number, number>();
+  for (const o of openOrders) {
+    if (o.tokenId === yesTokenId) {
+      if (o.side === "BUY") ourBids.set(o.price, (ourBids.get(o.price) ?? 0) + o.sizeRemaining);
+      else                  ourAsks.set(o.price, (ourAsks.get(o.price) ?? 0) + o.sizeRemaining);
+    } else if (o.tokenId === noTokenId) {
+      const flipped = Math.round((1 - o.price) * 100) / 100;
+      if (o.side === "BUY") ourAsks.set(flipped, (ourAsks.get(flipped) ?? 0) + o.sizeRemaining);
+      else                  ourBids.set(flipped, (ourBids.get(flipped) ?? 0) + o.sizeRemaining);
+    }
+  }
 
-  const pct = (price: number): number => ((hi - price) / (hi - lo)) * 100;
+  // ── Build display level sets ───────────────────────────────────
+  // Start with the top-N book levels, then inject any of our order
+  // prices not already in that slice. Guarantees our orders always show.
+  function buildDisplayLevels(
+    bookLevels: BookLevel[],
+    ourPrices: Map<number, number>,
+    sortDesc: boolean,
+  ): BookLevel[] {
+    const top = bookLevels.slice(0, MAX_LEVELS);
+    const topPrices = new Set(top.map((l) => l.price));
+    for (const price of ourPrices.keys()) {
+      if (!topPrices.has(price)) {
+        const bookLevel = bookLevels.find((l) => l.price === price);
+        top.push(bookLevel ?? { price, size: ourPrices.get(price)! });
+      }
+    }
+    return top.sort((a, b) => sortDesc ? b.price - a.price : a.price - b.price);
+  }
 
-  const colorMap: Record<LevelType, string> = {
-    "our-ask": "text-rose-500",
-    "our-bid": "text-emerald-500",
-    mid: "text-foreground",
-    "market-ask": "text-muted-foreground",
-    "market-bid": "text-muted-foreground",
-  };
-  const lineMap: Record<LevelType, string> = {
-    "our-ask": "bg-rose-500",
-    "our-bid": "bg-emerald-500",
-    mid: "bg-foreground/40",
-    "market-ask": "bg-muted-foreground/40",
-    "market-bid": "bg-muted-foreground/40",
-  };
-  const dashTypes: LevelType[] = ["market-ask", "market-bid"];
+  const bidsRaw = buildDisplayLevels(liveBook.bids, ourBids, true);  // desc: best bid first
+  const asksRaw = buildDisplayLevels(liveBook.asks, ourAsks, false); // asc: best ask first
+
+  // ── Cumulative depth ───────────────────────────────────────────
+  // Cumulate from best-price outward (index 0 = closest to mid).
+  // bids: 0.49, 0.48, 0.47 → cumulative[0] = size@0.49, [1] = size@0.49+0.48, …
+  // asks: 0.51, 0.52, 0.53 → same direction
+  // When asks are reversed for display, the bottom row (best ask) has the
+  // smallest bar and bars grow upward — the classic depth chart staircase.
+  function addCumulative(levels: BookLevel[]): LevelWithCum[] {
+    let cum = 0;
+    return levels.map((l) => {
+      cum += l.size;
+      return { ...l, cumulative: cum };
+    });
+  }
+
+  const bids = addCumulative(bidsRaw);
+  const asks = addCumulative(asksRaw);
+
+  // ── Shared scale ───────────────────────────────────────────────
+  const maxCum = Math.max(
+    bids[bids.length - 1]?.cumulative ?? 0,
+    asks[asks.length - 1]?.cumulative ?? 0,
+    1,
+  );
+
+  // ── Reward zone boundaries ─────────────────────────────────────
+  const mid = midpoint ?? ((liveBook.bids[0]?.price ?? 0.5) + (liveBook.asks[0]?.price ?? 0.5)) / 2;
+  const v = rewardsMaxSpread;
+  const zoneLo = mid - v;
+  const zoneHi = mid + v;
+
+  // ── Size formatter ─────────────────────────────────────────────
+  function fmtSize(n: number): string {
+    if (n >= 10_000) return `${(n / 1000).toFixed(0)}k`;
+    if (n >= 1_000)  return `${(n / 1000).toFixed(1)}k`;
+    return n.toFixed(0);
+  }
+
+  // ── Row renderer ───────────────────────────────────────────────
+  function LevelRow({ level, side }: { level: LevelWithCum; side: "bid" | "ask" }): React.JSX.Element {
+    const isOurBid = side === "bid" && ourBids.has(level.price);
+    const isOurAsk = side === "ask" && ourAsks.has(level.price);
+    const isOurs   = isOurBid || isOurAsk;
+    const ourSize  = isOurBid ? (ourBids.get(level.price) ?? 0)
+                              : (ourAsks.get(level.price) ?? 0);
+    const inZone   = level.price > zoneLo && level.price < zoneHi;
+    // Bar width represents cumulative depth from mid to this price level
+    const barPct   = Math.round((level.cumulative / maxCum) * 100);
+
+    return (
+      <div
+        className={cn(
+          "relative flex items-center gap-1.5 pl-3 pr-2 py-[3px] text-xs font-mono overflow-hidden",
+          isOurBid && "bg-emerald-950/25 dark:bg-emerald-950/40",
+          isOurAsk && "bg-rose-950/25 dark:bg-rose-950/40",
+          !isOurs && "hover:bg-secondary/60",
+        )}
+      >
+        {/* Cumulative depth bar — always grows from the LEFT edge (same side for bids and asks) */}
+        <div
+          className={cn(
+            "absolute inset-y-0 left-0 opacity-[0.13]",
+            side === "bid" ? "bg-emerald-500" : "bg-rose-500",
+          )}
+          style={{ width: `${barPct.toString()}%` }}
+        />
+
+        {/* Our-order left-border accent — always visible above the bar */}
+        <div className={cn(
+          "absolute left-0 inset-y-0 w-[3px]",
+          isOurBid ? "bg-emerald-500" : isOurAsk ? "bg-rose-500" : "bg-transparent",
+        )} />
+
+        {/* Our-order dot marker — CSS circle so it always renders regardless of font */}
+        <span className="relative z-10 shrink-0 w-3 flex items-center justify-center">
+          <span className={cn(
+            "w-[7px] h-[7px] rounded-full",
+            isOurBid ? "bg-emerald-400" : isOurAsk ? "bg-rose-400" : "invisible",
+          )} />
+        </span>
+
+        {/* price */}
+        <span className={cn(
+          "relative z-10 w-12 shrink-0",
+          isOurBid && "text-emerald-400 font-semibold",
+          isOurAsk && "text-rose-400 font-semibold",
+          !isOurs && (inZone ? "text-foreground" : "text-muted-foreground"),
+        )}>
+          {fmtCents(level.price)}
+        </span>
+
+        <div className="flex-1" />
+
+        {/* "ours X" badge */}
+        {isOurs && (
+          <span className={cn(
+            "relative z-10 shrink-0 text-xs font-semibold px-1.5 py-px rounded-sm",
+            isOurBid
+              ? "bg-emerald-500/20 text-emerald-300"
+              : "bg-rose-500/20 text-rose-300",
+          )}>
+            ours&nbsp;{ourSize.toFixed(0)}
+          </span>
+        )}
+
+        {/* reward zone dot — shown whenever the price is in the reward zone,
+            INCLUDING rows where we have an order, so you can confirm eligibility */}
+        <span className="relative z-10 shrink-0 w-3 text-center text-xs text-amber-500">
+          {inZone ? "●" : ""}
+        </span>
+
+        {/* cumulative size */}
+        <span className="relative z-10 shrink-0 w-12 text-right text-muted-foreground tabular-nums">
+          {fmtSize(level.cumulative)}
+        </span>
+      </div>
+    );
+  }
 
   return (
-    <div className="relative h-28 rounded-md bg-secondary/50 px-3 py-1">
-      {levels.map((lvl) => (
-        <div
-          key={lvl.type}
-          className="absolute left-0 right-0 flex items-center px-3"
-          style={{ top: `${pct(lvl.price).toString()}%` }}
-        >
-          <span className={cn("text-[10px] w-12 shrink-0 font-medium", colorMap[lvl.type])}>
-            {lvl.label}
-          </span>
-          <div className="flex-1 relative h-px mx-1">
-            <div
-              className={cn("absolute inset-0", lineMap[lvl.type])}
-              style={
-                dashTypes.includes(lvl.type)
-                  ? {
-                      backgroundImage: `repeating-linear-gradient(to right, currentColor 0, currentColor 4px, transparent 4px, transparent 8px)`,
-                      backgroundColor: "transparent",
-                      height: "1px",
-                    }
-                  : undefined
-              }
-            />
-          </div>
-          <span className={cn("text-[10px] w-12 text-right font-mono shrink-0", colorMap[lvl.type])}>
-            {fmtCents(lvl.price)}
-          </span>
+    <div className="rounded-md border border-border overflow-hidden text-sm">
+      {/* Header */}
+      <div className="flex items-center justify-between pl-6 pr-2 py-1 bg-secondary/70 text-xs text-muted-foreground font-medium">
+        <span>PRICE</span>
+        <span>CUM. SIZE</span>
+      </div>
+
+      {/* Asks — reversed so best ask (lowest) is closest to mid.
+          Bars grow upward: bottom row has smallest bar (best ask only),
+          top row has the largest (all ask levels summed). */}
+      <div className="divide-y divide-border/50">
+        {[...asks].reverse().map((level) => (
+          <LevelRow key={`ask-${level.price.toString()}`} level={level} side="ask" />
+        ))}
+      </div>
+
+      {/* Midpoint separator */}
+      <div className="flex items-center gap-2 pl-6 pr-2 py-[3px] bg-secondary/50 border-y border-border">
+        <span className="text-xs text-muted-foreground font-medium">mid</span>
+        <span className="font-mono text-xs font-semibold">{fmtCents(mid)}</span>
+        <span className="text-xs text-amber-500 ml-auto">zone ±{fmtPct(v)}</span>
+      </div>
+
+      {/* Bids — best bid at top, bars grow downward as liquidity accumulates */}
+      <div className="divide-y divide-border/50">
+        {bids.map((level) => (
+          <LevelRow key={`bid-${level.price.toString()}`} level={level} side="bid" />
+        ))}
+      </div>
+
+      {/* Legend */}
+      <div className="flex items-center gap-3 pl-6 pr-2 py-1 bg-secondary/30 text-xs text-muted-foreground border-t border-border">
+        <span className="flex items-center gap-1.5">
+          <span className="w-[7px] h-[7px] rounded-full bg-emerald-400 inline-block" /> our bid
+        </span>
+        <span className="flex items-center gap-1.5">
+          <span className="w-[7px] h-[7px] rounded-full bg-rose-400 inline-block" /> our ask
+        </span>
+        <span className="flex items-center gap-1">
+          <span className="text-amber-500">●</span> reward zone
+        </span>
+        <span className="ml-auto italic">cumulative ↑</span>
+      </div>
+    </div>
+  );
+}
+
+
+
+// ─── Activity Panel ───────────────────────────────────────────────
+
+function ActivityPanel({
+  trades,
+  shieldUsdc,
+}: {
+  trades: MarketTrade[];
+  shieldUsdc: number;
+}): React.JSX.Element {
+  const notionals = trades.map((t) => t.size * t.price);
+  const scaleMax = shieldUsdc > 0 ? shieldUsdc : Math.max(...notionals, 1);
+  const totalNotional = notionals.reduce((s, n) => s + n, 0);
+  const buyCount = trades.filter((t) => t.side === "BUY").length;
+  const sellCount = trades.length - buyCount;
+  const maxNotional = notionals.length > 0 ? Math.max(...notionals) : 0;
+  const maxPct = shieldUsdc > 0 ? (maxNotional / shieldUsdc) * 100 : 0;
+
+  return (
+    <div className="flex flex-col gap-2 min-h-0">
+      <div className="flex items-center justify-between text-xs flex-wrap gap-x-2">
+        <div className="flex items-center gap-1.5 text-muted-foreground">
+          <span className="font-mono">{totalNotional < 1 ? `${(totalNotional * 100).toFixed(0)}¢` : fmtUsdc(totalNotional)}</span>
+          <span>·</span>
+          <span className={cn("font-semibold", buyCount >= sellCount ? "text-emerald-600" : "text-rose-600")}>{buyCount}B</span>
+          <span className="text-muted-foreground">/</span>
+          <span className={cn("font-semibold", sellCount > buyCount ? "text-rose-600" : "text-muted-foreground")}>{sellCount}S</span>
         </div>
-      ))}
+        <div className={cn(
+          "flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-semibold",
+          maxPct >= 100 ? "bg-rose-100 dark:bg-rose-900/40 text-rose-600 dark:text-rose-400"
+            : maxPct >= 50 ? "bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400"
+            : "bg-secondary text-muted-foreground",
+        )}>
+          <span>🛡</span>
+          <span>{fmtUsdc(shieldUsdc)}</span>
+        </div>
+      </div>
+      <div className="flex-1 overflow-y-auto divide-y divide-border/50 min-h-0">
+        {trades.length === 0 ? (
+          <p className="text-xs text-muted-foreground py-2">No recent trades</p>
+        ) : (
+          trades.map((t) => {
+            const isBuy = t.side === "BUY";
+            const notional = t.size * t.price;
+            const barPct = Math.min(100, Math.round((notional / scaleMax) * 100));
+            const exceedsShield = shieldUsdc > 0 && notional >= shieldUsdc;
+            return (
+              <div key={t.id} className="flex items-center gap-1.5 py-[3px] text-xs">
+                <span className={cn("shrink-0 font-bold w-4 text-center", isBuy ? "text-emerald-600" : "text-rose-600")}>
+                  {isBuy ? "B" : "S"}
+                </span>
+                <span className="font-mono w-9 shrink-0">{fmtCents(t.price)}</span>
+                <div className="flex-1 h-1.5 bg-secondary rounded-full overflow-hidden">
+                  <div className={cn("h-full rounded-full", exceedsShield ? "bg-rose-500" : isBuy ? "bg-emerald-400" : "bg-rose-400")}
+                    style={{ width: `${barPct.toString()}%` }} />
+                </div>
+                <span className={cn("font-mono w-12 text-right shrink-0", exceedsShield ? "text-rose-500 font-semibold" : "text-muted-foreground")}>
+                  {notional < 1 ? `${(notional * 100).toFixed(0)}¢` : fmtUsdc(notional)}
+                </span>
+                <span className="text-muted-foreground shrink-0 w-14 text-right whitespace-nowrap">
+                  {fmtRelTime(t.timestamp)}
+                </span>
+              </div>
+            );
+          })
+        )}
+      </div>
+      {shieldUsdc > 0 && (
+        <div className="flex items-center justify-between text-xs text-muted-foreground pt-0.5 border-t border-border/40">
+          <span>bar width = % of shield</span>
+          <span className="font-mono">{maxPct > 0 ? `peak ${maxPct.toFixed(0)}%` : "no trades"}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─── Rewards Hero ─────────────────────────────────────────────────
+// Polymarket-style banner: shows today's earned rewards prominently,
+// plus projected daily earnings from live pool-share estimates.
+
+function RewardsHero({
+  totals,
+  markets,
+}: {
+  totals: Totals;
+  markets: MarketRow[];
+}): React.JSX.Element {
+  // Project daily earnings: Σ ratePerDay × marketShareFactor across active markets.
+  // marketShareFactor already uses the best available source (live → actual → scanner).
+  const projectedDaily = markets.reduce(
+    (sum, m) => sum + m.config.ratePerDay * m.config.marketShareFactor,
+    0,
+  );
+
+  const today = new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" });
+
+  return (
+    <div className="relative overflow-hidden rounded-xl border border-border bg-gradient-to-br from-slate-900 via-indigo-950/30 to-slate-900 px-6 py-5">
+      {/* Decorative concentric rings — mirroring Polymarket's gauge motif */}
+      <div className="pointer-events-none absolute right-5 top-1/2 -translate-y-1/2 opacity-20">
+        <div className="w-28 h-28 rounded-full border-2 border-indigo-400 flex items-center justify-center">
+          <div className="w-20 h-20 rounded-full border-2 border-indigo-400 flex items-center justify-center">
+            <div className="w-12 h-12 rounded-full border-2 border-indigo-400 flex items-center justify-center">
+              <Zap className="h-5 w-5 text-indigo-300" />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div className="relative z-10 flex items-center justify-between gap-4">
+        {/* Left: big earned number */}
+        <div>
+          <div className="flex items-center gap-1.5 text-base text-muted-foreground">
+            <Zap className="h-3.5 w-3.5 text-amber-400" />
+            <span>Daily rewards</span>
+          </div>
+          <div className="mt-1 text-4xl font-bold tabular-nums tracking-tight">
+            {fmtUsdc(totals.totalEpochRewards)}
+          </div>
+          <div className="mt-1.5 flex items-center gap-2 text-sm text-muted-foreground flex-wrap">
+            <span>{today} · earned today</span>
+            {projectedDaily > 0 && (
+              <>
+                <span className="text-border">·</span>
+                <span className="text-emerald-400 font-medium">
+                  ≈{fmtUsdc(projectedDaily)}/day projected
+                </span>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Right: quick stats */}
+        <div className="hidden sm:flex flex-col items-end gap-2 shrink-0">
+          <div className="text-right">
+            <div className="text-[26px] font-bold tabular-nums text-emerald-400">
+              {totals.activeMarkets}
+            </div>
+            <div className="text-xs text-muted-foreground">active markets</div>
+          </div>
+          {totals.totalSpreadCost > 0 && (
+            <div className="text-right">
+              <div className="text-base font-semibold tabular-nums text-rose-400">
+                −{fmtUsdc(totals.totalSpreadCost)}
+              </div>
+              <div className="text-xs text-muted-foreground">spread cost</div>
+            </div>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
 
 // ─── Market Card ──────────────────────────────────────────────────
-
-const COMFORT_LOW = 0.25;
-const COMFORT_HIGH = 0.55;
+// Full-width card: header with title + badges, then two columns below.
+// Left: depth ladder + bot stats. Right: market activity feed.
 
 function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
   const {
@@ -283,230 +623,231 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
     state,
     earnings,
     spread,
-    svRatio,
-    spreadHistory,
-    book,
+    liveBook,
+    openOrders,
     fillCount,
     dumpCount,
     totalDumpCost,
+    recentTrades,
+    shieldUsdc,
   } = row;
 
   const isTripped = state?.tripped || state?.hardTripped;
-  const positionPct = state
-    ? Math.min(state.positionUtilPct * 100, 100)
-    : 0;
+  const isInitializing = state === null && liveBook === null;
   const realizedPnl = state?.realizedPnl ?? 0;
   const epochEarnings = earnings ? Number(earnings.rewardsUsdc) : 0;
-  const rewardsEfficiency = earnings ? Number(earnings.efficiency) : null;
 
-  // Trim to last 50 points for chart performance
-  const chartData = spreadHistory.slice(-50).map((s) => ({
-    time: new Date(s.time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    spreadRatio: s.spreadRatio,
-  }));
+  // The server already picked the best available share factor with priority:
+  //   1. real-time (live orders + book)  → "live"
+  //   2. Polymarket earningPercentage    → "actual"
+  //   3. scanner estimate (stale)        → "est"
+  // Use it directly — don't re-derive from openOrders.length, which is 0
+  // whenever the orders API fails even though we may have a valid estimate.
+  const earningPct = earnings ? Number(earnings.earningPercentage) : 0;
+  const displaySharePct = config.marketShareFactor > 0
+    ? config.marketShareFactor * 100
+    : null;
 
-  const showLadder =
-    spread !== null &&
-    state !== null &&
-    book !== null &&
-    book.bestBid > 0 &&
-    book.bestAsk > 0;
+  // Infer source from available signals (same priority as server)
+  const shareSource: "live" | "actual" | "est" | null =
+    openOrders.length > 0 && config.marketShareFactor > 0 ? "live"   :
+    earningPct > 0                                         ? "actual" :
+    config.scannerShareFactor > 0                          ? "est"    : null;
+
+  // Projected daily earnings = market rate × pool share
+  const estDailyUsdc =
+    displaySharePct !== null && config.ratePerDay > 0
+      ? config.ratePerDay * (displaySharePct / 100)
+      : null;
+
+  // API-reported actual rate earned per day (from Polymarket rewards endpoint)
+  const actualRatePerDay = earnings ? Number(earnings.ratePerDay) : 0;
+
+  const [activityOpen, setActivityOpen] = useState(false);
 
   return (
     <Card className={cn("transition-all", isTripped && "border-rose-300 dark:border-rose-800")}>
+
+      {/* ── Header ─────────────────────────────────────────── */}
       <CardHeader className="pb-3">
         <div className="flex items-start justify-between gap-2">
-          <CardTitle className="text-sm leading-tight line-clamp-2">{config.title}</CardTitle>
+          <CardTitle className="text-base leading-tight">{config.title}</CardTitle>
           <div className="flex items-center gap-1.5 shrink-0">
             {config.negRisk && <Badge variant="violet">NegRisk</Badge>}
             <MarketStatusBadge config={config} state={state} />
           </div>
         </div>
         {state?.reason && (
-          <p className="text-xs text-rose-600 mt-1 flex items-center gap-1">
+          <p className="text-sm text-rose-600 mt-1 flex items-center gap-1">
             <AlertTriangle className="h-3 w-3" />
             {state.reason}
           </p>
         )}
+        {isInitializing && (
+          <div className="flex items-center gap-2 rounded-md bg-blue-50 dark:bg-blue-950/30 px-3 py-1.5 text-sm text-blue-700 dark:text-blue-400 mt-1">
+            <Activity className="h-3 w-3 shrink-0 animate-pulse" />
+            <span>Bot warming up — waiting for first tick data</span>
+          </div>
+        )}
       </CardHeader>
 
-      <CardContent className="space-y-4">
+      {/* ── Body ───────────────────────────────────────────── */}
+      <CardContent className="pt-0">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
 
-        {/* ── Order ladder ───────────────────────────────────── */}
-        {showLadder ? (
-          <div className="space-y-2">
-            <OrderLadder
-              midpoint={state!.midpoint}
-              ourBid={spread!.bidPrice}
-              ourAsk={spread!.askPrice}
-              bestBid={book!.bestBid}
-              bestAsk={book!.bestAsk}
+          {/* ── LEFT: order book + bot stats ──────────────────── */}
+          <div className="space-y-3">
+            <DepthLadder
+              liveBook={liveBook}
+              openOrders={openOrders}
+              yesTokenId={config.yesTokenId}
+              noTokenId={config.noTokenId}
+              midpoint={state?.midpoint ?? null}
+              rewardsMaxSpread={config.rewardsMaxSpread}
             />
-            <div className="flex items-center justify-between">
-              <SVRatioBadge svRatio={svRatio} />
-              <span className="text-[10px] text-muted-foreground">
-                spread {fmtPct(spread!.totalSpread)} · v = {fmtPct(config.rewardsMaxSpread)} · {spread!.trigger}
-              </span>
-            </div>
-          </div>
-        ) : state !== null ? (
-          /* Fallback when no book data yet — just show midpoint */
-          <div className="flex items-center justify-between text-sm rounded-md bg-secondary/50 px-3 py-2">
-            <span className="text-muted-foreground">Midpoint</span>
-            <span className="font-mono font-medium">{fmtCents(state.midpoint)}</span>
-          </div>
-        ) : null}
 
-        {/* ── S/V comfort band ───────────────────────────────── */}
-        {svRatio !== null && (
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
-              <span>s/v vs comfort band [{fmtPct(COMFORT_LOW)}–{fmtPct(COMFORT_HIGH)}]</span>
-              <span className={cn(
-                "font-mono font-medium",
-                svRatio >= COMFORT_LOW && svRatio <= COMFORT_HIGH
-                  ? "text-emerald-600"
-                  : "text-amber-600",
-              )}>
-                {svRatio >= COMFORT_LOW && svRatio <= COMFORT_HIGH ? "in band" : "outside band"}
-              </span>
+            {spread !== null && (
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span>Spread {fmtPct(spread.totalSpread)} · zone {fmtPct(config.rewardsMaxSpread)}</span>
+                <span>{spread.trigger}</span>
+              </div>
+            )}
+
+            {/* Bot P&L */}
+            <div className="rounded-md bg-secondary/50 px-3 py-2 space-y-1">
+              <div className="flex items-center justify-between text-sm">
+                <span className="text-muted-foreground">Realized P&L</span>
+                <span className={cn(
+                  "font-semibold font-mono tabular-nums",
+                  realizedPnl >= 0 ? "text-emerald-600" : "text-rose-600",
+                )}>
+                  {fmtUsdc(realizedPnl, true)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between text-xs text-muted-foreground">
+                <span>{fillCount} fills · {dumpCount} dumps</span>
+                <span className={totalDumpCost > 0 ? "text-rose-500" : ""}>
+                  {totalDumpCost > 0 ? `−${fmtUsdc(totalDumpCost)} cost` : "no dumps"}
+                </span>
+              </div>
             </div>
-            <div className="relative h-2 bg-secondary rounded-full overflow-hidden">
-              <div
-                className="absolute inset-y-0 bg-emerald-100 dark:bg-emerald-900/40 rounded-full"
-                style={{
-                  left: `${(COMFORT_LOW * 100).toString()}%`,
-                  right: `${(100 - COMFORT_HIGH * 100).toString()}%`,
-                }}
+
+            {/* Rewards — pool share + epoch earnings */}
+            <div className="rounded-md bg-secondary/50 px-3 py-2 space-y-1.5">
+              {/* Header */}
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-1 text-sm text-muted-foreground">
+                  <Zap className="h-3 w-3" />
+                  <span className="font-medium">Rewards</span>
+                </div>
+                {/* Source badge */}
+                {shareSource !== null && (
+                  <span className={cn(
+                    "text-xs font-semibold px-1.5 py-0.5 rounded",
+                    shareSource === "live"
+                      ? "bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-400"
+                      : shareSource === "actual"
+                      ? "bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-400"
+                      : "bg-secondary text-muted-foreground",
+                  )}>
+                    {shareSource === "live" ? "live" : shareSource === "actual" ? "actual" : "est"}
+                  </span>
+                )}
+              </div>
+
+
+              {/* Pool share */}
+              <div className="flex items-center justify-between text-sm">
+                <span className="text-muted-foreground">Pool share</span>
+                <div className="flex items-center gap-2">
+                  {estDailyUsdc !== null && (
+                    <span className="font-mono text-xs text-muted-foreground">
+                      ≈{fmtUsdc(estDailyUsdc)}/day
+                    </span>
+                  )}
+                  {displaySharePct !== null ? (
+                    <span className={cn(
+                      "font-mono font-semibold",
+                      displaySharePct >= 5 ? "text-emerald-600"
+                        : displaySharePct >= 1 ? "text-amber-600"
+                        : "text-rose-500",
+                    )}>
+                      {displaySharePct >= 10
+                        ? `${displaySharePct.toFixed(1)}%`
+                        : displaySharePct < 0.01
+                        ? "<0.01%"
+                        : `${displaySharePct.toFixed(2)}%`}
+                    </span>
+                  ) : (
+                    <span className="text-muted-foreground font-mono">—</span>
+                  )}
+                </div>
+              </div>
+
+              {/* Earned today */}
+              <div className="flex items-center justify-between text-sm">
+                <span className="text-muted-foreground">Earned today</span>
+                <div className="flex items-center gap-2">
+                  {actualRatePerDay > 0 && (
+                    <span className="font-mono text-xs text-muted-foreground">
+                      {fmtUsdc(actualRatePerDay)}/day
+                    </span>
+                  )}
+                  <span className={cn(
+                    "font-semibold font-mono tabular-nums",
+                    epochEarnings > 0
+                      ? "text-blue-600 dark:text-blue-400"
+                      : "text-muted-foreground",
+                  )}>
+                    {fmtUsdc(epochEarnings)}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {config.eventStartTime !== null && (
+              <div className="flex items-center gap-2 rounded-md bg-amber-50 dark:bg-amber-950/30 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-400">
+                <Clock className="h-3 w-3 shrink-0" />
+                <span>Starts in <strong>{fmtCountdown(config.eventStartTime)}</strong></span>
+              </div>
+            )}
+
+            {state !== null && (
+              <p className="text-xs text-muted-foreground">
+                Updated {fmtRelTime(state.updatedAt)}
+              </p>
+            )}
+          </div>
+
+          {/* ── RIGHT: market activity feed ───────────────────── */}
+          <div className="space-y-1.5">
+            {/* Mobile: tap-to-expand toggle */}
+            <button
+              type="button"
+              onClick={() => setActivityOpen((o) => !o)}
+              className="flex w-full items-center justify-between md:hidden py-1"
+            >
+              <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+                Market activity
+              </p>
+              <ChevronDown
+                className={cn(
+                  "h-3.5 w-3.5 text-muted-foreground transition-transform duration-200",
+                  activityOpen && "rotate-180",
+                )}
               />
-              <div
-                className="absolute inset-y-0 w-0.5 bg-primary rounded-full"
-                style={{ left: `${(Math.min(svRatio, 1) * 100).toString()}%` }}
-              />
+            </button>
+            {/* Desktop: always-visible label */}
+            <p className="hidden md:block text-xs font-medium text-muted-foreground uppercase tracking-wide">
+              Market activity
+            </p>
+            {/* Panel: hidden on mobile until expanded, always shown on desktop */}
+            <div className={cn(activityOpen ? "block" : "hidden", "md:block")}>
+              <ActivityPanel trades={recentTrades} shieldUsdc={shieldUsdc} />
             </div>
           </div>
-        )}
 
-        {/* ── Realized P&L + fills ───────────────────────────── */}
-        <div className="rounded-md bg-secondary/50 px-3 py-2 space-y-1.5">
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-muted-foreground">Realized P&L</span>
-            <span className={cn(
-              "font-semibold tabular-nums font-mono",
-              realizedPnl >= 0 ? "text-emerald-600" : "text-rose-600",
-            )}>
-              {fmtUsdc(realizedPnl, true)}
-            </span>
-          </div>
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-muted-foreground">
-              {fillCount.toString()} fill{fillCount !== 1 ? "s" : ""} · {dumpCount.toString()} dump{dumpCount !== 1 ? "s" : ""}
-            </span>
-            <span className={cn(
-              "font-mono tabular-nums",
-              totalDumpCost > 0 ? "text-rose-500" : "text-muted-foreground",
-            )}>
-              {totalDumpCost > 0 ? `−${fmtUsdc(totalDumpCost)}` : "—"} spread cost
-            </span>
-          </div>
         </div>
-
-        {/* ── Position bar ───────────────────────────────────── */}
-        {state !== null && (
-          <div className="space-y-1">
-            <div className="flex items-center justify-between text-xs">
-              <span className="text-muted-foreground">
-                {state.netExposure >= 0 ? "YES" : "NO"} {Math.abs(state.netExposure).toFixed(1)} tok
-                &nbsp;({state.yesBalance.toFixed(1)} Y / {state.noBalance.toFixed(1)} N)
-              </span>
-              <span className="font-mono text-muted-foreground">
-                {fmtPct(state.positionUtilPct)} of {config.maxPosition.toString()} cap
-              </span>
-            </div>
-            <Progress
-              value={positionPct}
-              indicatorClassName={cn(
-                positionPct > 80
-                  ? "bg-rose-500"
-                  : positionPct > 50
-                    ? "bg-amber-500"
-                    : "bg-emerald-500",
-              )}
-            />
-          </div>
-        )}
-
-        {/* ── Spread ratio trend chart ────────────────────────── */}
-        {chartData.length > 1 && (
-          <div>
-            <p className="text-xs text-muted-foreground mb-1">s/v ratio (last 24h)</p>
-            <ResponsiveContainer width="100%" height={70}>
-              <LineChart data={chartData} margin={{ top: 2, right: 4, bottom: 0, left: 0 }}>
-                <CartesianGrid strokeDasharray="3 3" className="stroke-border" />
-                <XAxis dataKey="time" hide />
-                <YAxis domain={[0, 1]} tickCount={3} tick={{ fontSize: 9 }} width={24} />
-                <Tooltip
-                  formatter={(v) => [fmtPct(Number(v)), "s/v"]}
-                  contentStyle={{ fontSize: 11 }}
-                />
-                <ReferenceLine y={COMFORT_LOW} stroke="#059669" strokeDasharray="3 3" />
-                <ReferenceLine y={COMFORT_HIGH} stroke="#059669" strokeDasharray="3 3" />
-                <Line
-                  type="stepAfter"
-                  dataKey="spreadRatio"
-                  stroke="#2563eb"
-                  strokeWidth={1.5}
-                  dot={false}
-                />
-              </LineChart>
-            </ResponsiveContainer>
-          </div>
-        )}
-
-        {/* ── Epoch rewards ──────────────────────────────────── */}
-        <div className="flex items-center justify-between text-xs border-t border-border pt-2">
-          <div className="flex items-center gap-1 text-muted-foreground">
-            <Zap className="h-3 w-3" />
-            <span>Epoch earnings</span>
-          </div>
-          <span className="font-semibold text-emerald-600">{fmtUsdc(epochEarnings)}</span>
-        </div>
-        {rewardsEfficiency !== null && (
-          <div className="flex items-center justify-between text-xs">
-            <span className="text-muted-foreground">Efficiency (rewards/capital)</span>
-            <span className={cn(
-              "font-mono font-medium",
-              rewardsEfficiency > 0.01 ? "text-emerald-600" : "text-amber-600",
-            )}>
-              {(rewardsEfficiency * 100).toFixed(3)}%
-            </span>
-          </div>
-        )}
-
-        {/* ── Rate / competition ─────────────────────────────── */}
-        <div className="flex items-center justify-between text-xs">
-          <span className="text-muted-foreground">Rate/day · Competition</span>
-          <span className="font-mono text-foreground">
-            ${config.ratePerDay.toFixed(2)} · {config.competitiveness.toFixed(2)}×
-          </span>
-        </div>
-
-        {/* ── Pre-game countdown ─────────────────────────────── */}
-        {config.eventStartTime !== null && (
-          <div className="flex items-center gap-2 rounded-md bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
-            <Clock className="h-3 w-3 shrink-0" />
-            <span>
-              Event starts in <strong>{fmtCountdown(config.eventStartTime)}</strong>
-            </span>
-          </div>
-        )}
-
-        {/* ── Last updated ───────────────────────────────────── */}
-        {state !== null && (
-          <p className="text-[10px] text-muted-foreground">
-            Updated {fmtRelTime(state.updatedAt)}
-          </p>
-        )}
       </CardContent>
     </Card>
   );
@@ -516,57 +857,94 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
 
 export function CockpitView(): React.JSX.Element {
   const { data, isLoading } = useSWR<CockpitData>("/api/cockpit", fetcher, {
-    refreshInterval: 5_000,
+    // 30s is safe — earnings endpoint alone takes 5-10s so 5s caused overlapping requests.
+    // Order books and P&L still refresh frequently enough for LP monitoring.
+    refreshInterval: 30_000,
   });
 
   const totals = data?.totals;
   const markets = data?.markets ?? [];
   const circuitTrips = data?.circuitTrips ?? [];
   const recentTrips = circuitTrips.slice(0, 5);
+  const hasLiveData = data?.hasLiveData ?? false;
+  const liveApiErrors = data?.liveApiErrors ?? [];
 
   return (
     <div className="space-y-6">
       {/* ── Header ─────────────────────────────────────────── */}
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-lg font-semibold">Cockpit</h1>
-          <p className="text-sm text-muted-foreground">Live LP farming status</p>
+          <h1 className="text-xl font-semibold">Cockpit</h1>
+          <p className="text-base text-muted-foreground">Live LP farming status</p>
         </div>
-        <Badge variant="success">
-          <CheckCircle2 className="mr-1 h-3 w-3" />
-          {totals?.activeMarkets ?? 0} active
-        </Badge>
+        <div className="flex items-center gap-2">
+          <Badge variant={hasLiveData ? "success" : "warning"} className="gap-1">
+            {hasLiveData ? (
+              <><Wifi className="h-3 w-3" /> Live data</>
+            ) : (
+              <><WifiOff className="h-3 w-3" /> DB only</>
+            )}
+          </Badge>
+          <Badge variant="success">
+            <CheckCircle2 className="mr-1 h-3 w-3" />
+            {totals?.activeMarkets ?? 0} active
+          </Badge>
+        </div>
       </div>
+
+      {/* ── Live data notice ───────────────────────────────── */}
+      {!hasLiveData && !isLoading && markets.length > 0 && (
+        <div className="flex items-center gap-2 rounded-md bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-sm text-amber-700 dark:text-amber-400">
+          <AlertTriangle className="h-3 w-3 shrink-0" />
+          <span>
+            Live order book and earnings data unavailable — start the bot once to automatically populate credentials.
+          </span>
+        </div>
+      )}
+      {/* ── Live API errors ────────────────────────────────── */}
+      {liveApiErrors.length > 0 && (
+        <div className="rounded-md bg-rose-50 dark:bg-rose-950/30 px-3 py-2 space-y-1">
+          <div className="flex items-center gap-2 text-sm text-rose-700 dark:text-rose-400 font-medium">
+            <AlertTriangle className="h-3 w-3 shrink-0" />
+            <span>Polymarket API errors — orders and earnings data unavailable</span>
+          </div>
+          {liveApiErrors.map((err, i) => (
+            <p key={i} className="text-xs text-rose-600 dark:text-rose-400 font-mono pl-5">
+              {err}
+            </p>
+          ))}
+        </div>
+      )}
 
       {/* ── Top-level stats ────────────────────────────────── */}
       {totals !== undefined && (
-        <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <StatCard
-            label="Realized P&L"
+            label="Rewards Earned"
+            value={fmtUsdc(totals.totalEpochRewards)}
+            sub="today"
+            positive={totals.totalEpochRewards > 0 ? true : null}
+            accent="blue"
+          />
+          <StatCard
+            label="P&L"
             value={fmtUsdc(totals.totalRealized, true)}
             sub="all time"
             positive={totals.totalRealized > 0 ? true : totals.totalRealized < 0 ? false : null}
             icon={TrendingUp}
           />
           <StatCard
-            label="Daily P&L"
-            value={fmtUsdc(totals.dailyPnl, true)}
-            sub="since last reset"
-            positive={totals.dailyPnl > 0 ? true : totals.dailyPnl < 0 ? false : null}
-          />
-          <StatCard
-            label="Epoch Rewards"
-            value={fmtUsdc(totals.totalEpochRewards)}
-            sub="USDC earned"
-            positive={totals.totalEpochRewards > 0}
-            icon={Zap}
-          />
-          <StatCard
             label="Total Fills"
             value={totals.totalFills.toString()}
-            sub={totals.totalSpreadCost > 0 ? `−${fmtUsdc(totals.totalSpreadCost)} spread cost` : "no dumps yet"}
+            sub="trades matched"
             positive={null}
             icon={Activity}
+          />
+          <StatCard
+            label="Dump Cost"
+            value={totals.totalSpreadCost > 0 ? `−${fmtUsdc(totals.totalSpreadCost)}` : "$0.00"}
+            sub="spread paid to exit"
+            positive={totals.totalSpreadCost === 0 ? null : false}
           />
         </div>
       )}
@@ -575,7 +953,7 @@ export function CockpitView(): React.JSX.Element {
       {recentTrips.length > 0 && (
         <Card className="border-rose-300 dark:border-rose-800">
           <CardHeader className="pb-2">
-            <CardTitle className="text-sm text-rose-600 flex items-center gap-1.5">
+            <CardTitle className="text-base text-rose-600 flex items-center gap-1.5">
               <AlertTriangle className="h-4 w-4" />
               Recent Circuit Trips
             </CardTitle>
@@ -583,7 +961,7 @@ export function CockpitView(): React.JSX.Element {
           <CardContent>
             <div className="space-y-2">
               {recentTrips.map((trip, i) => (
-                <div key={i} className="flex items-start justify-between text-xs gap-2">
+                <div key={i} className="flex items-start justify-between text-sm gap-2">
                   <div>
                     <span className="font-medium">{trip.reason}</span>
                     <span className="text-muted-foreground ml-2">{trip.details}</span>
@@ -598,12 +976,12 @@ export function CockpitView(): React.JSX.Element {
         </Card>
       )}
 
-      {/* ── Market grid ────────────────────────────────────── */}
+      {/* ── Market sections ─────────────────────────────────── */}
       {isLoading && (
-        <p className="text-sm text-muted-foreground">Loading markets…</p>
+        <p className="text-base text-muted-foreground">Loading markets…</p>
       )}
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      <div className="space-y-6">
         {markets.map((row) => (
           <MarketCard key={row.config.marketId} row={row} />
         ))}
@@ -611,7 +989,7 @@ export function CockpitView(): React.JSX.Element {
 
       {!isLoading && markets.length === 0 && (
         <Card>
-          <CardContent className="pt-5 text-sm text-muted-foreground">
+          <CardContent className="pt-5 text-base text-muted-foreground">
             No active markets. The reward scanner will pick markets on the next poll cycle.
           </CardContent>
         </Card>

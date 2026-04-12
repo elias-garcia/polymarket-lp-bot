@@ -10,6 +10,10 @@ import {
   shieldedBidPrice,
   shieldedAskPrice,
   canSatisfyBidShield,
+  rewardScoreWeight,
+  computeZoneBidDepthUsdc,
+  computeZoneAskDepthUsdc,
+  computeMarketShareFactor,
 } from "../../src/pure/depth-shield";
 
 // ─── Helpers ──────────────────────────────────────────────────────────
@@ -68,12 +72,13 @@ describe("rewardsBoundaryTicks", () => {
   });
 
   it("handles tight 2.5% rewards zone with 1¢ spread", () => {
-    // spread = 1 tick, maxSpread = 2.5 ticks → slackTicks2x = 2*2.5 - 1 = 4 → floor(4/2) = 2
-    expect(rewardsBoundaryTicks(0.70, 0.71, 0.01, 0.025)).toBe(2);
+    // spreadTicks=1, maxSpreadTicks=floor(0.025×100)=floor(2.5)=2
+    // slackTicks2x = 2·2 − 1 = 3 → floor(3/2) = 1
+    expect(rewardsBoundaryTicks(0.70, 0.71, 0.01, 0.025)).toBe(1);
   });
 
   it("handles the tennis book example (bestBid=0.70, bestAsk=0.71, 2.5% zone)", () => {
-    expect(rewardsBoundaryTicks(0.70, 0.71, 0.01, 0.025)).toBe(2);
+    expect(rewardsBoundaryTicks(0.70, 0.71, 0.01, 0.025)).toBe(1);
   });
 });
 
@@ -178,16 +183,17 @@ describe("walkBidsForShield", () => {
   });
 
   it("stops at maxTicks even if more depth exists beyond", () => {
-    // maxTicks = 2 → walks 0.70, 0.69, 0.68 (3 levels: i=0,1,2)
-    // Put huge depth at 0.67 (outside zone)
+    // For bestBid=0.70, bestAsk=0.71, rewardsMax=0.025:
+    // maxSpreadTicks=floor(2.5)=2, spreadTicks=1, slackTicks2x=3 → maxTicks=1
+    // Walks 0.70 and 0.69 only (i=0,1). Depth at 0.68 and below is outside zone.
     const lookup = lookupFromMap(
-      bidMap([[0.70, 1], [0.69, 1], [0.68, 1], [0.67, 999999]]),
+      bidMap([[0.70, 1], [0.69, 1], [0.68, 999999]]),
       tick,
     );
     const result = walkBidsForShield(0.70, 0.71, tick, rewardsMax, 500, lookup);
     expect(result.satisfied).toBe(false);
-    // Should only accumulate 0.70 + 0.69 + 0.68 = ~$2.07
-    expect(result.cumulativeUsdc).toBeCloseTo(0.70 + 0.69 + 0.68, 2);
+    // Only 0.70 + 0.69 levels accumulated; 0.68 is outside zone
+    expect(result.cumulativeUsdc).toBeCloseTo(0.70 + 0.69, 2);
   });
 
   it("handles zero maxTicks (no room to step back)", () => {
@@ -221,10 +227,11 @@ describe("walkAsksForShield", () => {
   });
 
   it("returns deepest reachable price if shield unsatisfied", () => {
-    // maxTicks = 2 → walks 0.71, 0.72, 0.73
+    // maxTicks = 1 (floor(2.5)=2, spreadTicks=1, slackTicks2x=3 → floor(3/2)=1)
+    // Walks 0.71 and 0.72 only; 0.73 is outside the zone.
     const lookup = lookupFromMap(askMap([[0.71, 1], [0.72, 1], [0.73, 1]]), tick);
     const result = walkAsksForShield(0.70, 0.71, tick, rewardsMax, 9999, lookup);
-    expect(result.price).toBe(0.73);
+    expect(result.price).toBe(0.72);
   });
 });
 
@@ -286,9 +293,9 @@ describe("shieldedBidPrice", () => {
   // Real-world scenario: NBA book from the user's screenshot
   it("NBA book — places at first level with $6000 shield ($12k vol × 0.50)", () => {
     // NBA: volume24h=$12000, shield = max(12000*0.50, 100) = $6000
-    // But this is a low-price market (bestBid=0.20), 2.5% rewards zone
-    // maxTicks = floor((0.025 - 0.005) / 0.01) = 2
-    // 0.20: 5281 tokens × 0.20 = $1056 (not enough)
+    // Low-price market (bestBid=0.20, bestAsk=0.21), 2.5% rewards zone
+    // maxTicks = 1 (floor(2.5)=2, spreadTicks=1, slackTicks2x=3 → floor(3/2)=1)
+    // 0.20: 5281 tokens × 0.20 = $1056 (not enough alone)
     // 0.19: 2062658 tokens × 0.19 = $391905 (cumul $392961 — way above $6000)
     const shield = computeShieldThreshold(12000, 0.50, 100);
     expect(shield).toBe(6000);
@@ -341,6 +348,549 @@ describe("canSatisfyBidShield", () => {
   it("returns false when depth is insufficient", () => {
     const lookup = lookupFromMap(bidMap([[0.50, 1]]), tick);
     expect(canSatisfyBidShield(0.50, 0.51, tick, rewardsMax, 500, lookup)).toBe(false);
+  });
+});
+
+// ─── Regression: half-integer rewardsMaxSpread / tickSize ────────────
+//
+// When rewardsMaxSpread / tickSize is a half-integer (e.g. 0.025 / 0.01 = 2.5),
+// Math.round(2.5) = 3 in JS (rounds half-up), which allowed the shield walk to
+// reach one tick outside the true rewards zone. Math.floor(2.5) = 2 is correct.
+//
+// Concretely: Valorant market, bestBid=0.55, bestAsk=0.57 (2¢ spread), 2.5¢ zone.
+//   spreadTicks        = 2
+//   maxSpreadTicks     = floor(2.5) = 2        ← correct
+//   slackTicks2x       = 2·2 − 2 = 2
+//   boundaryTicks (maxTicks) = floor(2/2) = 1  ← walk stops at 0.54
+//
+// With Math.round: maxSpreadTicks = 3, boundaryTicks = 2 → walk reaches 0.53
+// which is 3¢ from midpoint 0.56 — outside the ±2.5¢ reward zone.
+
+describe("rewardsBoundaryTicks — half-integer boundary regression", () => {
+  it("Valorant 2¢ spread, 2.5¢ zone → 1 tick, NOT 2", () => {
+    // Old Math.round code returned 2; correct Math.floor returns 1.
+    expect(rewardsBoundaryTicks(0.55, 0.57, 0.01, 0.025)).toBe(1);
+  });
+
+  it("symmetric on the ask side (bestBid=0.43, bestAsk=0.45)", () => {
+    // Same spread/zone arithmetic, just centred differently.
+    expect(rewardsBoundaryTicks(0.43, 0.45, 0.01, 0.025)).toBe(1);
+  });
+
+  it("1¢ spread in 2.5¢ zone gives 1 tick (floor truncates 2.5 to 2)", () => {
+    // spreadTicks=1, maxSpreadTicks=floor(0.025×100)=2, slackTicks2x=3 → floor(3/2)=1
+    // Old Math.round gave maxSpreadTicks=3, slackTicks2x=5 → 2 ticks (incorrect).
+    expect(rewardsBoundaryTicks(0.70, 0.71, 0.01, 0.025)).toBe(1);
+  });
+});
+
+describe("walkBidsForShield — Valorant thin-book regression", () => {
+  // Valorant book: thin depth at 0.55 and 0.54, deeper at 0.53 (outside zone).
+  // With the bug (maxTicks=2), walk reached 0.53 and falsely satisfied the shield.
+  // With the fix (maxTicks=1), walk stops at 0.54 and correctly returns unsatisfied.
+  const tick = 0.01;
+  const rewardsMax = 0.025; // 2.5¢ zone
+  const bestBid = 0.55;
+  const bestAsk = 0.57; // 2¢ spread
+
+  it("shield NOT satisfied when depth only exists at 0.53 (outside zone)", () => {
+    // 0.55: 292 tokens × $0.55 = $160.60
+    // 0.54: 10  tokens × $0.54 = $5.40
+    // 0.53: 500 tokens (outside zone — must not be counted)
+    // Total in zone: $166 < $400 → unsatisfied
+    const lookup = lookupFromMap(
+      bidMap([[0.55, 292], [0.54, 10], [0.53, 500]]),
+      tick,
+    );
+    const result = walkBidsForShield(bestBid, bestAsk, tick, rewardsMax, 400, lookup);
+    expect(result.satisfied).toBe(false);
+    expect(result.cumulativeUsdc).toBeCloseTo(292 * 0.55 + 10 * 0.54, 1);
+  });
+
+  it("shieldedBidPrice returns null (skip BUY order) in this scenario", () => {
+    const lookup = lookupFromMap(
+      bidMap([[0.55, 292], [0.54, 10], [0.53, 500]]),
+      tick,
+    );
+    const result = shieldedBidPrice(0.55, bestBid, bestAsk, tick, rewardsMax, 400, lookup);
+    expect(result).toBeNull();
+  });
+
+  it("shield IS satisfied when enough depth sits at the boundary (0.54)", () => {
+    // 0.55: 292 tokens × $0.55 = $160.60
+    // 0.54: 500 tokens × $0.54 = $270 → cumulative $430.60 ≥ $400
+    const lookup = lookupFromMap(
+      bidMap([[0.55, 292], [0.54, 500]]),
+      tick,
+    );
+    const result = walkBidsForShield(bestBid, bestAsk, tick, rewardsMax, 400, lookup);
+    expect(result.satisfied).toBe(true);
+    if (result.satisfied) {
+      expect(result.price).toBe(0.54); // placed at boundary, still inside zone
+    }
+  });
+});
+
+// ─── rewardScoreWeight ────────────────────────────────────────────────
+
+describe("rewardScoreWeight", () => {
+  it("returns 1 when s = 0 (order at midpoint)", () => {
+    expect(rewardScoreWeight(0.025, 0)).toBe(1);
+  });
+
+  it("returns 0 when s = v (order exactly at zone boundary)", () => {
+    expect(rewardScoreWeight(0.025, 0.025)).toBe(0);
+  });
+
+  it("returns 0 when s > v (order outside zone)", () => {
+    expect(rewardScoreWeight(0.025, 0.03)).toBe(0);
+  });
+
+  it("returns 0 when v = 0", () => {
+    expect(rewardScoreWeight(0, 0.01)).toBe(0);
+  });
+
+  it("computes ((v-s)/v)² at best bid (s = halfSpread = 0.005)", () => {
+    // v=0.025, s=0.005 → ((0.025-0.005)/0.025)² = (0.020/0.025)² = 0.8² = 0.64
+    expect(rewardScoreWeight(0.025, 0.005)).toBeCloseTo(0.64, 10);
+  });
+
+  // Key regression: the 9× factor difference between bestBid and 1-tick-back
+  // placements that caused the market-share overestimation bug.
+  it("bestBid placement (s=0.01) vs 1-tick-back (s=0.02) in 2.5¢ zone", () => {
+    // At bestBid: s = (0.71 - 0.70) / 2 = 0.005... wait, let's use
+    // midpoint = (0.70+0.71)/2 = 0.705, bestBid=0.70 → s=0.005, v=0.025
+    // Actually the LoL scenario from the bug: bestBid=0.14, bestAsk=0.15, v=0.025
+    // midpoint=0.145, s_best=0.005 → weight=0.64; s_1tick=0.015 → weight=0.16
+    // The bug scenario mentioned: 13¢ bid (s=0.02) vs 14¢ bid (s=0.01) in 2.5¢ zone
+    // midpoint=0.145 if bestBid=0.14: s_bestBid=0.005, s_1tick=0.015
+    // Using the simpler quoted scenario from the summary (v=0.025):
+    //   s=0.01 (placing 1¢ from mid): weight = ((0.025-0.01)/0.025)² = (0.6)² = 0.36
+    //   s=0.02 (placing 2¢ from mid): weight = ((0.025-0.02)/0.025)² = (0.2)² = 0.04
+    const weightAtBestBid = rewardScoreWeight(0.025, 0.01);
+    const weightOneTick = rewardScoreWeight(0.025, 0.02);
+    expect(weightAtBestBid).toBeCloseTo(0.36, 10);
+    expect(weightOneTick).toBeCloseTo(0.04, 10);
+    // The factor difference is exactly 9×
+    expect(weightAtBestBid / weightOneTick).toBeCloseTo(9, 5);
+  });
+});
+
+// ─── computeZoneBidDepthUsdc ──────────────────────────────────────────
+
+describe("computeZoneBidDepthUsdc", () => {
+  const tick = 0.01;
+  const rewardsMax = 0.025; // 2.5¢ zone
+
+  it("returns 0 for empty bids", () => {
+    const asks = [{ price: 0.71, size: 100 }];
+    expect(computeZoneBidDepthUsdc([], asks, rewardsMax, tick)).toBe(0);
+  });
+
+  it("sums USDC for levels within the zone", () => {
+    // bestBid=0.70, bestAsk=0.71 → maxTicks=1 → boundary=0.69
+    // Zone bids: 0.70 and 0.69; 0.68 is outside
+    const bids = [
+      { price: 0.70, size: 1000 },
+      { price: 0.69, size: 2000 },
+      { price: 0.68, size: 999999 }, // outside zone — must not be counted
+    ];
+    const asks = [{ price: 0.71, size: 100 }];
+    const depth = computeZoneBidDepthUsdc(bids, asks, rewardsMax, tick);
+    // 1000 × 0.70 + 2000 × 0.69 = 700 + 1380 = 2080
+    expect(depth).toBeCloseTo(2080, 5);
+  });
+
+  it("counts only the bestBid level when spread fills the zone (maxTicks=0)", () => {
+    // spread = 0.10, rewardsMax = 0.025 → maxTicks=0, boundaryPrice=bestBid=0.45
+    // The zone collapses to a single level: bestBid itself.
+    // Levels at prices below bestBid are outside the zone.
+    const bids = [
+      { price: 0.45, size: 999 },  // bestBid — inside the collapsed zone
+      { price: 0.44, size: 9999 }, // below zone boundary — must NOT be counted
+    ];
+    const asks = [{ price: 0.55, size: 999 }];
+    const depth = computeZoneBidDepthUsdc(bids, asks, rewardsMax, tick);
+    // Only the 0.45 level is included: 999 × 0.45 = 449.55
+    expect(depth).toBeCloseTo(999 * 0.45, 5);
+  });
+
+  it("uses tick fallback for bestAsk when asks array is empty", () => {
+    // asks empty → bestAsk = bestBid + tick = 0.71
+    // maxTicks for (0.70, 0.71, 0.01, 0.025) = 1 → boundary = 0.69
+    const bids = [
+      { price: 0.70, size: 100 },
+      { price: 0.69, size: 200 },
+    ];
+    const depth = computeZoneBidDepthUsdc(bids, [], rewardsMax, tick);
+    expect(depth).toBeCloseTo(100 * 0.70 + 200 * 0.69, 5);
+  });
+});
+
+// ─── computeZoneAskDepthUsdc ──────────────────────────────────────────
+
+describe("computeZoneAskDepthUsdc", () => {
+  const tick = 0.01;
+  const rewardsMax = 0.025;
+
+  it("returns 0 for empty asks", () => {
+    const bids = [{ price: 0.70, size: 100 }];
+    expect(computeZoneAskDepthUsdc([], bids, rewardsMax, tick)).toBe(0);
+  });
+
+  it("sums USDC for levels within the zone", () => {
+    // bestBid=0.70, bestAsk=0.71 → maxTicks=1 → boundary=0.72
+    // Zone asks: 0.71 and 0.72; 0.73 is outside
+    const asks = [
+      { price: 0.71, size: 1000 },
+      { price: 0.72, size: 2000 },
+      { price: 0.73, size: 999999 }, // outside zone
+    ];
+    const bids = [{ price: 0.70, size: 100 }];
+    const depth = computeZoneAskDepthUsdc(asks, bids, rewardsMax, tick);
+    // 1000 × 0.71 + 2000 × 0.72 = 710 + 1440 = 2150
+    expect(depth).toBeCloseTo(2150, 5);
+  });
+});
+
+// ─── computeMarketShareFactor ─────────────────────────────────────────
+
+describe("computeMarketShareFactor", () => {
+  const tick = 0.01;
+  // 2.5¢ rewards zone (v = 0.025)
+  const v = 0.025;
+  // No ask-side depth by default (most unit tests only care about bid math)
+  const noAsks: Array<{ price: number; size: number }> = [];
+
+  it("returns 1 for empty bids (no dilution data)", () => {
+    expect(computeMarketShareFactor([], noAsks, 0.70, 0.71, tick, v, 0, 1000)).toBe(1);
+  });
+
+  it("returns 1 when v = 0", () => {
+    const bids = [{ price: 0.70, size: 1000 }];
+    expect(computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, 0, 0, 1000)).toBe(1);
+  });
+
+  it("returns our full share when we are the only LP in the zone", () => {
+    // Single level at bestBid, our order placed at the same level.
+    // Shield=0 → placement = bestBid = 0.70
+    // s_our = 0.705 - 0.70 = 0.005, weight = ((0.025-0.005)/0.025)² = 0.64
+    // our_Q = 0.64 × (1000/0.70) ≈ 914.3
+    // existing bid_Q = 0.64 × 100 = 64; ask_Q = 0 (no asks)
+    // pool_Q = max(min(64,0), max(64,0)/3) = 64/3 ≈ 21.3  (bid-only → /3 penalty)
+    // share = 914.3 / (21.3 + 914.3) ≈ 0.977
+    const bids = [{ price: 0.70, size: 100 }];
+    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, 0, 1000);
+    const midpoint = (0.70 + 0.71) / 2;
+    const s_our = midpoint - 0.70;
+    const w_our = Math.pow((v - s_our) / v, 2);
+    const ourQ = w_our * (1000 / 0.70);
+    const existingQ = w_our * 100;
+    // pool_Q = existingQ / 3 (bid-only, no asks)
+    const poolQ = Math.max(Math.min(existingQ, 0), Math.max(existingQ, 0) / 3);
+    const expected = ourQ / (poolQ + ourQ);
+    expect(share).toBeCloseTo(expected, 10);
+  });
+
+  it("returns 0 when our placement is outside the zone", () => {
+    // Shield forces placement beyond the zone boundary → ourQ = 0
+    // Thin zone (v=0.005), wide spread (bestBid=0.45, bestAsk=0.55)
+    // midpoint=0.50, bestBid=0.45: s_our = 0.50-0.45 = 0.05 ≥ v=0.005 → weight=0
+    const bids = [{ price: 0.45, size: 100 }];
+    const share = computeMarketShareFactor(bids, noAsks, 0.45, 0.55, tick, 0.005, 0, 1000);
+    expect(share).toBe(0);
+  });
+
+  // ── Regression: shielded price vs bestBid placement sensitivity ──────
+  //
+  // The bug: we computed our market share using bestBid (s=0.005 → weight 0.64)
+  // instead of the actual shielded placement price (one tick back at 0.69,
+  // s=0.015 → weight 0.16). A 4× error per level, causing the UI to show
+  // 93% share when Polymarket showed 68%.
+  //
+  // This test verifies that computeMarketShareFactor uses the shielded price,
+  // producing a materially lower share when shield pushes order back a tick.
+  it("uses shielded placement price, not bestBid — placement sensitivity regression", () => {
+    // Setup: bestBid=0.70, bestAsk=0.71, 2.5¢ zone (maxTicks=1)
+    // bestBid level has very little depth ($7), so shield walks to 0.69
+    // With 2¢ spread: midpoint=0.705
+    //   s_bestBid = 0.705 - 0.70 = 0.005 → weight = 0.64
+    //   s_shielded = 0.705 - 0.69 = 0.015 → weight = 0.16
+    // Existing LP at 0.70: 10 tokens × weight(0.005) = 0.64 × 10 = 6.4
+    // Existing LP at 0.69: 5000 tokens × weight(0.015) = 0.16 × 5000 = 800
+    const bids = [
+      { price: 0.70, size: 10 },    // thin: $7 USDC at best bid
+      { price: 0.69, size: 5000 },  // deep: $3450 USDC one tick back
+    ];
+    const shieldUsdc = 100; // forces walk to 0.69
+
+    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, shieldUsdc, 1000);
+
+    // Manually compute the expected share with shielded placement at 0.69:
+    const midpoint = (0.70 + 0.71) / 2; // 0.705
+    const s_shielded = midpoint - 0.69; // 0.015
+    const w_shielded = rewardScoreWeight(v, s_shielded); // ((0.025-0.015)/0.025)² = 0.16
+    const ourQ = w_shielded * (1000 / 0.69);
+
+    const s_70 = midpoint - 0.70; // 0.005
+    const s_69 = midpoint - 0.69; // 0.015
+    const bidExistingQ = rewardScoreWeight(v, s_70) * 10 + rewardScoreWeight(v, s_69) * 5000;
+    // ask_Q = 0 (noAsks) → pool_Q = bidExistingQ / 3  (bid-only penalty)
+    const poolQ = Math.max(Math.min(bidExistingQ, 0), Math.max(bidExistingQ, 0) / 3);
+    const expectedShare = ourQ / (poolQ + ourQ);
+    expect(share).toBeCloseTo(expectedShare, 8);
+
+    // Also verify it is materially different from what we'd compute using bestBid:
+    const w_bestBid = rewardScoreWeight(v, s_70); // 0.64
+    const ourQ_wrong = w_bestBid * (1000 / 0.70);
+    const wrongShare = ourQ_wrong / (poolQ + ourQ_wrong);
+    // The bug would produce wrongShare ≫ expectedShare (large bid at bestBid overestimates weight).
+    // With poolQ = bid_Q/3, the ratio is ~1.7× rather than 2×, but still materially larger.
+    expect(wrongShare).toBeGreaterThan(share * 1.5); // at least 50% inflated
+  });
+
+  it("LoL-style market: thin capital in a deep zone earns small share", () => {
+    // Mimics the LoL scenario: $1k capital vs $100k at best bid level
+    // bestBid=0.60, bestAsk=0.61, 2.5¢ zone, shield=0
+    // midpoint=0.605; s_our = 0.005; weight = rewardScoreWeight(0.025, 0.005)
+    const bids = [
+      { price: 0.60, size: 100_000 / 0.60 }, // ~166k tokens = $100k USDC at 0.60
+    ];
+    const capitalUsdc = 1000;
+    const share = computeMarketShareFactor(bids, noAsks, 0.60, 0.61, tick, v, 0, capitalUsdc);
+
+    // ask_Q = 0 → existing LPs are bid-only → pool_Q = bid_Q / 3 (one-sided penalty).
+    // weight cancels since our bid is at the same level as existing:
+    //   share = ourQ / (bid_Q/3 + ourQ) = (1000/0.60) / ((100000/0.60)/3 + 1000/0.60)
+    //         = 1000 / (100000/3 + 1000) = 3000 / (100000 + 3000) ≈ 2.91%
+    expect(share).toBeCloseTo(3_000 / (100_000 + 3_000), 4);
+    expect(share).toBeLessThan(0.05); // still small — less than 5%
+  });
+
+  // ── orderAlreadyInBook flag ───────────────────────────────────────────
+
+  it("fresh market (default): denominator = pool_Q + ourQ", () => {
+    // Single level at bestBid with 1000 USDC of existing bid-only depth.
+    // Our capital = 500 USDC. Shield = 0 so placement = bestBid.
+    // midpoint = 0.705; s = 0.005; weight = 0.64
+    // bid_Q = 0.64 × (1000/0.70) ≈ 914.29; ask_Q = 0
+    // pool_Q = bid_Q / 3 ≈ 304.76  (bid-only penalty)
+    // ourQ   = 0.64 × (500/0.70)  ≈ 457.14
+    // share = 457.14 / (304.76 + 457.14) = 500 / (1000/3 + 500) = 1500 / (1000 + 1500) = 0.60
+    const bids = [{ price: 0.70, size: 1000 / 0.70 }];
+    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, 0, 500, false);
+    expect(share).toBeCloseTo(1_500 / (1_000 + 1_500), 5);
+  });
+
+  it("active market (orderAlreadyInBook=true): denominator = max(bid_Q, ask_Q) — no double-count", () => {
+    // Same setup, but our order is already in the book.
+    // For active markets: denominator = max(bid_Q, ask_Q) = bid_Q (since ask_Q = 0).
+    // share = ourQ / bid_Q = (500/0.70) / (1000/0.70) = 500 / 1000 = 0.50
+    // Q_min penalty cancels between ourQ_min and pool_Q for the one-sided case.
+    const bids = [{ price: 0.70, size: 1000 / 0.70 }];
+    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, 0, 500, true);
+    expect(share).toBeCloseTo(500 / 1000, 5);
+  });
+
+  // ── pool_Q aggregate Q_min formula ────────────────────────────────────
+  //
+  // Polymarket's per-LP reward formula:
+  //   Q_min_j = max(min(Q_one_j, Q_two_j), max(Q_one_j, Q_two_j) / 3)
+  //
+  // Applied to aggregate book sums (equivalent when all LPs share the same
+  // bid/ask ratio):
+  //   pool_Q = max(min(bid_Q, ask_Q), max(bid_Q, ask_Q) / 3)
+  //
+  // Key behaviours:
+  //   • Balanced book (bid_Q ≈ ask_Q): pool_Q = bid_Q  (two-sided LPs earn full credit)
+  //   • One-sided book (bid_Q >> ask_Q): pool_Q = bid_Q / 3  (one-sided penalty)
+  //
+  // A fresh two-sided entrant in a one-sided market earns 3× more per token than
+  // the existing one-sided LPs — this is why Galarneau's LP-portal share is high.
+
+  it("balanced pool: ask depth ≈ bid depth → pool_Q = min(bid_Q, ask_Q)", () => {
+    // Both sides symmetric: bid_Q ≈ ask_Q.
+    // Pool_Q = min(bid_Q, ask_Q) ≈ bid_Q. Our placement at bestBid.
+    const bidSize = 1000 / 0.71;   // ~1408 tokens at 0.71
+    const askSize = 1000 / 0.73;   // ~1370 tokens at 0.73
+    const bids = [{ price: 0.71, size: bidSize }];
+    const asks = [{ price: 0.73, size: askSize }];
+    const capital = 1000;
+
+    const mid = (0.71 + 0.73) / 2; // 0.72
+    const bidQ = rewardScoreWeight(v, mid - 0.71) * bidSize;
+    const askQ = rewardScoreWeight(v, 0.73 - mid) * askSize;
+    const w_our = rewardScoreWeight(v, mid - 0.71);
+    const ourQ = w_our * (capital / 0.71);
+
+    // Pool uses Q_min aggregate: min(bidQ, askQ) since bidQ ≈ askQ (both > bidQ/3)
+    const poolQ = Math.max(Math.min(bidQ, askQ), Math.max(bidQ, askQ) / 3);
+    const expected = ourQ / (poolQ + ourQ);
+
+    const actual = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, capital);
+    expect(actual).toBeCloseTo(expected, 8);
+  });
+
+  it("imbalanced pool: bid_Q >> ask_Q → pool_Q = bid_Q / 3 (one-sided penalty)", () => {
+    // Galarneau-style: heavy bid side, thin ask side (ask_Q < bid_Q / 3).
+    // Existing one-sided LPs get /3 penalty → pool shrinks → our share soars.
+    // bestBid=0.71, bestAsk=0.73, mid=0.72, v=0.025
+    const bids = [
+      { price: 0.71, size: 4117 },  // large bid-side depth
+      { price: 0.70, size: 3000 },
+    ];
+    const asks = [
+      { price: 0.73, size: 5 },     // tiny ask-side depth
+      { price: 0.74, size: 1030 },
+    ];
+    const capital = 1000;
+    const mid = (0.71 + 0.73) / 2; // 0.72
+
+    const bidQ = rewardScoreWeight(v, mid - 0.71) * 4117
+               + rewardScoreWeight(v, mid - 0.70) * 3000;
+    const askQ = rewardScoreWeight(v, 0.73 - mid) * 5
+               + rewardScoreWeight(v, 0.74 - mid) * 1030;
+
+    // ask_Q / bid_Q ≈ 2.7% << 33% → pool_Q = bid_Q / 3
+    expect(askQ).toBeLessThan(bidQ / 3);
+
+    const poolQ = Math.max(Math.min(bidQ, askQ), Math.max(bidQ, askQ) / 3);
+    const w_our = rewardScoreWeight(v, mid - 0.71);
+    const ourQ = w_our * (capital / 0.71);
+    const expected = ourQ / (poolQ + ourQ);
+
+    const actual = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, capital);
+    expect(actual).toBeCloseTo(expected, 8);
+
+    // Our share must be substantially higher than the naive bid+ask denominator
+    // would imply — one-sided LPs are penalized, making room for new entrants.
+    const naiveShare = ourQ / (bidQ + askQ + ourQ);
+    expect(actual).toBeGreaterThan(naiveShare * 1.5); // at least 50% higher
+  });
+
+  it("two-sided pool: ask depth outside zone is excluded from denominator", () => {
+    // If the ask is outside the reward zone, it should not dilute our share.
+    // bestBid=0.71, bestAsk=0.80, mid=0.755, v=0.025
+    // Ask zone: prices ≤ 0.755 + 0.025 = 0.780. 0.80 is OUTSIDE.
+    // Bid zone: prices ≥ 0.755 - 0.025 = 0.730. 0.71 is OUTSIDE too (s_bid = 0.755-0.71=0.045 ≥ v).
+    // Actually both sides are outside → ourQ = 0. Use a narrower example.
+
+    // Better: bestBid=0.71, bestAsk=0.73, mid=0.72, v=0.025
+    // Ask at 0.75 → s_ask = 0.75 - 0.72 = 0.03 ≥ v=0.025 → excluded
+    const bids = [{ price: 0.71, size: 1000 }];
+    const asks = [{ price: 0.75, size: 99999 }]; // huge depth but outside zone
+
+    const shareWithOutOfZoneAsk = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, 1000);
+    const shareNoAsks = computeMarketShareFactor(bids, noAsks, 0.71, 0.73, tick, v, 0, 1000);
+
+    // Ask at 0.75 is outside the zone — should be ignored
+    expect(shareWithOutOfZoneAsk).toBeCloseTo(shareNoAsks, 10);
+  });
+
+});
+
+// ─── Regression: self-counting shield bug (Marozsan fill) ─────────────
+//
+// Root cause: the order-manager's tick re-check was using lookupFromMap(book.bids)
+// which INCLUDES our own resting order.  Our order cannot protect itself —
+// only OTHER LPs' depth ahead of us in FIFO is real protection.
+//
+// Bug scenario:
+//   • Shield threshold = $1,624
+//   • Our resting BUY: 2,500 tokens at 0.40 = $1,000 USDC
+//   • Others' depth at 0.40 drops to $700 (= 1,750 tokens)
+//   • Book visible to old lookup: (2,500 + 1,750) × 0.40 = $1,700 ≥ $1,624 → "satisfied" ✗
+//   • Book visible to new lookup (ours subtracted): 1,750 × 0.40 = $700 < $1,624 → null ✓
+//
+// The fix in order-manager-engine.ts strips our own active BUY order sizes
+// from the lookup before calling shieldedBidPrice.  These tests pin that
+// contract directly against the pure shieldedBidPrice / walkBidsForShield
+// functions, so any regression will be caught without running the full engine.
+
+describe("shield self-counting regression (Marozsan fill)", () => {
+  const tick = 0.01;
+  const bestBid = 0.40;
+  const bestAsk = 0.41;
+  const rewardsMaxSpread = 0.025; // 2.5¢ zone → maxTicks = 1
+  const shield = 1624;             // $1,624 threshold
+
+  // Our resting order: 2,500 tokens at 0.40 = $1,000 USDC
+  const ourTokens = 2500;
+  // Others' depth at 0.40: $700 = 1,750 tokens — insufficient protection
+  const othersTokens = 1750; // 1750 × 0.40 = $700
+
+  it("OLD lookup (includes own order): shield falsely reports satisfied — reproduces the bug", () => {
+    // This is what the order-manager did BEFORE the fix.
+    // The book map includes our own 2,500 tokens alongside others' 1,750.
+    const bookWithOurOrder = new Map([[0.40, ourTokens + othersTokens]]); // 4,250 tokens
+    const lookup = lookupFromMap(bookWithOurOrder, tick);
+
+    // 4,250 × 0.40 = $1,700 ≥ $1,624 → walk returns satisfied at 0.40
+    const result = walkBidsForShield(bestBid, bestAsk, tick, rewardsMaxSpread, shield, lookup);
+    expect(result.satisfied).toBe(true);
+    if (result.satisfied) {
+      expect(result.cumulativeUsdc).toBeCloseTo(4250 * 0.40, 1); // $1,700
+    }
+
+    // shieldedBidPrice returns 0.40 — bot thinks it's safe, does NOT cancel.
+    // In reality only $700 of real protection remains (a $701 sell fills us).
+    const price = shieldedBidPrice(bestBid, bestBid, bestAsk, tick, rewardsMaxSpread, shield, lookup);
+    expect(price).toBe(0.40); // "satisfied" at bestBid — WRONG
+  });
+
+  it("NEW lookup (own order excluded): shield correctly reports unsatisfied — fix verified", () => {
+    // This is what the order-manager does AFTER the fix:
+    // subtract our own 2,500 tokens before passing to shieldedBidPrice.
+    const bookOthersOnly = new Map([[0.40, othersTokens]]); // 1,750 tokens only
+    const lookup = lookupFromMap(bookOthersOnly, tick);
+
+    // 1,750 × 0.40 = $700 < $1,624 → walk exhausts zone, returns unsatisfied
+    const result = walkBidsForShield(bestBid, bestAsk, tick, rewardsMaxSpread, shield, lookup);
+    expect(result.satisfied).toBe(false);
+    expect(result.cumulativeUsdc).toBeCloseTo(700, 1);
+
+    // shieldedBidPrice returns null — bot correctly cancels the unprotected order.
+    const price = shieldedBidPrice(bestBid, bestBid, bestAsk, tick, rewardsMaxSpread, shield, lookup);
+    expect(price).toBeNull(); // unsatisfied → cancel ✓
+  });
+
+  it("shield is satisfied only when OTHERS' depth alone meets the threshold", () => {
+    // Exact threshold: 4,060 tokens × 0.40 = $1,624 (others alone)
+    const othersAtThreshold = Math.ceil(shield / bestBid); // 4,060 tokens
+    const bookExact = new Map([[0.40, othersAtThreshold]]);
+    const lookup = lookupFromMap(bookExact, tick);
+
+    const result = walkBidsForShield(bestBid, bestAsk, tick, rewardsMaxSpread, shield, lookup);
+    expect(result.satisfied).toBe(true);
+    expect(result.cumulativeUsdc).toBeGreaterThanOrEqual(shield);
+  });
+
+  it("one token below threshold → unsatisfied (boundary check)", () => {
+    const oneBelow = Math.ceil(shield / bestBid) - 1; // 4,059 tokens → $1,623.60
+    const lookup = lookupFromMap(new Map([[0.40, oneBelow]]), tick);
+
+    const result = walkBidsForShield(bestBid, bestAsk, tick, rewardsMaxSpread, shield, lookup);
+    expect(result.satisfied).toBe(false);
+    expect(result.cumulativeUsdc).toBeLessThan(shield);
+  });
+
+  it("shield satisfied at tick-back level (0.39) when bestBid alone is thin", () => {
+    // bestBid (0.40) has only $500 from others; 0.39 level adds $1,200 more → total $1,700 ≥ $1,624
+    const lookup = lookupFromMap(new Map([
+      [0.40, 1250],  // 1,250 × 0.40 = $500
+      [0.39, 3077],  // 3,077 × 0.39 ≈ $1,200
+    ]), tick);
+
+    const result = walkBidsForShield(bestBid, bestAsk, tick, rewardsMaxSpread, shield, lookup);
+    expect(result.satisfied).toBe(true);
+    if (result.satisfied) {
+      // Shield satisfied at 0.39 (walked back one tick)
+      expect(result.price).toBeCloseTo(0.39, 2);
+    }
+
+    // shieldedBidPrice caps at spreadBidPrice=0.40, returns 0.39
+    const price = shieldedBidPrice(bestBid, bestBid, bestAsk, tick, rewardsMaxSpread, shield, lookup);
+    expect(price).toBeCloseTo(0.39, 2);
   });
 });
 

@@ -8,22 +8,22 @@ export const config: Config = {
     // Depth shield scales with market activity: volume24h × multiplier.
     // At 10% of volume: $1,120/day market → $112 threshold.
     // The rewards-zone boundary acts as a natural ceiling.
-    depthShieldMultiplier: 0.20,
+    depthShieldMultiplier: 0.50,
     // Floor for quiet markets with near-zero volume.
-    depthShieldMinUsdc: 200,
+    depthShieldMinUsdc: 400,
   },
 
   // ─── Order Sizing ────────────────────────────────────────────────
   orderSizing: {
-    totalCapital: 2_000,
+    totalCapital: 14_000,
     bypassMinOrderSizeCheck: false,
   },
 
   // ─── Reward Scanner ──────────────────────────────────────────────
   rewardScanner: {
     pollIntervalMs: 5 * 60 * 1_000, // 5 min
-    minRatePerDay: 10,                // skip micro-reward markets
-    maxActiveMarkets: 2,
+    minRatePerDay: 10,              // skip micro-reward markets
+    maxActiveMarkets: 4,
 
     // Category filter: one API call is made per slug (results are rate-sorted
     // per slug — combining them in a single request breaks the sort order).
@@ -60,16 +60,24 @@ export const config: Config = {
 
     // All genuine LP reward markets carry 0 bps maker fees.
     // Any non-zero value is an anomaly — skip it to avoid paying fees on fills.
-    maxMakerFeeBps: 0,
+    maxMakerFeeBps: 1000,
+
+    // Weight for current-activity fill risk in the composite score.
+    // recentFillRisk = p90(last-50-trade notionals) / shieldUsdc
+    // compositeScore = rewardScore / (1 + fillRisk + recentFillRiskWeight × recentFillRisk)
+    // 1.0 = equal weight to historical fill risk; raise to 2.0 to be more
+    // aggressive about penalising markets with large recent trades.
+    recentFillRiskWeight: 2.0,
+
   },
 
   // ─── Risk (global hard stops + anomaly cooldown) ─────────────────
   risk: {
-    // Hard stops scaled for $2,000 capital:
-    //   maxDailyLoss =  5% = $100/day before daily halt
-    //   maxDrawdown  = 10% = $200 lifetime loss before emergency stop
-    maxPortfolioDrawdownPercent: 0.10, // hard stop: -10% total P&L  ($200)
-    maxDailyLossPercent: 0.05,         // hard stop:  -5% daily P&L  ($100)
+    // Hard stops scaled for $3,000 capital:
+    //   maxDailyLoss =  1% =  $30/day before daily halt
+    //   maxDrawdown  = 10% = $300 lifetime loss before emergency stop
+    maxPortfolioDrawdownPercent: 0.10, // hard stop: -10% total P&L  ($300)
+    maxDailyLossPercent: 0.01,         // hard stop:  -1% daily P&L   ($30)
     maxTotalExposurePercent: 2.0,      // soft trip: position > 2× capital
     anomalyCooldownMs: 300_000,        // 5 min pause after anomaly trip
     anomalyThreshold: 0.15,            // pause market on 15%+ single-tick midpoint move

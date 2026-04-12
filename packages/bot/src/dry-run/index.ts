@@ -129,6 +129,7 @@ async function main(): Promise<void> {
     depthShieldMultiplier: config.lp.depthShieldMultiplier,
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
     maxMakerFeeBps: config.rewardScanner.maxMakerFeeBps,
+    recentFillRiskWeight: config.rewardScanner.recentFillRiskWeight,
     log: log.child("rewards"),
   });
 
@@ -174,6 +175,7 @@ async function main(): Promise<void> {
       store,
       config,
       rewardsAdapter,
+      wsAdapter: userWs,
       db,
       log: log.child("reward-scanner"),
     }),

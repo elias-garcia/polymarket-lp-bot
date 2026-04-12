@@ -4,12 +4,14 @@ import type {
   RewardMarketsUpdatedEvent,
   ScannerRunEvent,
   MarketPhaseChangedEvent,
+  MarketFillTrippedEvent,
 } from "../domain/events";
 import type { MarketId } from "../domain/market";
 import type { Config, LpMarketConfig } from "../domain/config";
 import type { MarketPhase } from "../domain/state";
 import type { StateStore } from "../core/state";
 import type { HttpRewardsAdapter, SkippedMarket } from "../adapters/http-rewards";
+import type { WsClobUserAdapter } from "../adapters/ws-clob";
 import type { DbAdapter } from "../adapters/db";
 import type { LogAdapter } from "../domain/log";
 import type { Engine } from "./index";
@@ -38,18 +40,27 @@ export type RewardScannerEngineDeps = {
   store: StateStore;
   config: Config;
   rewardsAdapter: HttpRewardsAdapter;
+  /**
+   * User WS adapter — used to subscribe to new markets BEFORE emitting
+   * markets:refreshed, guaranteeing fills are never missed during the
+   * window between market activation and order placement.
+   */
+  wsAdapter: WsClobUserAdapter;
   db: DbAdapter;
   log: LogAdapter;
 };
 
-// Phases that free a quoting slot and should trigger an immediate re-scan
-const SLOT_FREEING_PHASES = new Set<MarketPhase>(["DISABLED"]);
+// Phases that free a quoting slot and should trigger an immediate re-scan.
+// FILL_TRIPPED: market is permanently discarded this session — fill the freed slot immediately.
+// DISABLED: normal rotation or hard circuit-trip — fill freed slot immediately.
+const SLOT_FREEING_PHASES = new Set<MarketPhase>(["DISABLED", "FILL_TRIPPED"]);
 
 export function createRewardScannerEngine({
   bus,
   store,
   config,
   rewardsAdapter,
+  wsAdapter,
   db,
   log,
 }: RewardScannerEngineDeps): Engine {
@@ -97,6 +108,8 @@ export function createRewardScannerEngine({
       depthBidUsdc: number;
       depthAskUsdc: number;
       fillRisk: number;
+      recentFillRisk: number;
+      marketShareFactor: number;
       compositeScore: number;
     };
 
@@ -129,6 +142,8 @@ export function createRewardScannerEngine({
         depthBidUsdc: cfg.depthBidUsdc,
         depthAskUsdc: cfg.depthAskUsdc,
         fillRisk: cfg.fillRisk,
+        recentFillRisk: cfg.recentFillRisk,
+        marketShareFactor: cfg.marketShareFactor,
         compositeScore: cfg.compositeScore,
       });
     }
@@ -136,8 +151,12 @@ export function createRewardScannerEngine({
     // Include currently-managed markets absent from the API this cycle
     // (e.g. game just started, transient API gap). Without this the debug
     // page would show nothing for them even though the bot is still quoting.
+    // Exclude markets that appeared in the skipped list — those are deliberate
+    // filter rejections, not transient absences, and will render under their
+    // own skip-reason row to avoid duplicates.
+    const skippedIds = new Set(skipped.map((s) => s.conditionId));
     for (const [id, cfg] of Object.entries(currentConfigs)) {
-      if (!candidateApiIds.has(id)) {
+      if (!candidateApiIds.has(id) && !skippedIds.has(id)) {
         const absentCount = absentScanCounts.get(id) ?? 0;
         rows.push({
           marketId: id,
@@ -154,6 +173,8 @@ export function createRewardScannerEngine({
           depthBidUsdc: cfg.depthBidUsdc,
           depthAskUsdc: cfg.depthAskUsdc,
           fillRisk: cfg.fillRisk,
+          recentFillRisk: cfg.recentFillRisk,
+          marketShareFactor: cfg.marketShareFactor,
           compositeScore: cfg.compositeScore,
         });
       }
@@ -169,6 +190,8 @@ export function createRewardScannerEngine({
         outcomeDetail = `s/v=${sk.svRatio.toFixed(2)} maxTicks=0`;
       } else if (sk.reason === "spread_too_narrow" && sk.rewardsMaxSpread !== undefined) {
         outcomeDetail = `v=${(sk.rewardsMaxSpread * 100).toFixed(1)}%`;
+      } else if (sk.reason === "high_maker_fee" && sk.makerFeeRate !== undefined) {
+        outcomeDetail = `${sk.makerFeeRate} bps (${(sk.makerFeeRate / 100).toFixed(1)}%)`;
       }
       rows.push({
         marketId: sk.conditionId,
@@ -176,7 +199,7 @@ export function createRewardScannerEngine({
         ratePerDay: sk.ratePerDay,
         competitiveness: sk.competitiveness,
         rewardScore: sk.rewardScore,
-        rewardsMaxSpread: 0,
+        rewardsMaxSpread: sk.rewardsMaxSpread ?? 0,
         outcome: `skipped_${sk.reason}`,
         outcomeDetail,
         eventStartTime: sk.eventStartTime ?? null,
@@ -185,6 +208,8 @@ export function createRewardScannerEngine({
         depthBidUsdc: sk.depthBidUsdc ?? 0,
         depthAskUsdc: sk.depthAskUsdc ?? 0,
         fillRisk: sk.fillRisk ?? 0,
+        recentFillRisk: sk.recentFillRisk ?? 0,
+        marketShareFactor: sk.marketShareFactor ?? 0,
         compositeScore: sk.compositeScore ?? 0,
       });
     }
@@ -225,10 +250,18 @@ export function createRewardScannerEngine({
     try {
       const { rewardScanner } = config;
 
+      // Read current state BEFORE fetching configs so we can tell the adapter
+      // which markets already have an open order in the book. This prevents
+      // double-counting in the share-factor formula: for active markets, our Q
+      // is already inside existingQ — using ourQ / existingQ (not + ourQ).
+      const state = store.getState();
+      const currentConfigs = state.marketConfigs;
+      const currentIds = new Set(Object.keys(currentConfigs));
+
       log.info({}, "Reward scanner: fetching market configs");
 
       const { configs: allConfigs, skipped } =
-        await rewardsAdapter.fetchMarketConfigs();
+        await rewardsAdapter.fetchMarketConfigs(currentIds);
 
       // ── Capital warning ─────────────────────────────────────────
       const capitalSkipped = skipped.filter((s) => s.reason === "capital_too_low");
@@ -252,14 +285,24 @@ export function createRewardScannerEngine({
 
       // ── Desired set = top maxActiveMarkets valid markets ─────────
       // Sort by compositeScore (rewardScore adjusted for fill risk).
-      // Markets with low volume and deep books rank higher.
-      allConfigs.sort((a, b) => b.compositeScore - a.compositeScore);
-      const desired = allConfigs.slice(0, rewardScanner.maxActiveMarkets);
-      const desiredIds = new Set<string>(desired.map((m) => m.marketId));
 
-      const state = store.getState();
-      const currentConfigs = state.marketConfigs;
-      const currentIds = new Set(Object.keys(currentConfigs));
+      // Filter out FILL_TRIPPED markets before ranking — they are permanently
+      // blacklisted for the rest of this session and must never be re-added.
+      // The state reducer (reduceMarketsRefreshed) provides a belt-and-suspenders
+      // guard, but filtering here prevents them from polluting the desired set
+      // and consuming a slot that should go to a safer market.
+      const trippedIds = new Set(
+        Object.entries(state.markets)
+          .filter(([, m]) => m.phase === "FILL_TRIPPED")
+          .map(([id]) => id),
+      );
+      const rankableConfigs = trippedIds.size > 0
+        ? allConfigs.filter((m) => !trippedIds.has(m.marketId))
+        : allConfigs;
+
+      rankableConfigs.sort((a, b) => b.compositeScore - a.compositeScore);
+      const desired = rankableConfigs.slice(0, rewardScanner.maxActiveMarkets);
+      const desiredIds = new Set<string>(desired.map((m) => m.marketId));
 
       // ── Diff ─────────────────────────────────────────────────────
       // apiIds = every market the rewards API returned this scan, regardless of
@@ -307,6 +350,47 @@ export function createRewardScannerEngine({
         (m) => currentIds.has(m.marketId) && hasParamsChanged(m, currentConfigs[m.marketId]),
       );
 
+      // ── Cap enforcement ───────────────────────────────────────────
+      // The grace-period logic can let a market stay active beyond the cap:
+      // if both desired slots are new, the grace-period market is kept AND
+      // both new markets are added → active set grows to maxActiveMarkets+N.
+      //
+      // Example (maxActiveMarkets=2):
+      //   current = {A (grace period), B}
+      //   desired = {C (new), D (new)}
+      //   toRemove = [B]   ← A survives because absent count < tolerance
+      //   toAdd    = [C, D]
+      //   projected = 2 - 1 + 2 = 3  ← exceeds cap!
+      //
+      // Fix: if projected size > cap, force-evict the weakest grace-period
+      // markets (those absent from API but within tolerance) to make room.
+      const projectedSize = currentIds.size - toRemove.length + toAdd.length;
+      if (projectedSize > rewardScanner.maxActiveMarkets) {
+        const overCount = projectedSize - rewardScanner.maxActiveMarkets;
+        // Candidates: current markets not in desired and not already in toRemove
+        // (i.e., markets that survived only because of the grace period)
+        const graceHeld = [...currentIds]
+          .filter((id) => !desiredIds.has(id) && !toRemove.includes(id as MarketId))
+          .sort(
+            (a, b) =>
+              (currentConfigs[a]?.compositeScore ?? 0) - (currentConfigs[b]?.compositeScore ?? 0),
+          ) as MarketId[];
+        const forceEvict = graceHeld.slice(0, overCount);
+        if (forceEvict.length > 0) {
+          log.warn(
+            {
+              forceEvict: forceEvict.map((id) => currentConfigs[id]?.title ?? id),
+              overCount,
+              projectedSize,
+              maxActiveMarkets: rewardScanner.maxActiveMarkets,
+            },
+            "Reward scanner: force-evicting grace-period markets to stay within cap",
+          );
+          toRemove.push(...forceEvict);
+          for (const id of forceEvict) absentScanCounts.delete(id);
+        }
+      }
+
       // ── Scan summary log ─────────────────────────────────────────
       // One structured line showing the full picture: who's active, who's
       // coming in, who's going out, and the top candidates considered.
@@ -316,7 +400,8 @@ export function createRewardScannerEngine({
             title: m.title,
             score: parseFloat(m.compositeScore.toFixed(2)),
             reward: parseFloat(m.rewardScore.toFixed(2)),
-            fillRisk: parseFloat(m.fillRisk.toFixed(1)),
+            fillRisk: parseFloat(m.fillRisk.toFixed(2)),
+            recentFillRisk: parseFloat(m.recentFillRisk.toFixed(2)),
             rate: m.ratePerDay,
             competitiveness: parseFloat(m.competitiveness.toFixed(3)),
             isNew: !currentIds.has(m.marketId),
@@ -325,10 +410,11 @@ export function createRewardScannerEngine({
             title: currentConfigs[id]?.title ?? id,
             score: parseFloat((currentConfigs[id]?.compositeScore ?? 0).toFixed(2)),
           })),
-          nextBest: allConfigs.slice(rewardScanner.maxActiveMarkets, rewardScanner.maxActiveMarkets + 3).map((m) => ({
+          nextBest: rankableConfigs.slice(rewardScanner.maxActiveMarkets, rewardScanner.maxActiveMarkets + 3).map((m) => ({
             title: m.title,
             score: parseFloat(m.compositeScore.toFixed(2)),
-            fillRisk: parseFloat(m.fillRisk.toFixed(1)),
+            fillRisk: parseFloat(m.fillRisk.toFixed(2)),
+            recentFillRisk: parseFloat(m.recentFillRisk.toFixed(2)),
           })),
           validTotal: allConfigs.length,
           skippedTotal: skipped.length,
@@ -371,6 +457,10 @@ export function createRewardScannerEngine({
         await db.upsertMarketConfig(cfg, currentPhase, cfg.rewardScore);
       }
       for (const marketId of toRemove) {
+        // Skip FILL_TRIPPED markets — their DB status was already written to
+        // "FILL_TRIPPED" by onMarketFillTripped. Writing "DISABLED" here would
+        // overwrite that and make the market eligible for re-selection.
+        if (store.getState().markets[marketId]?.phase === "FILL_TRIPPED") continue;
         await db.updateMarketConfigStatus(marketId, "DISABLED");
       }
 
@@ -390,12 +480,38 @@ export function createRewardScannerEngine({
 
       // ── Emit events ──────────────────────────────────────────────
 
-      // market:removed → order manager cancels orders for each removed market
+      // market:removed → order manager cancels orders for each removed market.
+      // Skip FILL_TRIPPED markets: they are already handled by market:fill-tripped
+      // and their orders are being cancelled by onMarketFillTripped. Emitting
+      // market:removed for them would trigger a second cancelAllForMarket, which
+      // could cancel the dump FAK placed by executeDump.
       for (const marketId of toRemove) {
+        if (store.getState().markets[marketId]?.phase === "FILL_TRIPPED") continue;
         bus.emit("market:removed", {
           marketId,
           reason: "reward_ended",
           timestamp: now,
+        });
+      }
+
+      // Subscribe new markets on the user WS BEFORE emitting markets:refreshed.
+      // This guarantees the fill handler is already listening for fills by the
+      // time the order manager places orders for the new markets. Without this
+      // await, addMarkets ran fire-and-forget and there was a window where
+      // orders could be live but fills undetected.
+      //
+      // The 20 s timeout prevents a hung WS reconnect from holding isScanning
+      // = true indefinitely and blocking all future scan cycles.
+      if (toAdd.length > 0) {
+        const newIds = toAdd.map((m) => m.marketId);
+        const WS_SUBSCRIBE_TIMEOUT_MS = 20_000;
+        await Promise.race([
+          wsAdapter.addMarkets(newIds),
+          new Promise<void>((_, reject) =>
+            setTimeout(() => reject(new Error("addMarkets timed out after 20 s")), WS_SUBSCRIBE_TIMEOUT_MS),
+          ),
+        ]).catch((err: unknown) => {
+          log.error({ err, newIds }, "Reward scanner: failed to update user WS subscriptions — proceeding anyway");
         });
       }
 
@@ -465,9 +581,29 @@ export function createRewardScannerEngine({
     }
   }
 
+  // ─── Fill Tripped Handler ─────────────────────────────────────────
+
+  function onMarketFillTripped(event: MarketFillTrippedEvent): void {
+    // Sync FILL_TRIPPED phase to DB.
+    // This market bypasses the normal scan → toRemove → DB path, so we write here.
+    void db.updateMarketConfigStatus(event.marketId, "FILL_TRIPPED").catch((err: unknown) => {
+      log.error(
+        { error: err, marketId: event.marketId },
+        "Failed to update market config status to FILL_TRIPPED in DB",
+      );
+    });
+
+    // The slot is now permanently free — trigger an immediate scan to fill it
+    // rather than waiting up to pollIntervalMs. The scan will never re-select
+    // this market (filtered by trippedIds + reduceMarketsRefreshed guard).
+    log.info({ marketId: event.marketId }, "Market fill-tripped — slot freed, triggering immediate scan");
+    void scan();
+  }
+
   return {
     start(): Promise<void> {
       bus.on("market:phase-changed", onMarketPhaseChanged);
+      bus.on("market:fill-tripped", onMarketFillTripped);
       log.info(
         { pollIntervalMs: config.rewardScanner.pollIntervalMs },
         "Reward scanner engine started",
@@ -484,6 +620,7 @@ export function createRewardScannerEngine({
 
     async stop(): Promise<void> {
       bus.removeListener("market:phase-changed", onMarketPhaseChanged);
+      bus.removeListener("market:fill-tripped", onMarketFillTripped);
       if (pollTimer !== null) {
         clearInterval(pollTimer);
         pollTimer = null;

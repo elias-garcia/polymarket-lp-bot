@@ -25,4 +25,5 @@ export {
   scheduleEventStartedEvents,
   scannerRunEvents,
   scannerCandidates,
+  walletCredentials,
 } from "../../bot/src/db/schema";

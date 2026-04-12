@@ -2,11 +2,9 @@ import type EventEmitter from "eventemitter3";
 import type {
   BotEvents,
   LpSpreadCalculatedEvent,
-  LpDumpRequestedEvent,
-  LpDumpCompletedEvent,
-  LpDumpFailedEvent,
   CircuitTrippedEvent,
   MarketRemovedEvent,
+  MarketFillTrippedEvent,
   MarketPhaseChangedEvent,
   TickSpreadEvent,
 } from "../domain/events";
@@ -64,8 +62,22 @@ export function createOrderManagerEngine({
   getBook,
   log,
 }: OrderManagerEngineDeps): Engine {
-  // Markets currently mid-dump — block all LP order placement until completed
-  const dumpingMarkets = new Set<MarketId>();
+  // ─── TokenId Cache ────────────────────────────────────────────────
+  // Populated by placeOrders on every successful placement. Used by
+  // cancelAllForMarket when the market has already been removed from
+  // marketConfigs (race: fill arrives while placeOrders is in-flight and
+  // activeOrders in state is still empty).
+  const marketTokenIds = new Map<MarketId, string>();
+
+  // ─── Hard Active-Market Cap ────────────────────────────────────────
+  // Tracks markets that are in the process of placing orders (HTTP in-flight).
+  // Combined with the live order count from state, this closes the race window
+  // where two new markets both pass the cap check before either's placement
+  // has updated state, which would allow maxActiveMarkets + 1 simultaneous markets.
+  //
+  // Invariant: (markets with activeOrders in state) + pendingPlacements.size
+  //            is always ≤ maxActiveMarkets at the moment placeOrders is called.
+  const pendingPlacements = new Set<MarketId>();
 
   // ─── Per-Market Reconcile Serialization ─────────────────────────
   // Prevents overlapping cancel+place cycles for the same market.
@@ -117,9 +129,6 @@ export function createOrderManagerEngine({
     yesBalance: number,
     minOrderSize: number,
   ): ReadonlyArray<DesiredOrder> {
-    // Size is always the full capital allocation for this market.
-    // Position management (avoiding overshoot) is handled by the dumpingMarkets
-    // gate in reconcileOrders — no inventory taper or side suppression needed.
     const capital = capitalForMarket();
     const bypassMinOrderSizeCheck = config.orderSizing.bypassMinOrderSizeCheck;
     const desired: DesiredOrder[] = [];
@@ -141,7 +150,32 @@ export function createOrderManagerEngine({
     const volume24h = marketCfg?.volume24h ?? 0;
     const shield = computeShieldThreshold(volume24h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
 
-    const bidLookup = book ? lookupFromMap(book.bids, tickSize) : undefined;
+    // Build a depth lookup that excludes our OWN resting BUY orders.
+    //
+    // The shield walk counts USDC queued AHEAD of our placement in FIFO order.
+    // At placement time every token at bestBid is from other LPs (ours doesn't
+    // exist yet), so including them all is correct.  On subsequent ticks our
+    // order is now IN the book at that price — but it can't protect itself.
+    // Counting it inflates the apparent depth: e.g. our $1,000 order + $700 of
+    // others = $1,700 ≥ $1,624 shield → "satisfied" even though only $700 of
+    // real protection remains.  Stripping our own size gives the correct view:
+    // $700 < $1,624 → unsatisfied → cancel before we're exposed.
+    const ourRestingBuyTokensByPrice = new Map<number, number>();
+    for (const o of Object.values(market?.activeOrders ?? {})) {
+      if (o.side !== "BUY") continue;
+      const snapped = snapPrice(o.price, tickSize);
+      ourRestingBuyTokensByPrice.set(snapped, (ourRestingBuyTokensByPrice.get(snapped) ?? 0) + o.size);
+    }
+
+    const rawBidLookup = book ? lookupFromMap(book.bids, tickSize) : undefined;
+    const bidLookup: typeof rawBidLookup = rawBidLookup
+      ? (price: number) => {
+          const raw = rawBidLookup(price);
+          const ours = ourRestingBuyTokensByPrice.get(snapPrice(price, tickSize)) ?? 0;
+          return Math.max(0, raw - ours);
+        }
+      : undefined;
+
     const bidPrice = bidLookup
       ? shieldedBidPrice(spread.bidPrice, bestBid, bestAsk, tickSize, rewardsMaxSpread, shield, bidLookup)
       : spread.bidPrice;
@@ -158,14 +192,6 @@ export function createOrderManagerEngine({
       ? shieldedAskPrice(spread.askPrice, bestBid, bestAsk, tickSize, rewardsMaxSpread, shield, askLookup)
       : spread.askPrice;
 
-    // BUY order: skip if depth shield can't be satisfied (null return)
-    if (bidPrice !== null) {
-      const buySize = Math.floor(capital / bidPrice);
-      if (buySize >= minOrderSize || (bypassMinOrderSizeCheck && buySize > 0)) {
-        desired.push({ side: "BUY", price: bidPrice, size: buySize, layer: 0 });
-      }
-    }
-
     // SELL order: only when we hold YES tokens. Polymarket CLOB requires the
     // maker to own the tokens — there's no USDC-backed short selling.
     const hasSellInventory = yesBalance >= minOrderSize;
@@ -174,6 +200,28 @@ export function createOrderManagerEngine({
       if (sellSize >= minOrderSize || (bypassMinOrderSizeCheck && sellSize > 0)) {
         desired.push({ side: "SELL", price: askPrice, size: sellSize, layer: 0 });
       }
+    }
+
+    // BUY order: skip if:
+    //   (a) depth shield can't be satisfied (null return), OR
+    //   (b) we already hold significant YES inventory.
+    //
+    // Suppressing the BUY when inventory exists is the critical fallback for
+    // when the dump FOK fails (thin book, no sell liquidity). Without this,
+    // onDumpFailed re-enables symmetric quoting and the bot immediately places
+    // a fresh BUY — which keeps getting filled → inventory grows unboundedly.
+    // With this guard, after a failed dump the bot only quotes the ASK side,
+    // gradually offloading the position via normal LP SELL orders.
+    if (bidPrice !== null && !hasSellInventory) {
+      const buySize = Math.floor(capital / bidPrice);
+      if (buySize >= minOrderSize || (bypassMinOrderSizeCheck && buySize > 0)) {
+        desired.push({ side: "BUY", price: bidPrice, size: buySize, layer: 0 });
+      }
+    } else if (bidPrice !== null && hasSellInventory) {
+      log.debug(
+        { marketId: spread.marketId, yesBalance, minOrderSize },
+        "BUY suppressed — holding YES inventory, quoting ASK-only until position cleared",
+      );
     }
 
     return desired;
@@ -191,6 +239,11 @@ export function createOrderManagerEngine({
       return;
     }
 
+    // Cache the tokenId before any async work. This lets cancelAllForMarket find
+    // the tokenId even if the market is fill-tripped (removed from marketConfigs)
+    // while we are awaiting signatures or the HTTP post below.
+    marketTokenIds.set(marketId, entry.yesTokenId);
+
     const signedOrders = await Promise.all(
       orders.map((order) =>
         chainAdapter.signOrder({
@@ -204,6 +257,16 @@ export function createOrderManagerEngine({
       ),
     );
 
+    // ── Race guard 1: fill during signing ────────────────────────────
+    // A fill WS event can arrive while we await signOrder above. The
+    // market:fill-tripped handler fires synchronously, removing the market
+    // from marketConfigs and setting phase to FILL_TRIPPED. Re-read state
+    // before submitting to the exchange — if the market is gone, abort.
+    if (store.getState().marketConfigs[marketId] === undefined) {
+      log.warn({ marketId }, "Market fill-tripped during order signing — aborting placement");
+      return;
+    }
+
     const requests = orders.map((order, i) => {
       const signed = signedOrders[i];
       if (signed === undefined) throw new Error(`Missing signed order at index ${i.toString()}`);
@@ -212,6 +275,30 @@ export function createOrderManagerEngine({
 
     try {
       const responses = await clobAdapter.postOrders(requests);
+
+      // ── Race guard 2: fill during postOrders HTTP call ────────────
+      // A fill can arrive while we await postOrders. cancelAllForMarket from
+      // onMarketFillTripped may have already run — but if activeOrders was
+      // empty at that moment, the exchange call was skipped and these newly
+      // placed orders are now live with no pending cancel. Cancel them here.
+      if (store.getState().marketConfigs[marketId] === undefined) {
+        const idsToCancel = responses
+          .map((r) => r?.orderId)
+          .filter((id): id is string => id !== undefined);
+        log.warn(
+          { marketId, orderCount: idsToCancel.length },
+          "Market fill-tripped during order posting — cancelling newly placed orders",
+        );
+        if (idsToCancel.length > 0) {
+          try {
+            await clobAdapter.cancelOrders(idsToCancel);
+          } catch (cancelErr: unknown) {
+            log.error({ error: cancelErr, marketId, idsToCancel }, "Failed to cancel post-trip orders — manual cleanup required");
+          }
+        }
+        return; // do NOT emit order:placed — these orders are being discarded
+      }
+
       const now = new Date();
 
       let placed = 0;
@@ -321,10 +408,6 @@ export function createOrderManagerEngine({
 
     if (market === undefined || entry === undefined) return;
 
-    // Don't reconcile while a dump is in flight — the fill-handler owns the
-    // book during this window and will re-post orders via dump_reset spread.
-    if (dumpingMarkets.has(spread.marketId)) return;
-
     // Don't reconcile when circuit breaker is active
     if (market.circuitBreaker.tripped) return;
 
@@ -364,20 +447,57 @@ export function createOrderManagerEngine({
       }
     }
 
-    // Re-check the dump gate after the async cancel. A fill may have arrived
-    // while we were awaiting the cancel HTTP call, setting dumpingMarkets.
-    // Without this second check, we'd place fresh LP orders during a dump.
-    if (dumpingMarkets.has(spread.marketId)) return;
-
     // Re-read fresh state — yesBalance may have changed from fills during the cancel
-    const freshMarket = store.getState().markets[spread.marketId];
+    const freshState = store.getState();
+    const freshMarket = freshState.markets[spread.marketId];
     if (freshMarket === undefined) return;
+
+    // Re-check phase after the async cancel. A fill may have arrived while we were
+    // awaiting the cancel HTTP call, transitioning the market to FILL_TRIPPED.
+    // Without this check we'd place fresh LP orders right after cancelling.
+    if (freshMarket.phase !== "ACTIVE") return;
+
+    // ── Hard active-market cap ────────────────────────────────────────
+    // Before placing, check that we won't exceed maxActiveMarkets.
+    // We count two things:
+    //   1. Markets that currently have active orders in state (cancels-in-flight
+    //      still show here until order:cancelled clears them — intentional).
+    //   2. Markets whose placeOrders HTTP call is already in-flight but hasn't
+    //      updated state yet (pendingPlacements). This closes the race where two
+    //      new markets both pass the check before either's HTTP call returns.
+    //
+    // A market that already has orders (price/size update path) is exempt —
+    // it's replacing its own existing slot, not claiming a new one.
+    const alreadyHasOrders = Object.keys(freshMarket.activeOrders).length > 0;
+    if (!alreadyHasOrders) {
+      const marketsWithOrders = Object.values(freshState.markets).filter(
+        (m) => Object.keys(m.activeOrders).length > 0,
+      ).length;
+      const claimedSlots = marketsWithOrders + pendingPlacements.size;
+      if (claimedSlots >= config.rewardScanner.maxActiveMarkets) {
+        log.debug(
+          {
+            marketId: spread.marketId,
+            marketsWithOrders,
+            pendingPlacements: pendingPlacements.size,
+            maxActiveMarkets: config.rewardScanner.maxActiveMarkets,
+          },
+          "Active market cap reached — deferring placement until a slot frees",
+        );
+        return;
+      }
+    }
 
     // Rebuild desired orders with fresh balance (may differ if a fill came in
     // during the cancel window)
     const freshDesired = buildDesiredOrders(spread, freshMarket.yesBalance, entry.minOrderSize);
     if (freshDesired.length > 0) {
-      await placeOrders(spread.marketId, freshDesired);
+      pendingPlacements.add(spread.marketId);
+      try {
+        await placeOrders(spread.marketId, freshDesired);
+      } finally {
+        pendingPlacements.delete(spread.marketId);
+      }
     }
   }
 
@@ -385,7 +505,7 @@ export function createOrderManagerEngine({
 
   async function cancelAllForMarket(
     marketId: MarketId,
-    reason: "circuit_breaker" | "stale" | "exchange" | "market_disabled" | "drift",
+    reason: "circuit_breaker" | "stale" | "exchange" | "market_disabled" | "drift" | "fill_tripped",
     logMessage: string,
   ): Promise<void> {
     const state = store.getState();
@@ -395,21 +515,24 @@ export function createOrderManagerEngine({
 
     const activeOrders = Object.values(market.activeOrders);
 
-    // NOTE: do NOT skip when activeOrders.length === 0 for "exchange" (dump) reason.
-    // Stale orders from a previous session (not tracked in memory) may still be
-    // live on the exchange and filling. We must always hit the exchange on dump.
-    // The cancelMarketOrders call is idempotent — a no-op if nothing is open.
-    // For all other reasons, skip when nothing is tracked — no point looking up
-    // the tokenId or making an API call when we know the book is clean.
-    if (activeOrders.length === 0 && reason !== "exchange") return;
+    // Always hit the exchange for fill_tripped and exchange (dump) reasons:
+    //   • fill_tripped: a placeOrders call may still be in-flight. The orders
+    //     don't exist in activeOrders yet but may arrive on the exchange at any
+    //     moment. Calling cancelMarketOrders now covers any existing orders;
+    //     the post-place race guard in placeOrders covers the rest.
+    //   • exchange: stale orders from a previous session may be live.
+    // For all other reasons, skip the API call when nothing is tracked.
+    if (activeOrders.length === 0 && reason !== "exchange" && reason !== "fill_tripped") return;
 
     log.info({ marketId, count: activeOrders.length }, logMessage);
 
     // The market config may already be removed from state by the time this runs
-    // (e.g., reduceMarketRemoved fires before our handler on market:removed).
-    // Fall back to extracting the yesTokenId from an active order — always available.
+    // (e.g., reduceMarketFillTripped fires synchronously before this handler).
+    // Fall back to extracting the yesTokenId from an active order, then the
+    // tokenId cache populated by placeOrders — covers the race where
+    // fill_tripped fires while activeOrders is empty (no orders in state yet).
     const entry = state.marketConfigs[marketId];
-    const yesTokenId = entry?.yesTokenId ?? activeOrders[0]?.tokenId;
+    const yesTokenId = entry?.yesTokenId ?? activeOrders[0]?.tokenId ?? marketTokenIds.get(marketId);
 
     if (yesTokenId === undefined) {
       log.warn({ marketId }, "Cannot cancel — no tokenId available");
@@ -435,53 +558,19 @@ export function createOrderManagerEngine({
     void serializedReconcile(event);
   }
 
-  function onDumpRequested(event: LpDumpRequestedEvent): void {
-    // Block LP order placement for this market until the dump completes.
-    // Without this, a midpoint update arriving mid-dump triggers a spread event
-    // and the order manager places new LP orders before the dump order is filled.
-    dumpingMarkets.add(event.marketId);
-    log.info(
-      { marketId: event.marketId, dumpSide: event.dumpSide },
-      "Dump initiated — cancelling all LP orders",
-    );
-    void cancelAllForMarket(event.marketId, "exchange", "Dump initiated — cancelling LP orders");
-  }
-
-  function onDumpCompleted(event: LpDumpCompletedEvent): void {
-    dumpingMarkets.delete(event.marketId);
-  }
-
-  function onDumpFailed(event: LpDumpFailedEvent): void {
-    // The dump order could not be placed after MAX_ATTEMPTS retries.
-    // Remove the market from the dump gate so quoting resumes — the open
-    // inventory from the fill will be covered by the SELL LP order that the
-    // order manager posts on the next spread event.
-    dumpingMarkets.delete(event.marketId);
-
-    log.error(
-      {
-        marketId: event.marketId,
-        dumpSide: event.dumpSide,
-        size: event.size,
-        attempts: event.attempts,
-      },
-      "Dump failed — re-enabling LP quoting. Open inventory will be offloaded via normal SELL order.",
-    );
-
-    // Trigger an immediate reconciliation using the last known spread so we
-    // don't have to wait for the next midpoint:updated / tick:spread event.
-    const spread = lastSpread.get(event.marketId);
-    if (spread !== undefined) {
-      void serializedReconcile(spread);
-    }
-  }
-
   function onCircuitTripped(event: CircuitTrippedEvent): void {
     void cancelAllForMarket(event.marketId, "circuit_breaker", "Circuit breaker tripped — cancelling orders");
   }
 
   function onMarketRemoved(event: MarketRemovedEvent): void {
     void cancelAllForMarket(event.marketId, "market_disabled", "Market removed — cancelling orders");
+  }
+
+  function onMarketFillTripped(event: MarketFillTrippedEvent): void {
+    // Market tripped due to a fill — cancel all resting LP orders immediately.
+    // Phase is already FILL_TRIPPED in state (reducer ran synchronously before this
+    // handler fires), so reconcileOrders will never re-quote this market.
+    void cancelAllForMarket(event.marketId, "fill_tripped", "Market fill-tripped — cancelling all LP orders");
   }
 
   // Track last spread per market so the dark-market watchdog and dump-failed handler
@@ -491,7 +580,7 @@ export function createOrderManagerEngine({
   /**
    * Tick handler — triggered every tickIntervalMs by the tick engine.
    * Re-evaluates desired orders (recalculates depth shield from fresh book
-   * data) and only cancels + re-places if price/size changed. At 2s ticks
+   * data) and only cancels + re-places if price/size changed. At 1s ticks
    * this gives near-real-time reaction to book changes while preserving
    * FIFO queue position when nothing has moved.
    */
@@ -500,7 +589,6 @@ export function createOrderManagerEngine({
     const market = state.markets[event.marketId];
     if (market === undefined) return;
     if (market.phase !== "ACTIVE") return;
-    if (dumpingMarkets.has(event.marketId)) return;
 
     const spread = lastSpread.get(event.marketId);
     if (spread === undefined) return;
@@ -563,11 +651,9 @@ export function createOrderManagerEngine({
     start(): Promise<void> {
       bus.on("lp:spread-calculated", onSpreadCalculated);
       bus.on("tick:spread", onTickReconcile);
-      bus.on("lp:dump-requested", onDumpRequested);
-      bus.on("lp:dump-completed", onDumpCompleted);
-      bus.on("lp:dump-failed", onDumpFailed);
       bus.on("circuit:tripped", onCircuitTripped);
       bus.on("market:removed", onMarketRemoved);
+      bus.on("market:fill-tripped", onMarketFillTripped);
       bus.on("market:phase-changed", onPhaseChangedRebalance);
       // Seed active count from current state
       const state = store.getState();
@@ -581,14 +667,13 @@ export function createOrderManagerEngine({
     stop(): Promise<void> {
       bus.removeListener("lp:spread-calculated", onSpreadCalculated);
       bus.removeListener("tick:spread", onTickReconcile);
-      bus.removeListener("lp:dump-requested", onDumpRequested);
-      bus.removeListener("lp:dump-completed", onDumpCompleted);
-      bus.removeListener("lp:dump-failed", onDumpFailed);
       bus.removeListener("circuit:tripped", onCircuitTripped);
       bus.removeListener("market:removed", onMarketRemoved);
+      bus.removeListener("market:fill-tripped", onMarketFillTripped);
       bus.removeListener("market:phase-changed", onPhaseChangedRebalance);
       lastSpread.clear();
-      dumpingMarkets.clear();
+      pendingPlacements.clear();
+      marketTokenIds.clear();
       lastActiveCount = 0;
       log.info({}, "LP Order manager engine stopped");
       return Promise.resolve();

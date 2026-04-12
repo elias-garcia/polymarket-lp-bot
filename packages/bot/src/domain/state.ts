@@ -10,6 +10,14 @@ export type MarketPhase =
   | "ELIGIBLE"
   /** Actively quoting — orders are in the book accumulating score. */
   | "ACTIVE"
+  /**
+   * An LP order was filled — the market is considered hostile for the rest of
+   * this session (possible information shock). All orders are cancelled, the
+   * position is dumped at market price, and the slot is freed for the scanner
+   * to replace with a safer market. The bot will never re-quote this market
+   * this session.
+   */
+  | "FILL_TRIPPED"
   /** Hard-disabled: circuit breaker or reward period ended. */
   | "DISABLED";
 

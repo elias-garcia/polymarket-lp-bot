@@ -2,4 +2,6 @@ node_modules
 .DS_Store
 .next
 .env
-logs.ndjson
+*.tsbuildinfo
+packages/bot/logs.ndjson
+packages/bot/db-export.json

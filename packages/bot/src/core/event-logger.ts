@@ -47,11 +47,11 @@ export function createEventLogger({
     "lp:spread-calculated": (e: BotEvents["lp:spread-calculated"][0]) => {
       db.insertLpSpreadEvent(e).catch(err("lp:spread-calculated"));
     },
-    "lp:dump-requested": (e: BotEvents["lp:dump-requested"][0]) => {
-      db.insertLpDumpRequestedEvent(e).catch(err("lp:dump-requested"));
-    },
     "lp:dump-completed": (e: BotEvents["lp:dump-completed"][0]) => {
       db.insertLpDumpCompletedEvent(e).catch(err("lp:dump-completed"));
+    },
+    "lp:dump-failed": (e: BotEvents["lp:dump-failed"][0]) => {
+      db.insertLpDumpFailedEvent(e).catch(err("lp:dump-failed"));
     },
     "circuit:tripped": (e: BotEvents["circuit:tripped"][0]) => {
       db.insertCircuitTrippedEvent(e).catch(err("circuit:tripped"));
@@ -64,6 +64,9 @@ export function createEventLogger({
     },
     "market:removed": (e: BotEvents["market:removed"][0]) => {
       db.insertMarketRemovedEvent(e).catch(err("market:removed"));
+    },
+    "market:fill-tripped": (e: BotEvents["market:fill-tripped"][0]) => {
+      db.insertMarketFillTrippedEvent(e).catch(err("market:fill-tripped"));
     },
     "reward:scan-run": (e: BotEvents["reward:scan-run"][0]) => {
       db.insertScannerRunEvent(e).catch(err("reward:scan-run"));
@@ -87,12 +90,13 @@ export function createEventLogger({
   bus.on("order:placed", handlers["order:placed"]);
   bus.on("order:cancelled", handlers["order:cancelled"]);
   bus.on("lp:spread-calculated", handlers["lp:spread-calculated"]);
-  bus.on("lp:dump-requested", handlers["lp:dump-requested"]);
   bus.on("lp:dump-completed", handlers["lp:dump-completed"]);
+  bus.on("lp:dump-failed", handlers["lp:dump-failed"]);
   bus.on("circuit:tripped", handlers["circuit:tripped"]);
   bus.on("circuit:reset", handlers["circuit:reset"]);
   bus.on("market:phase-changed", handlers["market:phase-changed"]);
   bus.on("market:removed", handlers["market:removed"]);
+  bus.on("market:fill-tripped", handlers["market:fill-tripped"]);
   bus.on("reward:scan-run", handlers["reward:scan-run"]);
   bus.on("daily:reset", handlers["daily:reset"]);
   bus.on("tick:spread", handlers["tick:spread"]);
@@ -106,12 +110,13 @@ export function createEventLogger({
       bus.off("order:placed", handlers["order:placed"]);
       bus.off("order:cancelled", handlers["order:cancelled"]);
       bus.off("lp:spread-calculated", handlers["lp:spread-calculated"]);
-      bus.off("lp:dump-requested", handlers["lp:dump-requested"]);
       bus.off("lp:dump-completed", handlers["lp:dump-completed"]);
+      bus.off("lp:dump-failed", handlers["lp:dump-failed"]);
       bus.off("circuit:tripped", handlers["circuit:tripped"]);
       bus.off("circuit:reset", handlers["circuit:reset"]);
       bus.off("market:phase-changed", handlers["market:phase-changed"]);
       bus.off("market:removed", handlers["market:removed"]);
+      bus.off("market:fill-tripped", handlers["market:fill-tripped"]);
       bus.off("reward:scan-run", handlers["reward:scan-run"]);
       bus.off("daily:reset", handlers["daily:reset"]);
       bus.off("tick:spread", handlers["tick:spread"]);

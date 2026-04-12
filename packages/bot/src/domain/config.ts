@@ -152,6 +152,17 @@ export type RewardScannerConfig = {
    * When undefined, no cap is applied.
    */
   maxMakerFeeBps?: number;
+  /**
+   * Weight applied to recentFillRisk in the composite score denominator.
+   * Higher values make the scanner more sensitive to current market activity.
+   *
+   * recentFillRisk = p90(notional of last 50 trades) / shieldUsdc
+   * compositeScore = rewardScore / (1 + fillRisk + recentFillRiskWeight × recentFillRisk)
+   *
+   * A weight of 1.0 treats recent activity equally to historical fill risk.
+   * Suggested: 1.0–2.0. Set to 0 to disable the recent activity signal.
+   */
+  recentFillRiskWeight: number;
 };
 
 // ─── Risk Config ─────────────────────────────────────────────────────
@@ -232,13 +243,34 @@ type LpMarketConfigBase = {
    */
   depthAskUsdc: number;
   /**
-   * Fill risk ratio: volume24h / (min(depthBidUsdc, depthAskUsdc) + 1).
-   * Lower = safer. Used in composite score to penalize high-volume/thin-depth markets.
+   * Structural fill risk: volume24h / (depthBidUsdc + 1).
+   * Historical/aggregate signal — penalises high-volume markets with thin books.
    */
   fillRisk: number;
   /**
-   * Composite ranking score: rewardScore / (1 + fillRisk).
-   * Balances reward efficiency against fill risk. Used for final market ranking.
+   * Current-activity fill risk: p90(notional of last 50 public trades) / shieldUsdc.
+   * Spot signal — high when individual trades regularly approach or exceed the
+   * depth shield threshold, regardless of 24h aggregate volume.
+   */
+  recentFillRisk: number;
+  /**
+   * Estimated fraction of the reward pool our capital will capture, based on the
+   * actual S(v,s) = ((v-s)/v)² × size scoring formula from the rewards spec.
+   *
+   * marketShareFactor = our_Q / (existing_Q + our_Q), where
+   *   our_Q      = ((v - s_our) / v)² × (capitalPerMarket / bestBid)
+   *   existing_Q = Σ_p [((v - s_p) / v)² × size_p]  for each bid level p in zone
+   *   s_our      = liveSpread / 2  (we place at best bid)
+   *   s_p        = midpoint − p    (distance of existing level from midpoint)
+   *
+   * 1.0 = we'd own the whole pool (empty zone). Near 0 = heavily diluted.
+   * A market with high rewardScore but tiny marketShareFactor earns almost nothing
+   * in practice — e.g. $1k of capital in a zone already holding $100k.
+   */
+  marketShareFactor: number;
+  /**
+   * Composite ranking score: rewardScore × marketShareFactor / (1 + fillRisk + recentFillRiskWeight × recentFillRisk).
+   * Balances reward efficiency, our actual share of the pool, and fill risk.
    */
   compositeScore: number;
 };

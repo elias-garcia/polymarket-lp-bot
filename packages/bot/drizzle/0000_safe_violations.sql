@@ -39,6 +39,15 @@ CREATE TABLE "lp_dump_completed_events" (
 	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
+CREATE TABLE "lp_dump_failed_events" (
+	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "lp_dump_failed_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
+	"market_id" text NOT NULL,
+	"dump_side" text NOT NULL,
+	"size" numeric NOT NULL,
+	"attempts" integer NOT NULL,
+	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE "lp_dump_requested_events" (
 	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "lp_dump_requested_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
 	"market_id" text NOT NULL,
@@ -150,6 +159,7 @@ CREATE TABLE "reward_earnings" (
 	"rate_per_day" numeric DEFAULT '0' NOT NULL,
 	"capital_deployed" numeric DEFAULT '0' NOT NULL,
 	"efficiency" numeric DEFAULT '0' NOT NULL,
+	"earning_percentage" numeric DEFAULT '0' NOT NULL,
 	"fetched_at" timestamp with time zone DEFAULT now() NOT NULL,
 	CONSTRAINT "uq_reward_earnings_market_date" UNIQUE("market_id","date")
 );
@@ -181,6 +191,8 @@ CREATE TABLE "scanner_candidates" (
 	"depth_bid_usdc" numeric DEFAULT '0' NOT NULL,
 	"depth_ask_usdc" numeric DEFAULT '0' NOT NULL,
 	"fill_risk" numeric DEFAULT '0' NOT NULL,
+	"recent_fill_risk" numeric DEFAULT '0' NOT NULL,
+	"market_share_factor" numeric DEFAULT '0' NOT NULL,
 	"composite_score" numeric DEFAULT '0' NOT NULL
 );
 --> statement-breakpoint
@@ -228,6 +240,17 @@ CREATE TABLE "tick_spread_events" (
 	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
+CREATE TABLE "wallet_credentials" (
+	"id" text PRIMARY KEY DEFAULT 'singleton' NOT NULL,
+	"address" text NOT NULL,
+	"api_key" text NOT NULL,
+	"api_secret" text NOT NULL,
+	"api_passphrase" text NOT NULL,
+	"clob_url" text DEFAULT 'https://clob.polymarket.com' NOT NULL,
+	"signature_type" integer DEFAULT 0 NOT NULL,
+	"updated_at" timestamp with time zone NOT NULL
+);
+--> statement-breakpoint
 CREATE INDEX "idx_circuit_reset_market" ON "circuit_reset_events" USING btree ("market_id");--> statement-breakpoint
 CREATE INDEX "idx_circuit_reset_timestamp" ON "circuit_reset_events" USING btree ("timestamp");--> statement-breakpoint
 CREATE INDEX "idx_circuit_tripped_market" ON "circuit_tripped_events" USING btree ("market_id");--> statement-breakpoint
@@ -238,6 +261,8 @@ CREATE INDEX "idx_fill_events_order" ON "fill_events" USING btree ("order_id");-
 CREATE INDEX "idx_fill_events_timestamp" ON "fill_events" USING btree ("timestamp");--> statement-breakpoint
 CREATE INDEX "idx_lp_dump_completed_market" ON "lp_dump_completed_events" USING btree ("market_id");--> statement-breakpoint
 CREATE INDEX "idx_lp_dump_completed_timestamp" ON "lp_dump_completed_events" USING btree ("timestamp");--> statement-breakpoint
+CREATE INDEX "idx_lp_dump_failed_market" ON "lp_dump_failed_events" USING btree ("market_id");--> statement-breakpoint
+CREATE INDEX "idx_lp_dump_failed_timestamp" ON "lp_dump_failed_events" USING btree ("timestamp");--> statement-breakpoint
 CREATE INDEX "idx_lp_dump_requested_market" ON "lp_dump_requested_events" USING btree ("market_id");--> statement-breakpoint
 CREATE INDEX "idx_lp_dump_requested_timestamp" ON "lp_dump_requested_events" USING btree ("timestamp");--> statement-breakpoint
 CREATE INDEX "idx_lp_spread_events_market" ON "lp_spread_events" USING btree ("market_id");--> statement-breakpoint

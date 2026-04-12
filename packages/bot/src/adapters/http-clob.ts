@@ -20,9 +20,15 @@ export type PlaceOrderRequest = Readonly<{
   /**
    * Override the order type sent in the API body.
    * Defaults to "GTC" (expiration === "0") or "GTD" (non-zero expiration).
-   * Pass "FOK" for dump orders — exchange fills immediately or cancels; no lingering open order.
+   *
+   * "FOK" (Fill-Or-Kill): exchange fills the full order immediately or cancels
+   *   atomically — no partial fills, no resting order left behind.
+   *
+   * "FAK" (Fill-And-Kill): exchange fills whatever depth is available right now
+   *   and cancels the remainder. Allows partial fills. Preferred for dump orders
+   *   because partial liquidation is always better than zero liquidation.
    */
-  orderType?: "GTC" | "GTD" | "FOK";
+  orderType?: "GTC" | "GTD" | "FOK" | "FAK";
 }>;
 
 export type PlaceOrderResponse = Readonly<{

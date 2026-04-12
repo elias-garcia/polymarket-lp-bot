@@ -11,8 +11,9 @@ import type {
   OrderPlacedEvent,
   OrderCancelledEvent,
   LpSpreadCalculatedEvent,
-  LpDumpRequestedEvent,
   LpDumpCompletedEvent,
+  LpDumpFailedEvent,
+  MarketFillTrippedEvent,
   CircuitTrippedEvent,
   CircuitResetEvent,
   MarketPhaseChangedEvent,
@@ -121,12 +122,13 @@ export type DbAdapter = {
   insertOrderPlacedEvent(event: OrderPlacedEvent): Promise<void>;
   insertOrderCancelledEvent(event: OrderCancelledEvent): Promise<void>;
   insertLpSpreadEvent(event: LpSpreadCalculatedEvent): Promise<void>;
-  insertLpDumpRequestedEvent(event: LpDumpRequestedEvent): Promise<void>;
   insertLpDumpCompletedEvent(event: LpDumpCompletedEvent): Promise<void>;
+  insertLpDumpFailedEvent(event: LpDumpFailedEvent): Promise<void>;
   insertCircuitTrippedEvent(event: CircuitTrippedEvent): Promise<void>;
   insertCircuitResetEvent(event: CircuitResetEvent): Promise<void>;
   insertMarketPhaseChangedEvent(event: MarketPhaseChangedEvent): Promise<void>;
   insertMarketRemovedEvent(event: MarketRemovedEvent): Promise<void>;
+  insertMarketFillTrippedEvent(event: MarketFillTrippedEvent): Promise<void>;
   insertScannerRunEvent(event: ScannerRunEvent): Promise<void>;
   insertDailyReset(event: DailyResetEvent): Promise<void>;
   insertTickSpreadEvent(event: TickSpreadEvent): Promise<void>;
@@ -144,6 +146,8 @@ export type DbAdapter = {
     ratePerDay: number;
     capitalDeployed: number;
     efficiency: number;
+    /** Wallet's share of the reward pool in percent (0–100). 0 when not yet settled. */
+    earningPercentage?: number;
   }): Promise<void>;
   /**
    * Insert one batch of scanner candidates.
@@ -166,10 +170,28 @@ export type DbAdapter = {
       depthBidUsdc?: number;
       depthAskUsdc?: number;
       fillRisk?: number;
+      recentFillRisk?: number;
+      marketShareFactor?: number;
       compositeScore?: number;
     }>,
     scannedAt: Date,
   ): Promise<void>;
+
+  /**
+   * Upsert the bot's derived L2 credentials.
+   * Called once on every bot startup so the dashboard can read them from the DB
+   * without needing POLY_* environment variables.
+   */
+  upsertWalletCredentials(creds: {
+    address: string;
+    apiKey: string;
+    apiSecret: string;
+    apiPassphrase: string;
+    clobUrl: string;
+    signatureType: number;
+    /** Gnosis Safe proxy address; undefined for plain EOA wallets. */
+    proxyAddress?: string;
+  }): Promise<void>;
 
   /** Close the connection pool. */
   close(): Promise<void>;
@@ -211,6 +233,8 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           depthBidUsdc: 0,
           depthAskUsdc: 0,
           fillRisk: 0,
+          recentFillRisk: 0,
+          marketShareFactor: 0, // unknown until first scan — 0 prevents stale ranking
           compositeScore: Number(row.rewardScore), // fallback to rewardScore until first scan
           status: parsePhase(row.status),
           rewardScore: Number(row.rewardScore),
@@ -420,23 +444,22 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
       });
     },
 
-    async insertLpDumpRequestedEvent(e: LpDumpRequestedEvent): Promise<void> {
-      await db.insert(schema.lpDumpRequestedEvents).values({
-        marketId: e.marketId,
-        dumpSide: e.dumpSide,
-        tokenId: e.tokenId,
-        size: String(e.size),
-        fillPrice: String(e.fillPrice),
-        timestamp: e.timestamp,
-      });
-    },
-
     async insertLpDumpCompletedEvent(e: LpDumpCompletedEvent): Promise<void> {
       await db.insert(schema.lpDumpCompletedEvents).values({
         marketId: e.marketId,
         dumpPrice: String(e.dumpPrice),
         size: String(e.size),
         spreadCost: String(e.spreadCost),
+        timestamp: e.timestamp,
+      });
+    },
+
+    async insertLpDumpFailedEvent(e: LpDumpFailedEvent): Promise<void> {
+      await db.insert(schema.lpDumpFailedEvents).values({
+        marketId: e.marketId,
+        dumpSide: e.dumpSide,
+        size: String(e.size),
+        attempts: e.attempts,
         timestamp: e.timestamp,
       });
     },
@@ -471,6 +494,16 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
       await db.insert(schema.marketRemovedEvents).values({
         marketId: e.marketId,
         reason: e.reason,
+        timestamp: e.timestamp,
+      });
+    },
+
+    async insertMarketFillTrippedEvent(e: MarketFillTrippedEvent): Promise<void> {
+      // Reuses the market_removed_events table — fill-tripped is a terminal removal
+      // with a fixed reason so the auditor can distinguish fills from normal rotations.
+      await db.insert(schema.marketRemovedEvents).values({
+        marketId: e.marketId,
+        reason: "fill_tripped",
         timestamp: e.timestamp,
       });
     },
@@ -532,6 +565,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
       ratePerDay: number;
       capitalDeployed: number;
       efficiency: number;
+      earningPercentage?: number;
     }): Promise<void> {
       const values = {
         marketId: row.marketId,
@@ -540,6 +574,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         ratePerDay: String(row.ratePerDay),
         capitalDeployed: String(row.capitalDeployed),
         efficiency: String(row.efficiency),
+        earningPercentage: String(row.earningPercentage ?? 0),
       };
       await db
         .insert(schema.rewardEarnings)
@@ -567,6 +602,8 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         depthBidUsdc?: number;
         depthAskUsdc?: number;
         fillRisk?: number;
+        recentFillRisk?: number;
+        marketShareFactor?: number;
         compositeScore?: number;
       }>,
       scannedAt: Date,
@@ -590,9 +627,42 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           depthBidUsdc: String(c.depthBidUsdc ?? 0),
           depthAskUsdc: String(c.depthAskUsdc ?? 0),
           fillRisk: String(c.fillRisk ?? 0),
+          recentFillRisk: String(c.recentFillRisk ?? 0),
+          marketShareFactor: String(c.marketShareFactor ?? 0),
           compositeScore: String(c.compositeScore ?? 0),
         })),
       );
+    },
+
+    // ── Wallet credentials ─────────────────────────────────────
+
+    async upsertWalletCredentials(creds): Promise<void> {
+      await db
+        .insert(schema.walletCredentials)
+        .values({
+          id: "singleton",
+          address: creds.address,
+          apiKey: creds.apiKey,
+          apiSecret: creds.apiSecret,
+          apiPassphrase: creds.apiPassphrase,
+          clobUrl: creds.clobUrl,
+          signatureType: creds.signatureType,
+          proxyAddress: creds.proxyAddress ?? null,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: schema.walletCredentials.id,
+          set: {
+            address: creds.address,
+            apiKey: creds.apiKey,
+            apiSecret: creds.apiSecret,
+            apiPassphrase: creds.apiPassphrase,
+            clobUrl: creds.clobUrl,
+            signatureType: creds.signatureType,
+            proxyAddress: creds.proxyAddress ?? null,
+            updatedAt: new Date(),
+          },
+        });
     },
 
     // ── Lifecycle ──────────────────────────────────────────────

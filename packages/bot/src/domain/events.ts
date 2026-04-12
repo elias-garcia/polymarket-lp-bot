@@ -53,7 +53,8 @@ export type OrderCancelledEvent = Readonly<{
     | "drift"          // midpoint drifted outside comfort band
     | "circuit_breaker"
     | "exchange"
-    | "market_disabled";
+    | "market_disabled"
+    | "fill_tripped";  // market tripped due to a fill — cancelling all orders
   timestamp: Date;
 }>;
 
@@ -78,23 +79,11 @@ export type LpSpreadCalculatedEvent = Readonly<{
   timestamp: Date;
 }>;
 
-// ─── LP Dump & Reset ─────────────────────────────────────────────────
-// After an unwanted fill, the bot dumps the acquired position at market price
-// and re-posts symmetric orders. This is simpler and more reward-efficient
-// than inventory skew — see design doc for rationale.
-
-export type LpDumpRequestedEvent = Readonly<{
-  marketId: MarketId;
-  /** Side of the DUMP order (opposite of fill side: fill BUY → dump SELL). */
-  dumpSide: Side;
-  /** Token ID to dump. */
-  tokenId: TokenId;
-  /** Size to dump (= filledSize). */
-  size: number;
-  /** Price of the original fill (for P&L logging). */
-  fillPrice: number;
-  timestamp: Date;
-}>;
+// ─── LP Dump & Exit ───────────────────────────────────────────────────
+// After an unwanted fill, the bot transitions the market to FILL_TRIPPED,
+// dumps the acquired position at market price, and frees the slot for the
+// scanner to replace with a safer market. The market is never re-quoted
+// this session.
 
 export type LpDumpCompletedEvent = Readonly<{
   marketId: MarketId;
@@ -210,6 +199,19 @@ export type MarketRemovedEvent = Readonly<{
   timestamp: Date;
 }>;
 
+/**
+ * Emitted when an LP maker order is filled, permanently excluding the market
+ * from quoting for the rest of this session. Triggers:
+ *  - State: phase → FILL_TRIPPED, market removed from marketConfigs
+ *  - Order manager: cancel all resting LP orders
+ *  - Fill handler: execute dump FAK to go flat
+ *  - Scanner: update DB status, trigger immediate rescan to fill the freed slot
+ */
+export type MarketFillTrippedEvent = Readonly<{
+  marketId: MarketId;
+  timestamp: Date;
+}>;
+
 // ─── Circuit Breaker Events (unchanged from MM bot) ──────────────────
 
 export type CircuitTrippedEvent = Readonly<{
@@ -279,7 +281,6 @@ export type BotEvents = {
   "order:cancelled": [event: OrderCancelledEvent];
   // LP spread (replaces spread:calculated)
   "lp:spread-calculated": [event: LpSpreadCalculatedEvent];
-  "lp:dump-requested": [event: LpDumpRequestedEvent];
   "lp:dump-completed": [event: LpDumpCompletedEvent];
   "lp:dump-failed": [event: LpDumpFailedEvent];
   // Reward scanner
@@ -289,6 +290,7 @@ export type BotEvents = {
   // Market lifecycle
   "market:phase-changed": [event: MarketPhaseChangedEvent];
   "market:removed": [event: MarketRemovedEvent];
+  "market:fill-tripped": [event: MarketFillTrippedEvent];
   // Circuit breaker
   "circuit:tripped": [event: CircuitTrippedEvent];
   "circuit:reset": [event: CircuitResetEvent];

@@ -86,6 +86,11 @@ export async function reconcile(
     );
     for (const cfg of excess) {
       await db.updateMarketConfigStatus(cfg.marketId, "DISABLED");
+      // Also patch the in-memory status so phaseByMarket (built from
+      // persistedConfigs below) correctly skips these markets during
+      // state initialisation — the DB write above doesn't retroactively
+      // update the already-loaded persistedConfigs array.
+      cfg.status = "DISABLED";
     }
   }
 

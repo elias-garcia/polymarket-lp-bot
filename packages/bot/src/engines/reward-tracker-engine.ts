@@ -127,6 +127,7 @@ export function createRewardTrackerEngine({
         ratePerDay,
         capitalDeployed,
         efficiency,
+        earningPercentage: earningPct,
       }).catch((err: unknown) => {
         log.error({ error: err, conditionId }, "Failed to persist reward earnings to DB");
       });

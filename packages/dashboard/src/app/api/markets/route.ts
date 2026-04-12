@@ -36,6 +36,7 @@ export async function GET(): Promise<Response> {
       depth_bid_usdc: string;
       depth_ask_usdc: string;
       fill_risk: string;
+      market_share_factor: string;
       composite_score: string;
     }>(sql`
       SELECT
@@ -55,6 +56,7 @@ export async function GET(): Promise<Response> {
         COALESCE(depth_bid_usdc, 0) AS depth_bid_usdc,
         COALESCE(depth_ask_usdc, 0) AS depth_ask_usdc,
         COALESCE(fill_risk, 0) AS fill_risk,
+        COALESCE(market_share_factor, 0) AS market_share_factor,
         COALESCE(composite_score, 0) AS composite_score
       FROM scanner_candidates
       WHERE scanned_at = (SELECT MAX(scanned_at) FROM scanner_candidates)
@@ -83,6 +85,7 @@ export async function GET(): Promise<Response> {
       depthBidUsdc: Number(r.depth_bid_usdc),
       depthAskUsdc: Number(r.depth_ask_usdc),
       fillRisk: Number(r.fill_risk),
+      marketShareFactor: Number(r.market_share_factor),
       compositeScore: Number(r.composite_score),
     }));
 

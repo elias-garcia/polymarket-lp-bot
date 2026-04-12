@@ -1,5 +1,5 @@
 import type EventEmitter from "eventemitter3";
-import type { BotEvents, LpDumpRequestedEvent } from "../domain/events";
+import type { BotEvents } from "../domain/events";
 import type { StateStore } from "../core/state";
 import type { LogAdapter } from "../domain/log";
 import type { DryRunClobAdapter, SimulatedOrder } from "./adapters/dry-run-clob";
@@ -34,11 +34,11 @@ const DUMP_SPREAD = 0.005;
  * Fill size is capped at the trade's volume (liquidity cap).
  * Partial fills are supported.
  *
- * After each fill the simulator mirrors the production dump flow:
- *   1. Emit lp:dump-requested (order manager cancels resting LP orders)
+ * After each fill the simulator mirrors the production dump & discard flow:
+ *   1. Emit market:removed(fill_tripped) — permanently discards the market, cancels orders
  *   2. Simulate the dump at midpoint ± spread
  *   3. Reverse token balances & adjust USDC for dump proceeds
- *   4. Emit lp:dump-completed (spread engine re-posts symmetric orders)
+ *   4. Emit lp:dump-completed so P&L accounting reflects the spread cost
  *   5. Trigger snapshot:market for persistence
  */
 export function createFillSimulator({
@@ -180,16 +180,14 @@ export function createFillSimulator({
         : "[DRY-RUN] Favorable fill — dumping to stay flat",
     );
 
-    // ── 2a. Emit dump-requested (order manager cancels resting LP orders) ──
-    const dumpEvent: LpDumpRequestedEvent = {
+    // ── 2a. Permanently discard the market — cancels all resting LP orders ──
+    // Mirrors the production fill-handler-engine: market:fill-tripped sets phase
+    // to FILL_TRIPPED in state (blocks all future quoting) and triggers cancel-all
+    // in the order manager.
+    bus.emit("market:fill-tripped", {
       marketId,
-      dumpSide,
-      tokenId: filledOrder.tokenId,
-      size: fillSize,
-      fillPrice: filledOrder.price,
       timestamp: new Date(),
-    };
-    bus.emit("lp:dump-requested", dumpEvent);
+    });
 
     // ── 2b. Simulate the dump execution at midpoint ± spread ──
     const dumpPrice = dumpSide === "SELL"
@@ -226,7 +224,7 @@ export function createFillSimulator({
         spreadCost: spreadCost.toFixed(4),
         fillSize,
       },
-      "[DRY-RUN] Dump simulated — re-posting symmetric orders",
+      "[DRY-RUN] Dump simulated — market discarded, slot freed for scanner",
     );
 
     // ── 2c. Emit dump-completed ──

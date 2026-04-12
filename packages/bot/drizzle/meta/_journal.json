@@ -5,8 +5,22 @@
     {
       "idx": 0,
       "version": "7",
-      "when": 1775842126750,
-      "tag": "0000_lethal_vision",
+      "when": 1776028550142,
+      "tag": "0000_safe_violations",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1744502400000,
+      "tag": "0001_wallet_proxy_address",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1776029039828,
+      "tag": "0002_peaceful_true_believers",
       "breakpoints": true
     }
   ]

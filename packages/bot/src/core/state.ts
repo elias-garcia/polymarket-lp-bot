@@ -258,18 +258,35 @@ export const reduceMarketsRefreshed: Reducer<"markets:refreshed"> = (state, payl
       // Case 1: brand-new market — initialize from scratch
       if (!hasChanges) { markets = { ...markets }; hasChanges = true; }
       markets[marketId] = initialMarketState();
+    } else if (existing.phase === "FILL_TRIPPED") {
+      // Case 2: scanner tried to re-add a fill-tripped market — block it.
+      // FILL_TRIPPED is permanent for the session; remove it from the incoming
+      // config map so it doesn't appear as active. The scanner should have
+      // filtered these out, but this is a safety net.
+      if (!hasChanges) { markets = { ...markets }; hasChanges = true; }
+      // Don't touch markets[marketId] — keep FILL_TRIPPED state intact.
+      // We'll strip it from marketConfigs below by not including it.
     } else if (existing.phase === "DISABLED") {
-      // Case 2: re-added market — reset to ELIGIBLE, preserve everything else
+      // Case 3: re-added market — reset to ELIGIBLE, preserve everything else
       if (!hasChanges) { markets = { ...markets }; hasChanges = true; }
       markets[marketId] = { ...existing, phase: "ELIGIBLE" };
     }
-    // Case 3: ELIGIBLE or ACTIVE — leave as-is
+    // Case 4: ELIGIBLE or ACTIVE — leave as-is
+  }
+
+  // Strip any FILL_TRIPPED markets from the incoming config map — the scanner
+  // should already filter them, but this is a belt-and-suspenders guard.
+  const safeConfigs: Record<string, LpMarketConfig> = {};
+  for (const [id, cfg] of Object.entries(payload.markets)) {
+    if (markets[id]?.phase !== "FILL_TRIPPED") {
+      safeConfigs[id] = cfg as LpMarketConfig;
+    }
   }
 
   return {
     ...state,
     markets,
-    marketConfigs: payload.markets as Record<string, LpMarketConfig>,
+    marketConfigs: safeConfigs,
   };
 };
 
@@ -283,7 +300,43 @@ export const reduceMarketsRefreshed: Reducer<"markets:refreshed"> = (state, payl
  * The market is kept in state.markets so historical P&L is preserved.
  */
 export const reduceMarketRemoved: Reducer<"market:removed"> = (state, payload) => {
-  // Remove from marketConfigs
+  const { [payload.marketId]: _removed, ...remainingConfigs } = state.marketConfigs;
+
+  const market = state.markets[payload.marketId];
+  if (market === undefined) {
+    return { ...state, marketConfigs: remainingConfigs };
+  }
+
+  // FILL_TRIPPED is a permanent terminal phase — never downgrade it to DISABLED.
+  // This guards against a concurrent scanner poll that finished after the fill
+  // arrived: it may emit market:removed for this market (saw it as active when
+  // the scan started) and we must not let that overwrite the FILL_TRIPPED state,
+  // which would make the scanner eligible to re-add the market next poll.
+  if (market.phase === "FILL_TRIPPED") {
+    return { ...state, marketConfigs: remainingConfigs };
+  }
+
+  return {
+    ...state,
+    marketConfigs: remainingConfigs,
+    markets: {
+      ...state.markets,
+      [payload.marketId]: { ...market, phase: "DISABLED" },
+    },
+  };
+};
+
+/**
+ * market:fill-tripped reducer.
+ *
+ * A maker LP order was filled — the market is permanently excluded from quoting
+ * for the rest of this session. Removes it from marketConfigs and sets the phase
+ * to FILL_TRIPPED so every downstream gate (reconcileOrders, tick reconcile,
+ * spread engine) blocks further activity automatically.
+ *
+ * Unlike DISABLED, the scanner will never re-add a FILL_TRIPPED market.
+ */
+export const reduceMarketFillTripped: Reducer<"market:fill-tripped"> = (state, payload) => {
   const { [payload.marketId]: _removed, ...remainingConfigs } = state.marketConfigs;
 
   const market = state.markets[payload.marketId];
@@ -296,7 +349,7 @@ export const reduceMarketRemoved: Reducer<"market:removed"> = (state, payload) =
     marketConfigs: remainingConfigs,
     markets: {
       ...state.markets,
-      [payload.marketId]: { ...market, phase: "DISABLED" as const },
+      [payload.marketId]: { ...market, phase: "FILL_TRIPPED" },
     },
   };
 };
@@ -377,6 +430,7 @@ const SNAPSHOT_TRIGGERS: Partial<
   "circuit:tripped": "circuit_trip",
   "circuit:reset": "circuit_reset",
   "market:phase-changed": "phase_change",
+  "market:fill-tripped": "phase_change",
 };
 
 function extractMarketId(payload: unknown): string | null {
@@ -429,6 +483,7 @@ export function createStateStore(
   wire("lp:dump-completed", reduceLpDumpCompleted);
   wire("market:phase-changed", reduceMarketPhaseChanged);
   wire("market:removed", reduceMarketRemoved);
+  wire("market:fill-tripped", reduceMarketFillTripped);
   wire("circuit:tripped", reduceCircuitTripped);
   wire("circuit:reset", reduceCircuitReset);
   wire("daily:reset", reduceDailyReset);

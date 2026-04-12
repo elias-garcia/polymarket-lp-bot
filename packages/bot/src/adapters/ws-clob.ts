@@ -436,10 +436,10 @@ export function createWsClobUserAdapter({
         );
         return;
       }
-      for (const id of newIds) subscribedMarkets.add(id);
 
       if (savedOnMessage === null || savedCredentials === null) {
-        // Not yet connected — markets are queued in subscribedMarkets.
+        // Not yet connected — queue the new IDs so connect() picks them up.
+        for (const id of newIds) subscribedMarkets.add(id);
         log.info(
           { newMarkets: newIds, totalSubscribed: subscribedMarkets.size },
           "User WS: markets queued (not yet connected — will be sent on connect)",
@@ -449,6 +449,8 @@ export function createWsClobUserAdapter({
 
       // Polymarket user WS does NOT support incremental subscriptions.
       // Close and reconnect with the full market set in a single auth message.
+      // IDs are only committed to subscribedMarkets AFTER the reconnect succeeds
+      // so that a failed reconnect doesn't orphan them (preventing future retries).
       log.info(
         { newMarkets: newIds, totalSubscribed: subscribedMarkets.size },
         "User WS: reconnecting to add new markets",
@@ -458,6 +460,7 @@ export function createWsClobUserAdapter({
         conn = null;
       }
       await openConnection(savedOnMessage);
+      for (const id of newIds) subscribedMarkets.add(id);
       log.info(
         { allMarkets: [...subscribedMarkets], totalSubscribed: subscribedMarkets.size },
         "User WS: reconnected with full market set",

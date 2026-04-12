@@ -129,6 +129,7 @@ async function main(): Promise<void> {
     depthShieldMultiplier: config.lp.depthShieldMultiplier,
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
     maxMakerFeeBps: config.rewardScanner.maxMakerFeeBps,
+    recentFillRiskWeight: config.rewardScanner.recentFillRiskWeight,
     log: log.child("rewards"),
   });
 
@@ -191,6 +192,20 @@ async function main(): Promise<void> {
       "USDC approvals already in place",
     );
   }
+
+  // ── 1c. Persist L2 credentials to DB ──────────────────────────────
+  // The dashboard reads wallet address + API credentials from the DB so
+  // the POLY_* environment variables don't need to be set there manually.
+  await db.upsertWalletCredentials({
+    address: chainAdapter.address,
+    apiKey: clobAdapter.credentials.key,
+    apiSecret: clobAdapter.credentials.secret,
+    apiPassphrase: clobAdapter.credentials.passphrase,
+    clobUrl: config.api.clobUrl,
+    signatureType: chainAdapter.signatureType,
+    ...(env.PROXY_WALLET_ADDRESS !== undefined ? { proxyAddress: env.PROXY_WALLET_ADDRESS } : {}),
+  });
+  log.info({ address: chainAdapter.address }, "Wallet credentials persisted to DB");
 
   // ── 2. Reconcile State ─────────────────────────────────────────────
   // Note: on first run, marketConfigs will be empty — the reward scanner
@@ -277,6 +292,7 @@ async function main(): Promise<void> {
       store,
       config,
       rewardsAdapter,
+      wsAdapter: userWs,
       db,
       log: log.child("reward-scanner"),
     }),
