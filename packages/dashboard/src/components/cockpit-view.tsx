@@ -225,7 +225,7 @@ function MarketStatusBadge({
 
 const MAX_LEVELS = 7; // book levels shown per side (our orders always added)
 
-type LevelWithCum = BookLevel & { cumulative: number };
+type LevelWithCum = BookLevel & { cumulative: number; cumulativeUsdc: number };
 
 function DepthLadder({
   liveBook,
@@ -298,9 +298,11 @@ function DepthLadder({
   // smallest bar and bars grow upward — the classic depth chart staircase.
   function addCumulative(levels: BookLevel[]): LevelWithCum[] {
     let cum = 0;
+    let cumUsdc = 0;
     return levels.map((l) => {
       cum += l.size;
-      return { ...l, cumulative: cum };
+      cumUsdc += l.size * l.price;
+      return { ...l, cumulative: cum, cumulativeUsdc: cumUsdc };
     });
   }
 
@@ -327,6 +329,13 @@ function DepthLadder({
     return n.toFixed(0);
   }
 
+  // ── USDC formatter (compact, no cents needed for book display) ──
+  function fmtBookUsdc(n: number): string {
+    if (n >= 10_000) return `$${(n / 1000).toFixed(0)}k`;
+    if (n >= 1_000)  return `$${(n / 1000).toFixed(1)}k`;
+    return `$${n.toFixed(0)}`;
+  }
+
   // ── Row renderer ───────────────────────────────────────────────
   function LevelRow({ level, side }: { level: LevelWithCum; side: "bid" | "ask" }): React.JSX.Element {
     const isOurBid = side === "bid" && ourBids.has(level.price);
@@ -341,7 +350,7 @@ function DepthLadder({
     return (
       <div
         className={cn(
-          "relative flex items-center gap-1.5 pl-3 pr-2 py-[3px] text-xs font-mono overflow-hidden",
+          "relative flex items-center gap-1.5 pl-3 pr-2 py-1 text-xs font-mono overflow-hidden",
           isOurBid && "bg-emerald-950/25 dark:bg-emerald-950/40",
           isOurAsk && "bg-rose-950/25 dark:bg-rose-950/40",
           !isOurs && "hover:bg-secondary/60",
@@ -372,10 +381,10 @@ function DepthLadder({
 
         {/* price */}
         <span className={cn(
-          "relative z-10 w-12 shrink-0",
+          "relative z-10 w-14 shrink-0 text-sm",
           isOurBid && "text-emerald-400 font-semibold",
           isOurAsk && "text-rose-400 font-semibold",
-          !isOurs && (inZone ? "text-foreground" : "text-muted-foreground"),
+          !isOurs && (inZone ? "text-foreground font-medium" : "text-muted-foreground"),
         )}>
           {fmtCents(level.price)}
         </span>
@@ -390,7 +399,7 @@ function DepthLadder({
               ? "bg-emerald-500/20 text-emerald-300"
               : "bg-rose-500/20 text-rose-300",
           )}>
-            ours&nbsp;{ourSize.toFixed(0)}
+            ours&nbsp;{fmtSize(ourSize)}&nbsp;<span className="opacity-50 font-normal text-[10px]">·</span>&nbsp;<span className="opacity-75 font-normal">{fmtBookUsdc(ourSize * level.price)}</span>
           </span>
         )}
 
@@ -400,9 +409,11 @@ function DepthLadder({
           {inZone ? "●" : ""}
         </span>
 
-        {/* cumulative size */}
-        <span className="relative z-10 shrink-0 w-12 text-right text-muted-foreground tabular-nums">
+        {/* cumulative size + USDC value */}
+        <span className="relative z-10 shrink-0 text-sm text-right text-muted-foreground tabular-nums whitespace-nowrap">
           {fmtSize(level.cumulative)}
+          <span className="opacity-40 mx-0.5">·</span>
+          <span className="opacity-75">{fmtBookUsdc(level.cumulativeUsdc)}</span>
         </span>
       </div>
     );
@@ -413,7 +424,7 @@ function DepthLadder({
       {/* Header */}
       <div className="flex items-center justify-between pl-6 pr-2 py-1 bg-secondary/70 text-xs text-muted-foreground font-medium">
         <span>PRICE</span>
-        <span>CUM. SIZE</span>
+        <span>CUM. SIZE / $</span>
       </div>
 
       {/* Asks — reversed so best ask (lowest) is closest to mid.
@@ -477,19 +488,25 @@ function ActivityPanel({
 
   return (
     <div className="flex flex-col gap-2 min-h-0">
-      <div className="flex items-center justify-between text-xs flex-wrap gap-x-2">
-        <div className="flex items-center gap-1.5 text-muted-foreground">
-          <span className="font-mono">{totalNotional < 1 ? `${(totalNotional * 100).toFixed(0)}¢` : fmtUsdc(totalNotional)}</span>
-          <span>·</span>
-          <span className={cn("font-semibold", buyCount >= sellCount ? "text-emerald-600" : "text-rose-600")}>{buyCount}B</span>
-          <span className="text-muted-foreground">/</span>
-          <span className={cn("font-semibold", sellCount > buyCount ? "text-rose-600" : "text-muted-foreground")}>{sellCount}S</span>
+      <div className="flex items-center justify-between flex-wrap gap-x-2">
+        <div className="flex items-center gap-2 text-muted-foreground">
+          <span className="font-mono text-sm font-semibold text-foreground">
+            {totalNotional < 1 ? `${(totalNotional * 100).toFixed(0)}¢` : fmtUsdc(totalNotional)}
+          </span>
+          <span className="text-border">·</span>
+          <span className={cn("text-sm font-semibold", buyCount >= sellCount ? "text-emerald-500" : "text-muted-foreground")}>
+            {buyCount} buys
+          </span>
+          <span className="text-xs text-border">/</span>
+          <span className={cn("text-sm font-semibold", sellCount > buyCount ? "text-rose-500" : "text-muted-foreground")}>
+            {sellCount} sells
+          </span>
         </div>
         <div className={cn(
-          "flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-semibold",
+          "flex items-center gap-1 rounded px-2 py-1 text-sm font-semibold",
           maxPct >= 100 ? "bg-rose-100 dark:bg-rose-900/40 text-rose-600 dark:text-rose-400"
             : maxPct >= 50 ? "bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400"
-            : "bg-secondary text-muted-foreground",
+            : "bg-emerald-100 dark:bg-emerald-900/40 text-emerald-600 dark:text-emerald-400",
         )}>
           <span>🛡</span>
           <span>{fmtUsdc(shieldUsdc)}</span>
@@ -505,19 +522,19 @@ function ActivityPanel({
             const barPct = Math.min(100, Math.round((notional / scaleMax) * 100));
             const exceedsShield = shieldUsdc > 0 && notional >= shieldUsdc;
             return (
-              <div key={t.id} className="flex items-center gap-1.5 py-[3px] text-xs">
-                <span className={cn("shrink-0 font-bold w-4 text-center", isBuy ? "text-emerald-600" : "text-rose-600")}>
-                  {isBuy ? "B" : "S"}
+              <div key={t.id} className="flex items-center gap-1.5 py-1 text-sm font-mono">
+                <span className={cn("shrink-0 font-semibold w-8 text-center", isBuy ? "text-emerald-500" : "text-rose-500")}>
+                  {isBuy ? "Buy" : "Sell"}
                 </span>
-                <span className="font-mono w-9 shrink-0">{fmtCents(t.price)}</span>
+                <span className="w-10 shrink-0">{fmtCents(t.price)}</span>
                 <div className="flex-1 h-1.5 bg-secondary rounded-full overflow-hidden">
                   <div className={cn("h-full rounded-full", exceedsShield ? "bg-rose-500" : isBuy ? "bg-emerald-400" : "bg-rose-400")}
                     style={{ width: `${barPct.toString()}%` }} />
                 </div>
-                <span className={cn("font-mono w-12 text-right shrink-0", exceedsShield ? "text-rose-500 font-semibold" : "text-muted-foreground")}>
+                <span className={cn("w-14 text-right shrink-0", exceedsShield ? "text-rose-500 font-semibold" : "text-muted-foreground")}>
                   {notional < 1 ? `${(notional * 100).toFixed(0)}¢` : fmtUsdc(notional)}
                 </span>
-                <span className="text-muted-foreground shrink-0 w-14 text-right whitespace-nowrap">
+                <span className="text-muted-foreground shrink-0 w-16 text-right whitespace-nowrap">
                   {fmtRelTime(t.timestamp)}
                 </span>
               </div>

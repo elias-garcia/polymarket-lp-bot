@@ -120,9 +120,12 @@ export type HttpClobAdapter = {
    * Fetch raw market metadata by conditionId.
    * Used by the reward scanner to resolve token IDs and event start times
    * when the rewards API doesn't include them.
-   * Returns undefined if the market is not found or the request fails.
+   *
+   * Returns a discriminated union so callers can surface the specific failure
+   * reason (HTTP status, schema error, network timeout) in the dashboard rather
+   * than silently discarding all diagnostic info under a generic "CLOB Error".
    */
-  getMarket(conditionId: string): Promise<ClobMarket | undefined>;
+  getMarket(conditionId: string): Promise<{ ok: true; market: ClobMarket } | { ok: false; error: string }>;
 
   /**
    * Fetch the authenticated user's per-wallet, per-market LP reward earnings
@@ -910,22 +913,29 @@ export async function createHttpClobAdapter({
 
   // ── market metadata ─────────────────────────────────────────
 
-  async function getMarket(conditionId: string): Promise<ClobMarket | undefined> {
+  async function getMarket(
+    conditionId: string,
+  ): Promise<{ ok: true; market: ClobMarket } | { ok: false; error: string }> {
     try {
       const path = `/markets/${conditionId}`;
       const response = await fetch(`${apiUrl}${path}`, {
         headers: headers("GET", path),
       });
       if (!response.ok) {
-        return undefined;
+        return { ok: false, error: `HTTP ${response.status.toString()}` };
       }
       const result = clobMarketSchema.safeParse(await response.json());
       if (!result.success) {
-        return undefined;
+        // Surface the first failing field so devs can spot schema drift quickly.
+        const issue = result.error.issues[0];
+        const field = issue?.path.join(".") ?? "?";
+        const msg = issue?.message ?? "validation error";
+        return { ok: false, error: `schema: ${field} — ${msg}` };
       }
-      return result.data;
-    } catch {
-      return undefined;
+      return { ok: true, market: result.data };
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: msg };
     }
   }
 

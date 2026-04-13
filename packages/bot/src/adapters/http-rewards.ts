@@ -183,6 +183,13 @@ export type SkippedMarket = {
   makerFeeRate?: number;
   /** ISO 8601 event start time from the CLOB market, if available. */
   eventStartTime?: string | null;
+  /**
+   * For clob_failed: the specific failure message from the CLOB fetch
+   * (e.g. "HTTP 404", "HTTP 503", "schema: neg_risk — Invalid", network timeout).
+   * Shown as outcomeDetail in the dashboard so the source of each failure is
+   * visible without requiring log inspection.
+   */
+  clobError?: string;
 };
 
 export type FetchMarketConfigsResult = {
@@ -452,6 +459,8 @@ export function createHttpRewardsAdapter({
   function buildConfig(
     market: RewardMarket,
     clobMarket: ClobMarket | undefined,
+    /** Failure message from getMarket when clobMarket is undefined. */
+    clobError: string | undefined,
     bookData: BookData | undefined,
     recentP90Notional: number,
     activeMarketIds: ReadonlySet<string> | undefined,
@@ -535,10 +544,13 @@ export function createHttpRewardsAdapter({
 
     if (clobMarket === undefined) {
       log.warn(
-        { conditionId: market.conditionId },
+        { conditionId: market.conditionId, clobError },
         "Skipping market — CLOB fetch failed or market not found",
       );
-      return { ok: false, skip: { ...baseSkip, reason: "clob_failed" } };
+      return {
+        ok: false,
+        skip: { ...baseSkip, reason: "clob_failed", ...(clobError !== undefined && { clobError }) },
+      };
     }
 
     // rewardsMinSize is guaranteed defined here — Phase 2 filtered markets without it.
@@ -567,7 +579,11 @@ export function createHttpRewardsAdapter({
 
     const mid = market.midpointPrice;
     if (mid === undefined || mid <= 0) {
-      return { ok: false, skip: { ...clobBaseSkip, reason: "clob_failed" } };
+      const midpointClobError =
+        mid === undefined
+          ? "midpoint price missing from rewards API"
+          : `midpoint price invalid (${mid.toString()})`;
+      return { ok: false, skip: { ...clobBaseSkip, reason: "clob_failed", clobError: midpointClobError } };
     }
 
     // Guard: skip markets whose midpoint is outside the safe quoting range [0.10, 0.90].
@@ -989,10 +1005,15 @@ export function createHttpRewardsAdapter({
       const enriched = await Promise.all(
         batch.map(async (market) => {
           // Fetch CLOB market, YES book, and recent public trades all in parallel.
-          const [clobMarket, recentP90Notional] = await Promise.all([
-            clobAdapter.getMarket(market.conditionId).catch(() => undefined),
+          const [clobResult, recentP90Notional] = await Promise.all([
+            clobAdapter.getMarket(market.conditionId),
             fetchRecentP90Notional(market.conditionId),
           ]);
+
+          // Unpack the discriminated union so we retain the failure reason when
+          // the CLOB fetch fails. clobError is undefined on success.
+          const clobMarket = clobResult.ok ? clobResult.market : undefined;
+          const clobError = !clobResult.ok ? clobResult.error : undefined;
 
           // Fetch the merged order book for depth metrics.
           // POST /books returns the full MERGED order book (both YES and NO token
@@ -1020,12 +1041,12 @@ export function createHttpRewardsAdapter({
               );
             }
           }
-          return { market, clobMarket, bookData, recentP90Notional };
+          return { market, clobMarket, clobError, bookData, recentP90Notional };
         }),
       );
 
-      for (const { market, clobMarket, bookData, recentP90Notional } of enriched) {
-        const result = buildConfig(market, clobMarket, bookData, recentP90Notional, activeMarketIds);
+      for (const { market, clobMarket, clobError, bookData, recentP90Notional } of enriched) {
+        const result = buildConfig(market, clobMarket, clobError, bookData, recentP90Notional, activeMarketIds);
         if (result.ok) {
           configs.push(result.config);
         } else {

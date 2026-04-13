@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useCallback } from "react";
 import useSWR from "swr";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -172,6 +172,47 @@ function Th({ col, label, align = "right", sortKey, sortDir, onSort }: {
   );
 }
 
+// ─── Detail Tooltip ───────────────────────────────────────────────
+//
+// Renders a fixed-position tooltip above the trigger element.
+// Fixed positioning is required because the outcome badge sits inside an
+// overflow:auto table container — an absolutely-positioned tooltip would be
+// clipped at the container boundary.
+
+type TooltipPos = { x: number; y: number };
+
+function DetailTooltip({ detail, children }: { detail: string; children: React.ReactNode }) {
+  const [pos, setPos] = useState<TooltipPos | null>(null);
+
+  const handleEnter = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    setPos({ x: rect.left + rect.width / 2, y: rect.top });
+  }, []);
+
+  const handleLeave = useCallback(() => setPos(null), []);
+
+  return (
+    <div className="inline-block" onMouseEnter={handleEnter} onMouseLeave={handleLeave}>
+      {children}
+      {pos !== null && (
+        <div
+          className="fixed z-[200] pointer-events-none"
+          style={{
+            left: pos.x,
+            top: pos.y,
+            transform: "translate(-50%, calc(-100% - 6px))",
+          }}
+        >
+          <div className="bg-card text-card-foreground border border-border rounded-md px-2.5 py-1.5 text-xs font-mono shadow-lg whitespace-nowrap">
+            {detail}
+          </div>
+          <div className="absolute top-full left-1/2 -translate-x-1/2 w-0 h-0 border-x-4 border-x-transparent border-t-4 border-t-border" />
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ─── Component ────────────────────────────────────────────────────
 
 export function MarketsView() {
@@ -230,7 +271,15 @@ export function MarketsView() {
 
   return (
     <div className="space-y-4">
-      {/* Header bar */}
+      {/* Page title */}
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="text-xl font-semibold">Markets</h1>
+          <p className="text-base text-muted-foreground">Reward scanner candidates</p>
+        </div>
+      </div>
+
+      {/* Scan info bar */}
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-3">
           <ScanSearch className="h-4 w-4 text-muted-foreground" />
@@ -257,7 +306,7 @@ export function MarketsView() {
       </div>
 
       {/* Candidate table */}
-      <Card>
+      <Card className="overflow-hidden">
         <CardContent className="p-0">
           <div className="overflow-auto max-h-[calc(100vh-10rem)]">
             <table className="w-full text-base">
@@ -278,7 +327,6 @@ export function MarketsView() {
                   <th className="px-4 py-3 text-right text-sm font-medium text-muted-foreground w-28">Starts In</th>
                   <Th col="volume24h"       label="Vol 24h"              sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <th className="px-4 py-3 text-left text-sm font-medium text-muted-foreground w-36 pl-6">Outcome</th>
-                  <th className="px-4 py-3 text-left text-sm font-medium text-muted-foreground">Detail</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/50">
@@ -421,19 +469,34 @@ export function MarketsView() {
                         {fmtVolume(c.volume24h)}
                       </td>
 
-                      {/* Outcome badge */}
+                      {/* Outcome badge — hover shows detail as a tooltip when present.
+                          For starts_too_soon the detail is computed client-side from
+                          eventStartTime so it stays live without a DB round-trip. */}
                       <td className="px-4 py-3 pl-6">
-                        <Badge
-                          variant={style.variant}
-                          className={cn("text-sm whitespace-nowrap", style.className)}
-                        >
-                          {style.label}
-                        </Badge>
-                      </td>
-
-                      {/* Detail */}
-                      <td className="px-4 py-3 text-sm text-muted-foreground font-mono">
-                        {c.outcomeDetail ?? "—"}
+                        {(() => {
+                          const tooltipDetail =
+                            c.outcomeDetail ??
+                            (c.outcome === "skipped_starts_too_soon" && c.eventStartTime
+                              ? fmtCountdown(c.eventStartTime)
+                              : null);
+                          return tooltipDetail !== null ? (
+                            <DetailTooltip detail={tooltipDetail}>
+                              <Badge
+                                variant={style.variant}
+                                className={cn("text-sm whitespace-nowrap cursor-default underline decoration-dotted decoration-current underline-offset-2", style.className)}
+                              >
+                                {style.label}
+                              </Badge>
+                            </DetailTooltip>
+                          ) : (
+                            <Badge
+                              variant={style.variant}
+                              className={cn("text-sm whitespace-nowrap", style.className)}
+                            >
+                              {style.label}
+                            </Badge>
+                          );
+                        })()}
                       </td>
                     </tr>
                   );

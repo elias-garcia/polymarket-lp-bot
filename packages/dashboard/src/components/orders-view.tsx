@@ -3,14 +3,7 @@
 import useSWR from "swr";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table";
+import { cn } from "@/lib/utils";
 
 type PlacedOrder = {
   id: number;
@@ -21,10 +14,17 @@ type PlacedOrder = {
   side: string;
   price: string;
   size: string;
-  layer: number;
   timestamp: string;
   type: "placed";
 };
+
+type CancelReason =
+  | "stale"
+  | "circuit_breaker"
+  | "market_disabled"
+  | "drift"
+  | "fill_tripped"
+  | "exchange";
 
 type CancelledOrder = {
   id: number;
@@ -47,6 +47,32 @@ type OrdersData = {
     cancelledCount: number;
   };
 };
+
+const CANCEL_REASON_STYLES: Record<CancelReason, { label: string; className: string }> = {
+  stale:           { label: "Stale",           className: "bg-secondary text-muted-foreground" },
+  drift:           { label: "Drift",            className: "bg-amber-500/15 text-amber-500" },
+  circuit_breaker: { label: "Circuit Breaker",  className: "bg-rose-500/15 text-rose-500" },
+  fill_tripped:    { label: "Fill Tripped",     className: "bg-rose-500/15 text-rose-500" },
+  market_disabled: { label: "Market Disabled",  className: "bg-orange-500/15 text-orange-500" },
+  exchange:        { label: "Exchange",         className: "bg-blue-500/15 text-blue-400" },
+};
+
+function CancelReasonBadge({ reason }: { reason: string }): React.JSX.Element {
+  const style = CANCEL_REASON_STYLES[reason as CancelReason];
+  if (style) {
+    return (
+      <span className={cn("inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium", style.className)}>
+        {style.label}
+      </span>
+    );
+  }
+  // Unknown reason — fallback
+  return (
+    <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-secondary text-muted-foreground" title={reason}>
+      {reason.slice(0, 20)}{reason.length > 20 ? "…" : ""}
+    </span>
+  );
+}
 
 function fetcher<T>(url: string): Promise<T> {
   return fetch(url).then((r) => r.json() as Promise<T>);
@@ -75,77 +101,77 @@ export function OrdersView(): React.JSX.Element {
         )}
       </div>
 
-      <Card>
+      <Card className="overflow-hidden">
         {isLoading ? (
           <p className="p-5 text-base text-muted-foreground">Loading…</p>
         ) : (
-          <div className="overflow-x-auto">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Time</TableHead>
-                  <TableHead>Market</TableHead>
-                  <TableHead>Type</TableHead>
-                  <TableHead>Side</TableHead>
-                  <TableHead className="text-right">Price</TableHead>
-                  <TableHead className="text-right">Size / Reason</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
+          <div className="overflow-auto max-h-[calc(100vh-10rem)]">
+            <table className="w-full text-base">
+              <thead className="sticky top-0 z-10">
+                <tr className="border-b bg-muted/30 backdrop-blur-sm">
+                  <th className="px-4 py-2 text-left text-sm font-medium text-muted-foreground">Time</th>
+                  <th className="px-4 py-2 text-left text-sm font-medium text-muted-foreground">Market</th>
+                  <th className="px-4 py-2 text-left text-sm font-medium text-muted-foreground">Type</th>
+                  <th className="px-4 py-2 text-left text-sm font-medium text-muted-foreground">Side</th>
+                  <th className="px-4 py-2 text-right text-sm font-medium text-muted-foreground">Price</th>
+                  <th className="px-4 py-2 text-right text-sm font-medium text-muted-foreground">Size / Reason</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/50">
                 {all.map((order) => {
                   if (order.type === "placed") {
                     const isBuy = order.side === "BUY";
                     return (
-                      <TableRow key={`placed-${order.id.toString()}`}>
-                        <TableCell className="text-sm text-muted-foreground">
+                      <tr key={`placed-${order.id.toString()}`} className="hover:bg-muted/30 transition-colors">
+                        <td className="px-4 py-2 text-sm text-muted-foreground whitespace-nowrap">
                           {new Date(order.timestamp).toLocaleTimeString()}
-                        </TableCell>
-                        <TableCell
-                          className="max-w-[140px] truncate text-sm"
+                        </td>
+                        <td
+                          className="px-4 py-2 max-w-[180px] truncate text-sm"
                           title={order.title ?? order.marketId}
                         >
-                          {order.title?.slice(0, 30) ?? order.marketId.slice(0, 14) + "…"}
-                        </TableCell>
-                        <TableCell>
+                          {order.title?.slice(0, 35) ?? order.marketId.slice(0, 14) + "…"}
+                        </td>
+                        <td className="px-4 py-2">
                           <Badge variant="default">Placed</Badge>
-                        </TableCell>
-                        <TableCell>
+                        </td>
+                        <td className="px-4 py-2">
                           <Badge variant={isBuy ? "success" : "danger"}>{order.side}</Badge>
-                        </TableCell>
-                        <TableCell className="text-right tabular-nums text-sm font-mono">
+                        </td>
+                        <td className="px-4 py-2 text-right tabular-nums text-sm font-mono">
                           {(Number(order.price) * 100).toFixed(1)}¢
-                        </TableCell>
-                        <TableCell className="text-right tabular-nums text-sm">
-                          {Number(order.size).toFixed(1)} L{order.layer.toString()}
-                        </TableCell>
-                      </TableRow>
+                        </td>
+                        <td className="px-4 py-2 text-right tabular-nums text-sm font-mono">
+                          {Number(order.size).toFixed(1)}
+                        </td>
+                      </tr>
                     );
                   } else {
                     return (
-                      <TableRow key={`cancelled-${order.id.toString()}`} className="opacity-60">
-                        <TableCell className="text-sm text-muted-foreground">
+                      <tr key={`cancelled-${order.id.toString()}`} className="opacity-50 hover:opacity-75 hover:bg-muted/30 transition-colors">
+                        <td className="px-4 py-2 text-sm text-muted-foreground whitespace-nowrap">
                           {new Date(order.timestamp).toLocaleTimeString()}
-                        </TableCell>
-                        <TableCell
-                          className="max-w-[140px] truncate text-sm"
+                        </td>
+                        <td
+                          className="px-4 py-2 max-w-[180px] truncate text-sm"
                           title={order.title ?? order.marketId}
                         >
-                          {order.title?.slice(0, 30) ?? order.marketId.slice(0, 14) + "…"}
-                        </TableCell>
-                        <TableCell>
+                          {order.title?.slice(0, 35) ?? order.marketId.slice(0, 14) + "…"}
+                        </td>
+                        <td className="px-4 py-2">
                           <Badge variant="secondary">Cancelled</Badge>
-                        </TableCell>
-                        <TableCell>—</TableCell>
-                        <TableCell className="text-right text-sm text-muted-foreground">—</TableCell>
-                        <TableCell className="text-right text-sm text-muted-foreground truncate max-w-[100px]" title={order.reason}>
-                          {order.reason.slice(0, 20)}{order.reason.length > 20 ? "…" : ""}
-                        </TableCell>
-                      </TableRow>
+                        </td>
+                        <td className="px-4 py-2 text-sm text-muted-foreground">—</td>
+                        <td className="px-4 py-2 text-right text-sm text-muted-foreground">—</td>
+                        <td className="px-4 py-2 text-right">
+                          <CancelReasonBadge reason={order.reason} />
+                        </td>
+                      </tr>
                     );
                   }
                 })}
-              </TableBody>
-            </Table>
+              </tbody>
+            </table>
           </div>
         )}
       </Card>

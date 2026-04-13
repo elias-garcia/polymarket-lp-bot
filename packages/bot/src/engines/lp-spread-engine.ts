@@ -179,16 +179,16 @@ export function createLpSpreadEngine({
 
   // ─── Price Helpers ────────────────────────────────────────────────
 
-  function computeBidPrice(bestBid: number, tick: number, ticksBehind = 0): number {
+  function computeBidPrice(bestBid: number, tick: number): number {
     const tickDecimals = Math.round(-Math.log10(tick));
     const tickMult = Math.pow(10, tickDecimals);
-    return Math.round((bestBid - tick * ticksBehind) * tickMult) / tickMult;
+    return Math.round(bestBid * tickMult) / tickMult;
   }
 
-  function computeAskPrice(bestAsk: number, tick: number, ticksBehind = 0): number {
+  function computeAskPrice(bestAsk: number, tick: number): number {
     const tickDecimals = Math.round(-Math.log10(tick));
     const tickMult = Math.pow(10, tickDecimals);
-    return Math.round((bestAsk + tick * ticksBehind) * tickMult) / tickMult;
+    return Math.round(bestAsk * tickMult) / tickMult;
   }
 
   // ─── Event Handlers ───────────────────────────────────────────────

@@ -202,6 +202,8 @@ export function createRewardScannerEngine({
         outcomeDetail = `v=${(sk.rewardsMaxSpread * 100).toFixed(1)}%`;
       } else if (sk.reason === "high_maker_fee" && sk.makerFeeRate !== undefined) {
         outcomeDetail = `${sk.makerFeeRate} bps (${(sk.makerFeeRate / 100).toFixed(1)}%)`;
+      } else if (sk.reason === "clob_failed" && sk.clobError !== undefined) {
+        outcomeDetail = sk.clobError;
       }
       rows.push({
         marketId: sk.conditionId,

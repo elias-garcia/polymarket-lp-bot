@@ -7,7 +7,6 @@ import type {
   CancelOrderResponse,
   CancelBatchResponse,
   OpenOrder,
-  ClobMarket,
 } from "../../adapters/http-clob";
 import type { LogAdapter } from "../../domain/log";
 
@@ -234,8 +233,7 @@ export function createDryRunClobAdapter({
     getOpenOrders,
     getRecentTrades: () => Promise.resolve([]),
     // Delegate to real CLOB — dry-run doesn't need to stub these
-    getMarket: (conditionId): Promise<ClobMarket | undefined> =>
-      real.getMarket(conditionId),
+    getMarket: (conditionId) => real.getMarket(conditionId),
     fetchUserEarnings: (date: string) => real.fetchUserEarnings(date),
     get pendingOrders() {
       return pending as ReadonlyMap<OrderId, SimulatedOrder>;
