@@ -186,6 +186,13 @@ export function shieldedBidPrice(
   shieldUsdc: number,
   lookup: DepthLookup,
 ): number | null {
+  // Inverted book: best bid has crossed above best ask (stale snapshot or a
+  // large taker just swept through). Any BUY we place at bestBid would
+  // immediately cross the spread and fill as a taker rather than rest as a
+  // maker. Return null so the caller skips this tick — even when the shield
+  // is disabled.
+  if (bestBid >= bestAsk) return null;
+
   if (shieldUsdc <= 0) return spreadBidPrice;
 
   const result = walkBidsForShield(

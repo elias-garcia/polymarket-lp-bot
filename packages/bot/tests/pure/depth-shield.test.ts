@@ -307,6 +307,29 @@ describe("shieldedBidPrice", () => {
     const result = shieldedBidPrice(0.20, 0.20, 0.21, tick, rewardsMax, shield, lookup);
     expect(result).toBe(0.19); // Steps back one level to where the whale is
   });
+
+  // Regression: inverted book (bestBid >= bestAsk) must return null so the
+  // caller never places a BUY that would cross the spread as a taker.
+  // Observed in production: a large taker swept the ask side, momentarily
+  // leaving bestBid=0.57 > bestAsk=0.54 in the bot's stale book snapshot.
+  // The bot placed a BUY at 0.57, which immediately filled as a taker fill
+  // instead of resting as a maker — causing an unrecognised fill.
+  it("returns null when book is inverted (bestBid >= bestAsk)", () => {
+    const lookup = lookupFromMap(bidMap([[0.57, 6249]]), tick);
+    // bestBid 0.57 >= bestAsk 0.54 → inverted
+    expect(shieldedBidPrice(0.57, 0.57, 0.54, tick, rewardsMax, 1000, lookup)).toBeNull();
+  });
+
+  it("returns null when bestBid equals bestAsk (locked market)", () => {
+    const lookup = lookupFromMap(bidMap([[0.50, 5000]]), tick);
+    expect(shieldedBidPrice(0.50, 0.50, 0.50, tick, rewardsMax, 1000, lookup)).toBeNull();
+  });
+
+  it("returns null when shield disabled but book is inverted", () => {
+    // shieldUsdc=0 path still guards against crossing
+    const lookup = lookupFromMap(bidMap([]), tick);
+    expect(shieldedBidPrice(0.57, 0.57, 0.54, tick, rewardsMax, 0, lookup)).toBeNull();
+  });
 });
 
 // ─── shieldedAskPrice ─────────────────────────────────────────────────

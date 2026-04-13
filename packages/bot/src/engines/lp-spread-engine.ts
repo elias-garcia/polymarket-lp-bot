@@ -16,12 +16,14 @@ import { isMidpointSafeToQuote } from "../pure/lp-spread";
  * LP Spread Engine — book-anchored pricing.
  *
  * Strategy:
- *   bid = bestBid - tick   (always one tick behind the best bid)
- *   ask = bestAsk + tick   (always one tick behind the best ask)
+ *   bid = bestBid   (rounded to tick — joins the best bid)
+ *   ask = bestAsk   (rounded to tick — joins the best ask)
  *
- * This is the simplest viable LP strategy: we never improve the best
- * bid/ask, never sit at the same level, and always stay one tick behind.
- * No target spread ratio, no rounding ambiguity, no clamping needed.
+ * We place GTC PostOnly orders at the best bid/ask. PostOnly guarantees
+ * we are always the maker — if the book moves and our price would cross
+ * the spread, the exchange rejects the order instead of filling us as a
+ * taker. The depth-shield walk (order-manager-engine) may step us back
+ * from the best level when there is insufficient USDC queued ahead of us.
  *
  * The s/v ratio becomes a pure function of the market's own spread,
  * which we filter for at market selection time (see reward scanner).

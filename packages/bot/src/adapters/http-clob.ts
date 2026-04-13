@@ -29,6 +29,16 @@ export type PlaceOrderRequest = Readonly<{
    *   because partial liquidation is always better than zero liquidation.
    */
   orderType?: "GTC" | "GTD" | "FOK" | "FAK";
+  /**
+   * When true, the exchange rejects (does not fill) the order if it would
+   * immediately cross the spread as a taker. Only valid for GTC/GTD orders —
+   * incompatible with FOK/FAK which are taker-only order types.
+   *
+   * Use for all LP resting orders so the bot is always the maker and never
+   * accidentally takes liquidity during a race condition where the book moves
+   * between computing the price and the POST reaching the exchange.
+   */
+  postOnly?: boolean;
 }>;
 
 export type PlaceOrderResponse = Readonly<{
@@ -519,6 +529,7 @@ export async function createHttpClobAdapter({
       owner: credentials.key,
       orderType: req.orderType ?? (req.signedOrder.expiration !== "0" ? "GTD" : "GTC"),
       deferExec: false,
+      ...(req.postOnly === true ? { post_only: true } : {}),
     };
 
     const path = "/order";
@@ -553,6 +564,7 @@ export async function createHttpClobAdapter({
           // Otherwise derive from expiration: GTD if timestamped, GTC if zero.
           orderType: req.orderType ?? (req.signedOrder.expiration !== "0" ? "GTD" : "GTC"),
           deferExec: false,
+          ...(req.postOnly === true ? { post_only: true } : {}),
         }));
 
         const path = "/orders";
@@ -573,6 +585,24 @@ export async function createHttpClobAdapter({
         // discard the successful orders in the same batch.
         const rawArray = Array.isArray(rawJson) ? rawJson : [];
         return rawArray.map((item, i) => {
+          // Check for exchange-level rejection before full schema parse.
+          // PostOnly rejections are expected when the book moves between our
+          // price computation and the POST arriving at the exchange — treat
+          // them as a soft no-op, not a schema/protocol error.
+          const raw = item as Record<string, unknown>;
+          if (raw?.["success"] === false) {
+            const isPostOnly = batch[i]?.postOnly === true;
+            const errorMsg = raw["errorMsg"] as string | undefined;
+            if (isPostOnly) {
+              log.debug(
+                { index: i, errorMsg },
+                "PostOnly order rejected by exchange (crossed spread) — will re-quote on next book update",
+              );
+            } else {
+              log.warn({ index: i, errorMsg, item }, "Order rejected by exchange");
+            }
+            return null;
+          }
           const parsed = placeOrderResponseSchema.safeParse(item);
           if (!parsed.success) {
             log.warn({ index: i, item, issues: parsed.error.issues }, "Order response failed schema validation");

@@ -204,18 +204,34 @@ export function createOrderManagerEngine({
 
     // BUY order: skip if:
     //   (a) depth shield can't be satisfied (null return), OR
-    //   (b) we already hold significant YES inventory.
+    //   (b) we already hold significant YES inventory, OR
+    //   (c) the computed bid price is at or above the current best ask.
     //
-    // Suppressing the BUY when inventory exists is the critical fallback for
-    // when the dump FOK fails (thin book, no sell liquidity). Without this,
-    // onDumpFailed re-enables symmetric quoting and the bot immediately places
-    // a fresh BUY — which keeps getting filled → inventory grows unboundedly.
-    // With this guard, after a failed dump the bot only quotes the ASK side,
-    // gradually offloading the position via normal LP SELL orders.
+    // Guard (c) prevents crossing the spread as a taker. Polymarket has no
+    // PostOnly order type, so if our bid >= bestAsk the exchange will match
+    // us immediately as a taker rather than resting as a maker. This can
+    // happen when the book state is stale (e.g. a large trade widens the
+    // spread just before our order arrives). Skipping the tick is safe —
+    // the next spread-calculated event will use the refreshed book.
+    //
+    // Guard (b): suppressing the BUY when inventory exists is the critical
+    // fallback for when the dump FOK fails (thin book, no sell liquidity).
+    // Without this, onDumpFailed re-enables symmetric quoting and the bot
+    // immediately places a fresh BUY — which keeps getting filled →
+    // inventory grows unboundedly. With this guard, after a failed dump the
+    // bot only quotes the ASK side, gradually offloading the position via
+    // normal LP SELL orders.
     if (bidPrice !== null && !hasSellInventory) {
-      const buySize = Math.floor(capital / bidPrice);
-      if (buySize >= minOrderSize || (bypassMinOrderSizeCheck && buySize > 0)) {
-        desired.push({ side: "BUY", price: bidPrice, size: buySize, layer: 0 });
+      if (bidPrice >= bestAsk) {
+        log.warn(
+          { marketId: spread.marketId, bidPrice, bestAsk },
+          "BUY skipped — bid price at or above best ask (stale book); would cross spread as taker",
+        );
+      } else {
+        const buySize = Math.floor(capital / bidPrice);
+        if (buySize >= minOrderSize || (bypassMinOrderSizeCheck && buySize > 0)) {
+          desired.push({ side: "BUY", price: bidPrice, size: buySize, layer: 0 });
+        }
       }
     } else if (bidPrice !== null && hasSellInventory) {
       log.debug(
@@ -270,7 +286,18 @@ export function createOrderManagerEngine({
     const requests = orders.map((order, i) => {
       const signed = signedOrders[i];
       if (signed === undefined) throw new Error(`Missing signed order at index ${i.toString()}`);
-      return { tokenId: entry.yesTokenId, side: order.side, price: order.price, size: order.size, signedOrder: signed };
+      return {
+        tokenId: entry.yesTokenId,
+        side: order.side,
+        price: order.price,
+        size: order.size,
+        signedOrder: signed,
+        // LP orders are always GTC resting orders — PostOnly guarantees we are
+        // always the maker. If the book moves between our price computation and
+        // the POST reaching the exchange, the order is rejected (not filled as a
+        // taker). The spread engine re-quotes on the next book update.
+        postOnly: true,
+      };
     });
 
     try {

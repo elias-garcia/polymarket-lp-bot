@@ -324,15 +324,19 @@ function DepthLadder({
 
   // ── Size formatter ─────────────────────────────────────────────
   function fmtSize(n: number): string {
-    if (n >= 10_000) return `${(n / 1000).toFixed(0)}k`;
-    if (n >= 1_000)  return `${(n / 1000).toFixed(1)}k`;
+    if (n >= 1_000) {
+      const k = n / 1000;
+      return `${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1)}k`;
+    }
     return n.toFixed(0);
   }
 
   // ── USDC formatter (compact, no cents needed for book display) ──
   function fmtBookUsdc(n: number): string {
-    if (n >= 10_000) return `$${(n / 1000).toFixed(0)}k`;
-    if (n >= 1_000)  return `$${(n / 1000).toFixed(1)}k`;
+    if (n >= 1_000) {
+      const k = n / 1000;
+      return `$${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1)}k`;
+    }
     return `$${n.toFixed(0)}`;
   }
 
@@ -351,8 +355,8 @@ function DepthLadder({
       <div
         className={cn(
           "relative flex items-center gap-1.5 pl-3 pr-2 py-1 text-xs font-mono overflow-hidden",
-          isOurBid && "bg-emerald-950/25 dark:bg-emerald-950/40",
-          isOurAsk && "bg-rose-950/25 dark:bg-rose-950/40",
+          isOurBid && "bg-emerald-50 dark:bg-emerald-950/40",
+          isOurAsk && "bg-rose-50 dark:bg-rose-950/40",
           !isOurs && "hover:bg-secondary/60",
         )}
       >
@@ -375,15 +379,15 @@ function DepthLadder({
         <span className="relative z-10 shrink-0 w-3 flex items-center justify-center">
           <span className={cn(
             "w-[7px] h-[7px] rounded-full",
-            isOurBid ? "bg-emerald-400" : isOurAsk ? "bg-rose-400" : "invisible",
+            isOurBid ? "bg-emerald-500 dark:bg-emerald-400" : isOurAsk ? "bg-rose-500 dark:bg-rose-400" : "invisible",
           )} />
         </span>
 
         {/* price */}
         <span className={cn(
           "relative z-10 w-14 shrink-0 text-sm",
-          isOurBid && "text-emerald-400 font-semibold",
-          isOurAsk && "text-rose-400 font-semibold",
+          isOurBid && "text-emerald-600 dark:text-emerald-400 font-semibold",
+          isOurAsk && "text-rose-600 dark:text-rose-400 font-semibold",
           !isOurs && (inZone ? "text-foreground font-medium" : "text-muted-foreground"),
         )}>
           {fmtCents(level.price)}
@@ -396,8 +400,8 @@ function DepthLadder({
           <span className={cn(
             "relative z-10 shrink-0 text-xs font-semibold px-1.5 py-px rounded-sm",
             isOurBid
-              ? "bg-emerald-500/20 text-emerald-300"
-              : "bg-rose-500/20 text-rose-300",
+              ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+              : "bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300",
           )}>
             ours&nbsp;{fmtSize(ourSize)}&nbsp;<span className="opacity-50 font-normal text-[10px]">·</span>&nbsp;<span className="opacity-75 font-normal">{fmtBookUsdc(ourSize * level.price)}</span>
           </span>
