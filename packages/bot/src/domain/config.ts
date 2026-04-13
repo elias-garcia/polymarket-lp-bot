@@ -163,6 +163,20 @@ export type RewardScannerConfig = {
    * Suggested: 1.0–2.0. Set to 0 to disable the recent activity signal.
    */
   recentFillRiskWeight: number;
+  /**
+   * How long (ms) an ACTIVE market can have zero resting orders before it is
+   * force-evicted and replaced by the next-best candidate.
+   *
+   * This handles markets that become permanently stuck in ACTIVE phase with no
+   * orders — typically because the depth shield cannot be satisfied (e.g. the
+   * book thinned out after rapid cancel cycles), yet no signal exists to remove
+   * the market through normal scan rotation. The watchdog polls every 10 s and
+   * evicts markets that have had zero orders for longer than this threshold,
+   * then triggers an immediate rescan to fill the freed slot.
+   *
+   * Default: 60_000 (60 s).
+   */
+  stuckMarketThresholdMs?: number;
 };
 
 // ─── Risk Config ─────────────────────────────────────────────────────

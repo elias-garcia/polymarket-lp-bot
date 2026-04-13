@@ -15,7 +15,7 @@ export const config: Config = {
 
   // ─── Order Sizing ────────────────────────────────────────────────
   orderSizing: {
-    totalCapital: 14_000,
+    totalCapital: 15_000,
     bypassMinOrderSizeCheck: false,
   },
 
@@ -23,7 +23,7 @@ export const config: Config = {
   rewardScanner: {
     pollIntervalMs: 5 * 60 * 1_000, // 5 min
     minRatePerDay: 10,              // skip micro-reward markets
-    maxActiveMarkets: 4,
+    maxActiveMarkets: 5,
 
     // Category filter: one API call is made per slug (results are rate-sorted
     // per slug — combining them in a single request breaks the sort order).
@@ -68,6 +68,10 @@ export const config: Config = {
     // 1.0 = equal weight to historical fill risk; raise to 2.0 to be more
     // aggressive about penalising markets with large recent trades.
     recentFillRiskWeight: 2.0,
+
+    // Force-evict an ACTIVE market that has had 0 resting orders for this long.
+    // Handles markets stuck in depth-shield limbo with no automatic exit path.
+    stuckMarketThresholdMs: 60_000, // 60 s
 
   },
 

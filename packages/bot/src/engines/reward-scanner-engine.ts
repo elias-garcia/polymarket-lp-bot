@@ -65,12 +65,22 @@ export function createRewardScannerEngine({
   log,
 }: RewardScannerEngineDeps): Engine {
   let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let stuckCheckTimer: ReturnType<typeof setInterval> | null = null;
   let isScanning = false;
 
   // Tracks how many consecutive scans each currently-active market has been
   // absent from the rewards API. Reset to 0 when the market reappears.
   // A market is only removed once this count reaches absentScanTolerance.
   const absentScanCounts = new Map<string, number>();
+
+  // ─── Stuck-market watchdog state ─────────────────────────────────────
+  // zeroOrderSince: timestamp (ms) when an ACTIVE market first showed 0 orders.
+  //   Reset when orders appear or the market leaves ACTIVE phase.
+  // forceEvictMarkets: markets to exclude from rankableConfigs on the next scan,
+  //   causing them to be rotated out and replaced by the next-best candidate.
+  //   Consumed (cleared) at the start of each scan run.
+  const zeroOrderSince = new Map<MarketId, number>();
+  const forceEvictMarkets = new Set<MarketId>();
 
   // ─── Scanner Candidates Write ─────────────────────────────────────
 
@@ -238,6 +248,71 @@ export function createRewardScannerEngine({
     );
   }
 
+  // ─── Stuck-market watchdog ────────────────────────────────────────
+  //
+  // Runs every 10 s. An ACTIVE market with 0 resting orders for longer than
+  // stuckMarketThresholdMs is permanently stuck — typically because the depth
+  // shield cannot be satisfied after the book thinned out, yet no normal signal
+  // (phase change, fill trip, reward API removal) exists to rotate it out.
+  //
+  // Resolution: mark it for force-eviction and trigger an immediate scan, which
+  // excludes it from rankableConfigs so the next-best candidate fills its slot.
+
+  function checkStuckMarkets(): void {
+    const state = store.getState();
+    const now = Date.now();
+    const threshold = config.rewardScanner.stuckMarketThresholdMs ?? 60_000;
+
+    for (const [marketId, market] of Object.entries(state.markets)) {
+      // Only watch ACTIVE markets — other phases handle their own cleanup.
+      if (market.phase !== "ACTIVE") {
+        zeroOrderSince.delete(marketId as MarketId);
+        continue;
+      }
+
+      const hasOrders = Object.keys(market.activeOrders).length > 0;
+
+      if (hasOrders) {
+        // Market is healthy — reset the clock.
+        zeroOrderSince.delete(marketId as MarketId);
+        continue;
+      }
+
+      const first = zeroOrderSince.get(marketId as MarketId);
+      if (first === undefined) {
+        // First time we've seen 0 orders for this market — start the clock.
+        zeroOrderSince.set(marketId as MarketId, now);
+        continue;
+      }
+
+      const idleMs = now - first;
+      if (idleMs < threshold) {
+        // Within grace period — log at debug only to avoid noise.
+        log.debug(
+          { marketId, idleSecs: Math.round(idleMs / 1_000), thresholdSecs: Math.round(threshold / 1_000) },
+          "Stuck-market watchdog: ACTIVE market has 0 orders (within grace period)",
+        );
+        continue;
+      }
+
+      // Threshold exceeded — force-evict this market on the next scan.
+      const title = state.marketConfigs[marketId]?.title ?? marketId;
+      log.warn(
+        {
+          marketId,
+          title,
+          idleSecs: Math.round(idleMs / 1_000),
+          thresholdSecs: Math.round(threshold / 1_000),
+        },
+        "Stuck-market watchdog: ACTIVE market has had 0 orders too long — force-evicting and rescanning",
+      );
+
+      zeroOrderSince.delete(marketId as MarketId);
+      forceEvictMarkets.add(marketId as MarketId);
+      void scan();
+    }
+  }
+
   // ─── Main Scan ────────────────────────────────────────────────────
 
   async function scan(): Promise<void> {
@@ -296,8 +371,24 @@ export function createRewardScannerEngine({
           .filter(([, m]) => m.phase === "FILL_TRIPPED")
           .map(([id]) => id),
       );
-      const rankableConfigs = trippedIds.size > 0
-        ? allConfigs.filter((m) => !trippedIds.has(m.marketId))
+
+      // Consume the force-evict set atomically: snapshot it, clear immediately,
+      // then exclude those markets from ranking so the next-best candidate fills
+      // their slot in this scan run. This must happen BEFORE the desired slice
+      // so that force-evicted markets are not counted toward maxActiveMarkets.
+      const forceEvictSnapshot = new Set(forceEvictMarkets);
+      forceEvictMarkets.clear();
+      if (forceEvictSnapshot.size > 0) {
+        for (const id of forceEvictSnapshot) {
+          log.info(
+            { marketId: id, title: currentConfigs[id]?.title },
+            "Reward scanner: force-evicting stuck market from ranking candidates",
+          );
+        }
+      }
+
+      const rankableConfigs = (trippedIds.size > 0 || forceEvictSnapshot.size > 0)
+        ? allConfigs.filter((m) => !trippedIds.has(m.marketId) && !forceEvictSnapshot.has(m.marketId))
         : allConfigs;
 
       rankableConfigs.sort((a, b) => b.compositeScore - a.compositeScore);
@@ -616,6 +707,11 @@ export function createRewardScannerEngine({
       pollTimer = setInterval(() => {
         void scan();
       }, config.rewardScanner.pollIntervalMs);
+
+      // Stuck-market watchdog: check every 10 s for ACTIVE markets with 0 orders.
+      stuckCheckTimer = setInterval(() => {
+        checkStuckMarkets();
+      }, 10_000);
     },
 
     async stop(): Promise<void> {
@@ -625,6 +721,12 @@ export function createRewardScannerEngine({
         clearInterval(pollTimer);
         pollTimer = null;
       }
+      if (stuckCheckTimer !== null) {
+        clearInterval(stuckCheckTimer);
+        stuckCheckTimer = null;
+      }
+      zeroOrderSince.clear();
+      forceEvictMarkets.clear();
       log.info({}, "Reward scanner engine stopped");
     },
   };

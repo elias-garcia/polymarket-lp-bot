@@ -13,6 +13,20 @@ import {
   computeZoneAskDepthUsdc,
   computeMarketShareFactor,
 } from "../pure/depth-shield";
+import { isMidpointSafeToQuote } from "../pure/lp-spread";
+import {
+  hasRewardsMinSize,
+  hasVolumeData,
+  isCompetitivenessAcceptable,
+  isRewardsMaxSpreadAcceptable,
+  isRewardPeriodActive,
+  checkCapitalSufficiency,
+  isEventScheduled,
+  isEventNotStartingTooSoon,
+  computeExpectedSvRatio,
+  isSvRatioAcceptable,
+  isMakerFeeAcceptable,
+} from "../pure/market-filter";
 
 // ─── Zod Schemas ──────────────────────────────────────────────────────
 //
@@ -559,7 +573,7 @@ export function createHttpRewardsAdapter({
     // Guard: skip markets whose midpoint is outside the safe quoting range [0.10, 0.90].
     // The LP spread engine enforces the same range — markets outside it create
     // asymmetric payoff risk and the spread engine will silently refuse to quote them.
-    if (mid < 0.10 || mid > 0.90) {
+    if (!isMidpointSafeToQuote(mid)) {
       log.debug(
         { conditionId: market.conditionId, title: market.question, mid },
         "Skipping market — midpoint outside safe quoting range [0.10, 0.90]",
@@ -572,7 +586,7 @@ export function createHttpRewardsAdapter({
     // LPs are quoting — thin books with high adverse selection risk. The inflated
     // rewardScore (ratePerDay / 0.01) makes these look attractive but the risk
     // outweighs the reward.
-    if (minCompetitiveness !== undefined && market.competitiveness < minCompetitiveness) {
+    if (!isCompetitivenessAcceptable(market.competitiveness, minCompetitiveness)) {
       log.debug(
         {
           conditionId: market.conditionId,
@@ -589,18 +603,16 @@ export function createHttpRewardsAdapter({
     // order at the worst price in our quoted range [0.10, 0.90].
     // Worst-case cost per token = 0.90 (BUY at 0.90, or SELL where cost = 1 − ask ≤ 0.90).
     // Skipped when bypassMinOrderSizeCheck = true (low-capital testing mode).
-    const worstCaseTokens = Math.floor(capitalPerMarket / 0.90);
-    if (!bypassMinOrderSizeCheck && worstCaseTokens < rewardsMinSize) {
-      // Calculate the minimum capital needed: minOrderSize × 0.90 (worst-case price)
-      const capitalNeeded = Math.ceil(rewardsMinSize * 0.90);
+    const capitalCheck = checkCapitalSufficiency(capitalPerMarket, rewardsMinSize, bypassMinOrderSizeCheck);
+    if (!capitalCheck.ok) {
       log.warn(
         {
           conditionId: market.conditionId,
           title: market.question,
           minOrderSize: rewardsMinSize,
-          worstCaseTokens,
+          worstCaseTokens: Math.floor(capitalPerMarket / 0.90),
           capitalPerMarket,
-          capitalNeeded,
+          capitalNeeded: capitalCheck.capitalNeeded,
         },
         "Skipping market — capital too low to meet minimum order size",
       );
@@ -610,7 +622,7 @@ export function createHttpRewardsAdapter({
           ...clobBaseSkip,
           reason: "capital_too_low",
           minOrderSize: rewardsMinSize,
-          capitalNeeded,
+          capitalNeeded: capitalCheck.capitalNeeded,
         },
       };
     }
@@ -619,7 +631,10 @@ export function createHttpRewardsAdapter({
     // Our strategy depends on knowing the event start time for pre-game exit
     // and phase transitions. Markets without game_start_time (e.g. tournament
     // winner props, futures) would sit indefinitely, accumulating fill risk.
-    if (clobMarket.gameStartTime === null) {
+    // Extract to a local so TypeScript narrows the type to `string` for the
+    // subsequent isEventNotStartingTooSoon call.
+    const gameStartTime = clobMarket.gameStartTime;
+    if (!isEventScheduled(gameStartTime)) {
       log.debug(
         { conditionId: market.conditionId, title: market.question },
         "Skipping market — no game_start_time (long-term / futures market)",
@@ -628,43 +643,38 @@ export function createHttpRewardsAdapter({
     }
 
     // Guard: skip markets that start too soon (or have already started).
-    if (clobMarket.gameStartTime !== null) {
-      const startMs = new Date(clobMarket.gameStartTime).getTime();
-      if (!isNaN(startMs)) {
-        const msUntilStart = startMs - Date.now();
-        const threshold = skipMarketsStartingWithinMs ?? 0;
-        if (msUntilStart < threshold) {
-          const hoursUntilStart = (msUntilStart / (1000 * 60 * 60)).toFixed(1);
-          log.debug(
-            {
-              conditionId: market.conditionId,
-              gameStartTime: clobMarket.gameStartTime,
-              hoursUntilStart,
-              thresholdHours: (threshold / (1000 * 60 * 60)).toFixed(0),
-            },
-            msUntilStart <= 0
-              ? "Skipping market — event has already started"
-              : "Skipping market — event starts too soon",
-          );
-          return { ok: false, skip: { ...clobBaseSkip, reason: "starts_too_soon" } };
-        }
-      }
+    // gameStartTime is narrowed to `string` here by the type predicate above.
+    if (!isEventNotStartingTooSoon(gameStartTime, skipMarketsStartingWithinMs ?? 0)) {
+      const msUntilStart = new Date(gameStartTime).getTime() - Date.now();
+      const threshold = skipMarketsStartingWithinMs ?? 0;
+      log.debug(
+        {
+          conditionId: market.conditionId,
+          gameStartTime,
+          hoursUntilStart: (msUntilStart / (1000 * 60 * 60)).toFixed(1),
+          thresholdHours: (threshold / (1000 * 60 * 60)).toFixed(0),
+        },
+        msUntilStart <= 0
+          ? "Skipping market — event has already started"
+          : "Skipping market — event starts too soon",
+      );
+      return { ok: false, skip: { ...clobBaseSkip, reason: "starts_too_soon" } };
     }
 
     // Guard: skip markets whose max incentive spread is too narrow to quote viably.
-    if (minRewardsMaxSpread !== undefined) {
+    // Defense-in-depth: Phase 2 also checks this; here we reuse the same pure
+    // function so both phases are guaranteed to use identical arithmetic.
+    if (!isRewardsMaxSpreadAcceptable(market.rewardsMaxSpread, minRewardsMaxSpread)) {
       const spreadDecimal = market.rewardsMaxSpread / 100;
-      if (spreadDecimal < minRewardsMaxSpread) {
-        log.debug(
-          {
-            conditionId: market.conditionId,
-            rewardsMaxSpreadPct: market.rewardsMaxSpread,
-            minRewardsMaxSpreadPct: (minRewardsMaxSpread * 100).toFixed(2),
-          },
-          "Skipping market — max incentive spread below viability floor",
-        );
-        return { ok: false, skip: { ...clobBaseSkip, reason: "spread_too_narrow", rewardsMaxSpread: spreadDecimal } };
-      }
+      log.debug(
+        {
+          conditionId: market.conditionId,
+          rewardsMaxSpreadPct: market.rewardsMaxSpread,
+          minRewardsMaxSpreadPct: minRewardsMaxSpread !== undefined ? (minRewardsMaxSpread * 100).toFixed(2) : undefined,
+        },
+        "Skipping market — max incentive spread below viability floor",
+      );
+      return { ok: false, skip: { ...clobBaseSkip, reason: "spread_too_narrow", rewardsMaxSpread: spreadDecimal } };
     }
 
     // Guard: skip markets where the expected s/v under book-anchored pricing
@@ -672,8 +682,7 @@ export function createHttpRewardsAdapter({
     //
     // With ticksBehind = 0 (placing AT best bid/ask):
     //   totalSpread = marketSpread  (no tick padding)
-    //   halfSpread  = marketSpread / 2
-    //   s/v         = halfSpread / v
+    //   s/v         = (marketSpread / 2) / v
     //
     // Score at s/v: ((1 - s/v))^2. At s/v = 0.80 → score = 0.04 ≈ zero.
     //
@@ -683,7 +692,7 @@ export function createHttpRewardsAdapter({
     // than staying alive while the order-manager suppresses their orders.
     {
       const svThreshold = maxExpectedSvRatio ?? 0.80;
-      const v = market.rewardsMaxSpread / 100; // price units
+      const v = market.rewardsMaxSpread / 100; // convert % → decimal price units
       const tick = clobMarket.tickSize;
 
       if (v > 0) {
@@ -696,15 +705,14 @@ export function createHttpRewardsAdapter({
           return { ok: false, skip: { ...clobBaseSkip, reason: "sv_too_high" } };
         }
 
-        const expectedSv = liveMarketSpread / (2 * v);
-
-        if (expectedSv > svThreshold) {
-          const score = expectedSv >= 1 ? 0 : Math.pow(1 - expectedSv, 2);
+        if (!isSvRatioAcceptable(liveMarketSpread, v, svThreshold)) {
+          const svRatio = computeExpectedSvRatio(liveMarketSpread, v);
+          const score = svRatio >= 1 ? 0 : Math.pow(1 - svRatio, 2);
           log.debug(
             {
               conditionId: market.conditionId,
               title: market.question,
-              expectedSv: expectedSv.toFixed(3),
+              expectedSv: svRatio.toFixed(3),
               svThreshold,
               liveSpread: liveMarketSpread.toFixed(4),
               tick,
@@ -713,7 +721,7 @@ export function createHttpRewardsAdapter({
             },
             "Skipping market — expected s/v too high for meaningful rewards",
           );
-          return { ok: false, skip: { ...clobBaseSkip, reason: "sv_too_high", svRatio: expectedSv } };
+          return { ok: false, skip: { ...clobBaseSkip, reason: "sv_too_high", svRatio } };
         }
       }
     }
@@ -786,7 +794,7 @@ export function createHttpRewardsAdapter({
     // Guard: skip markets with an excessive maker fee. A fill at, say, 1000 bps
     // (10%) turns any LP profit into a guaranteed loss and makes dump orders
     // prohibitively expensive. Most legitimate reward markets carry 0 bps.
-    if (maxMakerFeeBps !== undefined && clobMarket.makerFeeRate > maxMakerFeeBps) {
+    if (!isMakerFeeAcceptable(clobMarket.makerFeeRate, maxMakerFeeBps)) {
       log.debug(
         {
           conditionId: market.conditionId,
@@ -937,13 +945,16 @@ export function createHttpRewardsAdapter({
 
     const cheapFiltered = allCandidates.filter((m) => {
       // Markets without a min size are not properly configured for LP rewards.
-      if (m.rewardsMinSize === undefined) return false;
+      if (!hasRewardsMinSize(m.rewardsMinSize)) return false;
       // Markets without volume data can't have fill risk computed — unknown
       // volume could hide dangerous activity, so don't treat it as zero.
-      if (m.volume24h === undefined) return false;
-      if (minCompetitiveness !== undefined && m.competitiveness < minCompetitiveness) return false;
-      if (minRewardsMaxSpread !== undefined && m.rewardsMaxSpread < minRewardsMaxSpread) return false;
-      if (m.rewardEndDate !== undefined && new Date(m.rewardEndDate).getTime() < now) return false;
+      if (!hasVolumeData(m.volume24h)) return false;
+      if (!isCompetitivenessAcceptable(m.competitiveness, minCompetitiveness)) return false;
+      // NOTE: rewardsMaxSpread from the API is in percentage units (e.g. 4.5 = 4.5%).
+      // isRewardsMaxSpreadAcceptable converts it to decimal before comparing to
+      // minRewardsMaxSpread (which is in decimal price units, e.g. 0.02 = 2%).
+      if (!isRewardsMaxSpreadAcceptable(m.rewardsMaxSpread, minRewardsMaxSpread)) return false;
+      if (!isRewardPeriodActive(m.rewardEndDate, now)) return false;
       return true;
     });
 
