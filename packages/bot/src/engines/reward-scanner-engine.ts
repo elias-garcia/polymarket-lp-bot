@@ -121,6 +121,7 @@ export function createRewardScannerEngine({
       recentFillRisk: number;
       marketShareFactor: number;
       compositeScore: number;
+      shieldUsdc: number;
     };
 
     const rows: Row[] = [];
@@ -155,6 +156,7 @@ export function createRewardScannerEngine({
         recentFillRisk: cfg.recentFillRisk,
         marketShareFactor: cfg.marketShareFactor,
         compositeScore: cfg.compositeScore,
+        shieldUsdc: cfg.shieldUsdc,
       });
     }
 
@@ -186,6 +188,7 @@ export function createRewardScannerEngine({
           recentFillRisk: cfg.recentFillRisk,
           marketShareFactor: cfg.marketShareFactor,
           compositeScore: cfg.compositeScore,
+          shieldUsdc: cfg.shieldUsdc,
         });
       }
     }
@@ -204,6 +207,8 @@ export function createRewardScannerEngine({
         outcomeDetail = `${sk.makerFeeRate} bps (${(sk.makerFeeRate / 100).toFixed(1)}%)`;
       } else if (sk.reason === "clob_failed" && sk.clobError !== undefined) {
         outcomeDetail = sk.clobError;
+      } else if (sk.reason === "thin_dump_book") {
+        outcomeDetail = "bid book too thin to dump safely after a fill";
       }
       rows.push({
         marketId: sk.conditionId,
@@ -223,6 +228,7 @@ export function createRewardScannerEngine({
         recentFillRisk: sk.recentFillRisk ?? 0,
         marketShareFactor: sk.marketShareFactor ?? 0,
         compositeScore: sk.compositeScore ?? 0,
+        shieldUsdc: sk.shieldUsdc ?? 0,
       });
     }
 

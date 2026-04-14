@@ -137,8 +137,36 @@ export function createOrderManagerEngine({
     const market = state.markets[spread.marketId];
     const book = getBook(spread.marketId);
     const tickSize = market?.tickSize ?? 0.01;
-    const bestBid = market?.bestBid ?? spread.bidPrice;
-    const bestAsk = market?.bestAsk ?? spread.askPrice;
+
+    // Read bestBid/bestAsk from the LIVE order book — never from state.
+    //
+    // state.bestBid/bestAsk are snapshots maintained by the reducer and can lag
+    // behind the actual book. The Varillas/Mena incident was caused by exactly
+    // this: state.bestAsk was 0.61 while the live book had asks at 0.59; the
+    // cross-spread guard used 0.61, missed the cross, and the order was filled
+    // as a taker.
+    //
+    // If the book isn't yet available for this market (fresh subscription, WS
+    // reconnect window, just-activated market) we skip this reconcile pass
+    // entirely. Quoting on stale data is strictly worse than not quoting — the
+    // next WS book message will trigger another spread-calculated event within
+    // milliseconds.
+    if (book === undefined || book.bids.size === 0 || book.asks.size === 0) {
+      log.debug(
+        { marketId: spread.marketId },
+        "Live book not yet available — skipping order placement this tick",
+      );
+      return [];
+    }
+    const liveBestAsk = Math.min(...book.asks.keys());
+    const liveBestBid = Math.max(...book.bids.keys());
+    if (liveBestBid <= 0 || liveBestAsk <= 0) {
+      log.debug(
+        { marketId: spread.marketId, liveBestBid, liveBestAsk },
+        "Invalid live best bid/ask — skipping order placement this tick",
+      );
+      return [];
+    }
 
     // Depth-shielded placement prices. These start from spread.bidPrice
     // (best bid/ask) and step further back only if there isn't enough depth
@@ -177,19 +205,19 @@ export function createOrderManagerEngine({
       : undefined;
 
     const bidPrice = bidLookup
-      ? shieldedBidPrice(spread.bidPrice, bestBid, bestAsk, tickSize, rewardsMaxSpread, shield, bidLookup)
+      ? shieldedBidPrice(spread.bidPrice, liveBestBid, liveBestAsk, tickSize, rewardsMaxSpread, shield, bidLookup)
       : spread.bidPrice;
 
     if (bidPrice === null) {
       log.warn(
-        { bestBid, depthShield: Math.round(shield), volume24h: Math.round(volume24h), rewardsMaxSpread },
+        { liveBestBid, depthShield: Math.round(shield), volume24h: Math.round(volume24h), rewardsMaxSpread },
         "BUY depth shield unsatisfied — skipping BUY order this tick",
       );
     }
 
     const askLookup = book ? lookupFromMap(book.asks, tickSize) : undefined;
     const askPrice = askLookup
-      ? shieldedAskPrice(spread.askPrice, bestBid, bestAsk, tickSize, rewardsMaxSpread, shield, askLookup)
+      ? shieldedAskPrice(spread.askPrice, liveBestBid, liveBestAsk, tickSize, rewardsMaxSpread, shield, askLookup)
       : spread.askPrice;
 
     // SELL order: only when we hold YES tokens. Polymarket CLOB requires the
@@ -222,10 +250,10 @@ export function createOrderManagerEngine({
     // bot only quotes the ASK side, gradually offloading the position via
     // normal LP SELL orders.
     if (bidPrice !== null && !hasSellInventory) {
-      if (bidPrice >= bestAsk) {
+      if (liveBestAsk > 0 && bidPrice >= liveBestAsk) {
         log.warn(
-          { marketId: spread.marketId, bidPrice, bestAsk },
-          "BUY skipped — bid price at or above best ask (stale book); would cross spread as taker",
+          { marketId: spread.marketId, bidPrice, liveBestAsk },
+          "BUY skipped — bid price at or above live best ask; would cross spread as taker",
         );
       } else {
         const buySize = Math.floor(capital / bidPrice);
@@ -255,8 +283,8 @@ export function createOrderManagerEngine({
       return;
     }
 
-    // Cache the tokenId before any async work. This lets cancelAllForMarket find
-    // the tokenId even if the market is fill-tripped (removed from marketConfigs)
+    // Cache the tokenId before any async work. Belt-and-suspenders fallback for
+    // cancelAllForMarket in edge cases where marketConfig may not be accessible
     // while we are awaiting signatures or the HTTP post below.
     marketTokenIds.set(marketId, entry.yesTokenId);
 
@@ -275,10 +303,10 @@ export function createOrderManagerEngine({
 
     // ── Race guard 1: fill during signing ────────────────────────────
     // A fill WS event can arrive while we await signOrder above. The
-    // market:fill-tripped handler fires synchronously, removing the market
-    // from marketConfigs and setting phase to FILL_TRIPPED. Re-read state
-    // before submitting to the exchange — if the market is gone, abort.
-    if (store.getState().marketConfigs[marketId] === undefined) {
+    // market:fill-tripped handler fires synchronously and sets phase to
+    // FILL_TRIPPED. Re-read state before submitting to the exchange — if
+    // the market tripped, abort.
+    if (store.getState().markets[marketId]?.phase === "FILL_TRIPPED") {
       log.warn({ marketId }, "Market fill-tripped during order signing — aborting placement");
       return;
     }
@@ -308,7 +336,7 @@ export function createOrderManagerEngine({
       // onMarketFillTripped may have already run — but if activeOrders was
       // empty at that moment, the exchange call was skipped and these newly
       // placed orders are now live with no pending cancel. Cancel them here.
-      if (store.getState().marketConfigs[marketId] === undefined) {
+      if (store.getState().markets[marketId]?.phase === "FILL_TRIPPED") {
         const idsToCancel = responses
           .map((r) => r?.orderId)
           .filter((id): id is string => id !== undefined);

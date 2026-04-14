@@ -516,6 +516,13 @@ export const scannerCandidates = pgTable(
     marketShareFactor: numeric("market_share_factor").notNull().default("0"),
     /** Composite score: rewardScore × marketShareFactor / (1 + fillRisk + recentFillRiskWeight × recentFillRisk). */
     compositeScore: numeric("composite_score").notNull().default("0"),
+    /**
+     * Depth shield threshold in USDC — the bot-computed value of
+     * `max(volume24h × depthShieldMultiplier, depthShieldMinUsdc)`.
+     * Stored here so the dashboard can display the correct value without
+     * needing to know the bot's config (which is not available to the dashboard process).
+     */
+    shieldUsdc: numeric("shield_usdc").notNull().default("0"),
   },
   (table) => [
     index("idx_scanner_candidates_scanned_at").on(table.scannedAt),

@@ -1,7 +1,7 @@
 import type { LpMarketConfig } from "../domain/config";
 import type { LogAdapter } from "../domain/log";
 import type { HttpClobAdapter, ClobMarket } from "./http-clob";
-import type { Orderbook } from "../domain/market";
+import type { Orderbook, OrderbookLevel } from "../domain/market";
 import type { Hex } from "viem";
 import { z } from "zod";
 import {
@@ -13,6 +13,7 @@ import {
   computeZoneAskDepthUsdc,
   computeMarketShareFactor,
 } from "../pure/depth-shield";
+import { hasSufficientDumpLiquidity, stripBotBuyOrder } from "../pure/dump";
 import { isMidpointSafeToQuote } from "../pure/lp-spread";
 import {
   hasRewardsMinSize,
@@ -170,7 +171,8 @@ export type SkippedMarket = {
   recentFillRisk?: number;
   marketShareFactor?: number;
   compositeScore?: number;
-  reason: "capital_too_low" | "starts_too_soon" | "no_event_schedule" | "spread_too_narrow" | "sv_too_high" | "no_depth_room" | "low_competitiveness" | "clob_failed" | "token_ids" | "no_min_size" | "insufficient_bid_depth" | "midpoint_out_of_range" | "high_maker_fee";
+  shieldUsdc?: number;
+  reason: "capital_too_low" | "starts_too_soon" | "no_event_schedule" | "spread_too_narrow" | "sv_too_high" | "no_depth_room" | "low_competitiveness" | "clob_failed" | "token_ids" | "no_min_size" | "insufficient_bid_depth" | "midpoint_out_of_range" | "high_maker_fee" | "thin_dump_book";
   /** For capital_too_low: the minimum order size required. */
   minOrderSize?: number;
   /** For capital_too_low: the minimum capitalPerMarket needed to trade this market. */
@@ -273,6 +275,18 @@ export type HttpRewardsAdapterDeps = {
    * Default: 1.0 (equal weight to structural fill risk).
    */
   recentFillRiskWeight?: number | undefined;
+  /**
+   * Maximum acceptable slippage for a dump FAK SELL, as a fraction of the fill price.
+   * Used at scan time to pre-filter markets where the bid book is too thin to
+   * safely dump a position: if the best bid level is the ONLY meaningful level
+   * (no second level within maxDumpSlippage of bestBid), the market is skipped.
+   *
+   * Must match the value passed to the fill-handler-engine so that the scan-time
+   * check and the runtime dump guard use the same tolerance.
+   *
+   * When undefined, the dump liquidity check is disabled.
+   */
+  maxDumpSlippage?: number | undefined;
   log: LogAdapter;
 };
 
@@ -345,6 +359,7 @@ export function createHttpRewardsAdapter({
   depthShieldMinUsdc = 0,
   maxMakerFeeBps,
   recentFillRiskWeight = 1,
+  maxDumpSlippage,
   log,
 }: HttpRewardsAdapterDeps): HttpRewardsAdapter {
   const baseUrl = apiConfig.clobUrl;
@@ -363,7 +378,7 @@ export function createHttpRewardsAdapter({
   async function fetchRecentP90Notional(conditionId: string): Promise<number> {
     try {
       const url = `https://data-api.polymarket.com/trades?market=${encodeURIComponent(conditionId)}&limit=50`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(5_000) });
+      const res = await fetch(url);
       if (!res.ok) return 0;
       const json = (await res.json()) as unknown;
       if (!Array.isArray(json) || json.length === 0) return 0;
@@ -390,7 +405,9 @@ export function createHttpRewardsAdapter({
   // ─── HTTP helpers ─────────────────────────────────────────────────
 
   async function fetchPage(url: string): Promise<z.output<typeof paginatedRewardMarketsSchema>> {
-    const response = await fetch(url, { headers: { "Content-Type": "application/json" } });
+    const response = await fetch(url, {
+      headers: { "Content-Type": "application/json" },
+    });
     if (!response.ok) {
       throw new Error(`HTTP ${response.status.toString()} from rewards API: ${response.statusText}`);
     }
@@ -432,17 +449,32 @@ export function createHttpRewardsAdapter({
    * Check whether the BUY-side depth shield can be satisfied within the
    * rewards zone. Delegates to the pure depth-shield module, adapting the
    * flat CLOB snapshot array to the generic DepthLookup interface.
+   *
+   * When `botOrder` is provided, the bot's own resting BUY order is stripped
+   * from the bid book before the depth walk. Our order anchors our position in
+   * the FIFO queue but does not itself constitute external shield depth — if
+   * we are the only bidder at a price level, there is no one behind us to
+   * absorb a fill, so the shield check would be misleading.
    */
   function canSatisfyBidShield(
     bookData: BookData | undefined,
     rewardsMaxSpread: number,
     tickSize: number,
     volume24h: number,
+    botOrder?: { price: number; remainingSize: number },
   ): boolean {
     const shieldUsdc = computeShieldThreshold(volume24h, depthShieldMultiplier, depthShieldMinUsdc);
     if (shieldUsdc <= 0) return true;
-    const bids = bookData?.yesBook?.bids;
-    if (!bids || bids.length === 0) return false;
+    const rawBids = bookData?.yesBook?.bids;
+    if (!rawBids || rawBids.length === 0) return false;
+
+    // Strip the bot's own resting BUY order from the depth walk.
+    // External depth behind our order is what protects us — our own order
+    // evaporates the moment it is filled and cannot shield anything.
+    const bids: ReadonlyArray<OrderbookLevel> = botOrder !== undefined
+      ? stripBotBuyOrder(rawBids, botOrder.price, botOrder.remainingSize)
+      : rawBids;
+    if (bids.length === 0) return false;
 
     const bestBid = bids[0]!.price;
     // Use the real best ask from the book. Approximating as bestBid + 1 tick is
@@ -464,6 +496,13 @@ export function createHttpRewardsAdapter({
     bookData: BookData | undefined,
     recentP90Notional: number,
     activeMarketIds: ReadonlySet<string> | undefined,
+    /**
+     * Bot's current open BUY orders keyed by YES token ID.
+     * Used to strip our own order from the bid book before the dump-liquidity
+     * check — after a fill our order is consumed, so it must not be counted
+     * as available dump liquidity.
+     */
+    activeBuyOrders: ReadonlyMap<string, { price: number; remainingSize: number }>,
   ): BuildResult {
     // volume24h is guaranteed defined here — Phase 2 filtered markets without it.
     const volume24h = market.volume24h!;
@@ -540,6 +579,7 @@ export function createHttpRewardsAdapter({
       recentFillRisk,
       marketShareFactor,
       compositeScore,
+      shieldUsdc,
     } as const;
 
     if (clobMarket === undefined) {
@@ -791,7 +831,14 @@ export function createHttpRewardsAdapter({
     // Guard: skip markets where the BUY-side depth shield can't be satisfied
     // within the rewards zone. Uses the actual CLOB book snapshot to walk the
     // bid side and check if cumulative USDC meets the volume-based shield threshold.
-    if (!canSatisfyBidShield(bookData, market.rewardsMaxSpread / 100, clobMarket.tickSize, volume24h)) {
+    //
+    // Strip the bot's own resting BUY order before the depth walk so that our
+    // own order is never counted as external shield depth (it disappears the
+    // moment it is filled). This mirrors the same strip applied to the dump
+    // liquidity check below, and fixes the Houkes/Kolar incident where the
+    // scanner saw ~$3,500 at 48¢ — nearly all of which was the bot's own order.
+    const botOrderForShield = activeBuyOrders.get(yesTokenId);
+    if (!canSatisfyBidShield(bookData, market.rewardsMaxSpread / 100, clobMarket.tickSize, volume24h, botOrderForShield)) {
       const shieldUsdc = Math.max(volume24h * depthShieldMultiplier, depthShieldMinUsdc);
       log.debug(
         {
@@ -805,6 +852,69 @@ export function createHttpRewardsAdapter({
         "Skipping market — insufficient BUY-side depth within rewards zone to satisfy shield",
       );
       return { ok: false, skip: { ...clobBaseSkip, reason: "insufficient_bid_depth" } };
+    }
+
+    // Guard: skip markets whose bid book is too thin to safely dump a fill.
+    //
+    // When a BUY LP order is filled, the bot immediately places a FAK SELL
+    // into the bid side to exit. The fill consumes the best bid level — so the
+    // dump must find liquidity in the REMAINING bids. If the next distinct bid
+    // level is more than maxDumpSlippage below the best bid, the runtime dump
+    // guard will abort and fall back to ASK-only quoting, which is fine as a
+    // last resort but means we entered a market knowing we can't exit cleanly.
+    //
+    // This pre-filter skips such markets at selection time so we never enter
+    // a position we can't dump at a reasonable price.
+    //
+    // Uses the same maxDumpSlippage value as the runtime selectDumpPrice guard
+    // so the scan-time and runtime checks are exactly consistent.
+    if (maxDumpSlippage !== undefined && bookData?.yesBook) {
+      const { bids } = bookData.yesBook;
+
+      // Strip our own BUY order from the book before the dump check.
+      // When a fill occurs our resting order is consumed — it is not available
+      // to dump into. If our order was the only liquidity at its price level,
+      // that level disappears after the fill.
+      const botOrder = activeBuyOrders.get(yesTokenId);
+      const bidsForDumpCheck = botOrder
+        ? stripBotBuyOrder(bids, botOrder.price, botOrder.remainingSize)
+        : bids;
+
+      // Estimate the expected fill size for the size guard:
+      //   • If we already have a resting order, use its exact remaining size.
+      //   • Otherwise estimate from capitalPerMarket / bestBid (conservative:
+      //     the order-manager places Math.floor(capital / bidPrice) tokens).
+      const bestBidForSizeEst = bidsForDumpCheck[0]?.price;
+      const minRequiredSize: number | undefined = botOrder !== undefined
+        ? botOrder.remainingSize
+        : bestBidForSizeEst !== undefined && bestBidForSizeEst > 0
+          ? Math.floor(capitalPerMarket / bestBidForSizeEst)
+          : undefined;
+
+      if (!hasSufficientDumpLiquidity(bidsForDumpCheck, maxDumpSlippage, minRequiredSize)) {
+        const bestBid = bidsForDumpCheck[0]?.price;
+        const nextDistinctBid = bidsForDumpCheck.find((b) => b.price < (bestBid ?? 0))?.price;
+        const rawMinDumpPrice = bestBid !== undefined ? bestBid * (1 - maxDumpSlippage) : undefined;
+        const availableSizeAboveFloor = rawMinDumpPrice !== undefined
+          ? bidsForDumpCheck.filter((b) => b.price >= rawMinDumpPrice).reduce((s, b) => s + b.size, 0)
+          : undefined;
+        log.debug(
+          {
+            conditionId: market.conditionId,
+            title: market.question,
+            bestBid: bestBid?.toFixed(4),
+            nextDistinctBid: nextDistinctBid?.toFixed(4),
+            minDumpPrice: rawMinDumpPrice?.toFixed(4),
+            maxDumpSlippage,
+            botOrderStripped: botOrder !== undefined,
+            botOrderPrice: botOrder?.price.toFixed(4),
+            minRequiredSize,
+            availableSizeAboveFloor: availableSizeAboveFloor?.toFixed(2),
+          },
+          "Skipping market — bid book too thin for safe dump after a fill",
+        );
+        return { ok: false, skip: { ...clobBaseSkip, reason: "thin_dump_book" } };
+      }
     }
 
     // Guard: skip markets with an excessive maker fee. A fill at, say, 1000 bps
@@ -849,6 +959,7 @@ export function createHttpRewardsAdapter({
       recentFillRisk,
       marketShareFactor,
       compositeScore,
+      shieldUsdc,
     };
 
     const config: LpMarketConfig = clobMarket.negRisk
@@ -989,13 +1100,36 @@ export function createHttpRewardsAdapter({
       "All pages fetched — CLOB-enriching all candidates",
     );
 
+    // ── Fetch bot's open BUY orders (once per scan) ──────────────────────
+    // Used in Phase 3 to strip our own order from the bid book before the
+    // dump-liquidity check. Our resting BUY is consumed by a fill and must
+    // not be counted as available dump liquidity.
+    // Keyed by YES token ID so the lookup in buildConfig is O(1).
+    const activeBuyOrders = new Map<string, { price: number; remainingSize: number }>();
+    try {
+      const openOrders = await clobAdapter.getOpenOrders();
+      for (const order of openOrders) {
+        if (order.side === "BUY") {
+          activeBuyOrders.set(order.tokenId, {
+            price: order.price,
+            remainingSize: order.originalSize - order.sizeMatched,
+          });
+        }
+      }
+      log.debug({ activeBuyOrderCount: activeBuyOrders.size }, "scanner: fetched open BUY orders for dump check");
+    } catch (err) {
+      // Non-fatal: fall back to uncorrected book. The runtime selectDumpPrice
+      // guard remains the last line of defence.
+      log.warn({ error: err }, "scanner: failed to fetch open orders — dump check will use raw book");
+    }
+
     // ── Phase 3: CLOB-enrich in batches, apply post-CLOB filters ────────
     // All cheapFiltered candidates are enriched so compositeScore (which
     // accounts for fill risk via live order book depth) can rank the full
     // pool. We deliberately do NOT stop early — a market with lower rewardScore
     // but zero volume and deep book can easily outrank a high-rewardScore market
     // with heavy volume. Batching of CLOB_BATCH_SIZE avoids saturating the pool.
-    const CLOB_BATCH_SIZE = 30;
+    const CLOB_BATCH_SIZE = 10;
     const configs: LpMarketConfig[] = [];
     const skipped: SkippedMarket[] = [];
 
@@ -1046,7 +1180,7 @@ export function createHttpRewardsAdapter({
       );
 
       for (const { market, clobMarket, clobError, bookData, recentP90Notional } of enriched) {
-        const result = buildConfig(market, clobMarket, clobError, bookData, recentP90Notional, activeMarketIds);
+        const result = buildConfig(market, clobMarket, clobError, bookData, recentP90Notional, activeMarketIds, activeBuyOrders);
         if (result.ok) {
           configs.push(result.config);
         } else {

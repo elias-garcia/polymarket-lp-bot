@@ -290,10 +290,19 @@ export function createDataFeedEngine({
 
     const mid = (bestBid + bestAsk) / 2;
 
-    if (mid === market.midpoint) {
+    // Guard: skip emit only when BOTH the midpoint AND the individual best bid/ask
+    // are identical to what state already holds.
+    //
+    // Original guard was `mid === market.midpoint` alone. That fails silently when
+    // bestAsk or bestBid changes without moving the midpoint — e.g. bestAsk drops
+    // from 0.61→0.59 while bestBid is already 0.59: the new mid (0.59) equals a
+    // previously stored midpoint, so no event fires and market.bestAsk stays stale
+    // at 0.61 in state. Downstream engines (lp-spread, order-manager) then compute
+    // wrong prices and the cross-spread guard uses the wrong threshold.
+    if (mid === market.midpoint && bestBid === market.bestBid && bestAsk === market.bestAsk) {
       log.info(
         { marketId, mid, bestBid, bestAsk },
-        "emitMidpointIfChanged: midpoint unchanged — no event emitted",
+        "emitMidpointIfChanged: midpoint and best bid/ask unchanged — no event emitted",
       );
       return;
     }

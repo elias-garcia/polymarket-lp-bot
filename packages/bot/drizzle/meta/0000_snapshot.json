@@ -1,5 +1,5 @@
 {
-  "id": "4a92f272-19df-4998-a5c4-064f37204798",
+  "id": "28668337-1aa5-4827-9e44-a1a475bacaec",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -1758,6 +1758,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'0'"
+        },
+        "shield_usdc": {
+          "name": "shield_usdc",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'0'"
         }
       },
       "indexes": {
@@ -2261,6 +2268,12 @@
           "primaryKey": false,
           "notNull": true,
           "default": 0
+        },
+        "proxy_address": {
+          "name": "proxy_address",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "updated_at": {
           "name": "updated_at",

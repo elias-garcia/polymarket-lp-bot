@@ -529,7 +529,11 @@ export async function createHttpClobAdapter({
       owner: credentials.key,
       orderType: req.orderType ?? (req.signedOrder.expiration !== "0" ? "GTD" : "GTC"),
       deferExec: false,
-      ...(req.postOnly === true ? { post_only: true } : {}),
+      // NOTE: field name MUST be camelCase `postOnly` — Polymarket's REST API
+      // silently ignores snake_case `post_only`, which would cause the order
+      // to match as a taker if the book crossed between computation and POST.
+      // This was the root cause of the Varillas/Mena incident.
+      ...(req.postOnly === true ? { postOnly: true } : {}),
     };
 
     const path = "/order";
@@ -564,7 +568,8 @@ export async function createHttpClobAdapter({
           // Otherwise derive from expiration: GTD if timestamped, GTC if zero.
           orderType: req.orderType ?? (req.signedOrder.expiration !== "0" ? "GTD" : "GTC"),
           deferExec: false,
-          ...(req.postOnly === true ? { post_only: true } : {}),
+          // camelCase is required — see comment in postOrder above.
+          ...(req.postOnly === true ? { postOnly: true } : {}),
         }));
 
         const path = "/orders";
@@ -943,6 +948,31 @@ export async function createHttpClobAdapter({
 
   // ── market metadata ─────────────────────────────────────────
 
+  /**
+   * Walk an error's cause chain and return the first useful detail string.
+   *
+   * Node's built-in fetch() (undici) produces a chain like:
+   *   TypeError("fetch failed")
+   *     .cause = UndiciError { message: "", code: "UND_ERR_CONNECT_TIMEOUT", … }
+   *
+   * Undici timeout/connection errors intentionally leave `message` empty and
+   * put the detail in `code`. We check both `message` and `code` at every
+   * level so we surface whichever is non-empty first.
+   */
+  function extractCauseMessage(err: unknown): string | undefined {
+    let node: unknown = err instanceof Error ? err.cause : undefined;
+    while (node != null) {
+      if (node instanceof Error && node.message.length > 0) return node.message;
+      // undici errors store their detail in a `code` property (e.g. UND_ERR_CONNECT_TIMEOUT)
+      if (node !== null && typeof node === "object" && "code" in node) {
+        const code = String((node as Record<string, unknown>)["code"]);
+        if (code.length > 0) return code;
+      }
+      node = node instanceof Error ? node.cause : undefined;
+    }
+    return undefined;
+  }
+
   async function getMarket(
     conditionId: string,
   ): Promise<{ ok: true; market: ClobMarket } | { ok: false; error: string }> {
@@ -965,7 +995,15 @@ export async function createHttpClobAdapter({
       return { ok: true, market: result.data };
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      return { ok: false, error: msg };
+      // Node's fetch() wraps network errors as TypeError("fetch failed") with
+      // the real reason (ECONNREFUSED, ETIMEDOUT, etc.) in err.cause.
+      // Surface it so the dashboard shows "fetch failed (ECONNREFUSED)" instead
+      // of just "fetch failed".
+      // Node's fetch() wraps network errors as TypeError("fetch failed", { cause: <SystemError> }).
+      // Walk the cause chain to find the first non-empty message — the real error
+      // (ECONNREFUSED, ETIMEDOUT, …) can be several levels deep.
+      const causeDetail = extractCauseMessage(err);
+      return { ok: false, error: causeDetail !== undefined ? `${msg} (${causeDetail})` : msg };
     }
   }
 

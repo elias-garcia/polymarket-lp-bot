@@ -8,22 +8,27 @@ export const config: Config = {
     // Depth shield scales with market activity: volume24h × multiplier.
     // At 10% of volume: $1,120/day market → $112 threshold.
     // The rewards-zone boundary acts as a natural ceiling.
-    depthShieldMultiplier: 0.50,
+    depthShieldMultiplier: 0.75,
     // Floor for quiet markets with near-zero volume.
-    depthShieldMinUsdc: 400,
+    depthShieldMinUsdc: 3000,
+    // Maximum slippage tolerated when dumping a filled position.
+    // If the best bid is more than 2.5% below the fill price, the dump is aborted
+    // and ASK-only quoting unwinds the position gradually instead.
+    // Example: filled at 0.52 → abort dump if best bid < 0.50.
+    maxDumpSlippage: 0.025,
   },
 
   // ─── Order Sizing ────────────────────────────────────────────────
   orderSizing: {
-    totalCapital: 15_000,
+    totalCapital: 22000,
     bypassMinOrderSizeCheck: false,
   },
 
   // ─── Reward Scanner ──────────────────────────────────────────────
   rewardScanner: {
     pollIntervalMs: 5 * 60 * 1_000, // 5 min
-    minRatePerDay: 10,              // skip micro-reward markets
-    maxActiveMarkets: 5,
+    minRatePerDay: 50,              // skip micro-reward markets
+    maxActiveMarkets: 6,
 
     // Category filter: one API call is made per slug (results are rate-sorted
     // per slug — combining them in a single request breaks the sort order).

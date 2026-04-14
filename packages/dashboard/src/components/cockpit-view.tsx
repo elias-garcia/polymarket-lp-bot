@@ -69,6 +69,7 @@ type MarketState = {
   netExposure: number;
   positionUtilPct: number;
   realizedPnl: number;
+  unrealizedPnl: number;
   tripped: boolean;
   hardTripped: boolean;
   reason: string | null;
@@ -124,11 +125,19 @@ type CircuitTrip = {
 
 type Totals = {
   totalRealized: number;
+  totalUnrealized: number;
+  totalPnl: number;
   dailyPnl: number;
   totalEpochRewards: number;
   totalFills: number;
   totalSpreadCost: number;
   activeMarkets: number;
+};
+
+type FillTrip = {
+  marketId: string;
+  title: string;
+  trippedAt: string;
 };
 
 type CockpitData = {
@@ -138,6 +147,7 @@ type CockpitData = {
   markets: MarketRow[];
   totals: Totals;
   circuitTrips: CircuitTrip[];
+  recentFillTrips: FillTrip[];
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────
@@ -656,6 +666,8 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
   const isTripped = state?.tripped || state?.hardTripped;
   const isInitializing = state === null && liveBook === null;
   const realizedPnl = state?.realizedPnl ?? 0;
+  const unrealizedPnl = state?.unrealizedPnl ?? 0;
+  const totalPnl = realizedPnl + unrealizedPnl;
   const epochEarnings = earnings ? Number(earnings.rewardsUsdc) : 0;
 
   // The server already picked the best available share factor with priority:
@@ -737,14 +749,22 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
             {/* Bot P&L */}
             <div className="rounded-md bg-secondary/50 px-3 py-2 space-y-1">
               <div className="flex items-center justify-between text-sm">
-                <span className="text-muted-foreground">Realized P&L</span>
+                <span className="text-muted-foreground">Total P&L</span>
                 <span className={cn(
                   "font-semibold font-mono tabular-nums",
-                  realizedPnl >= 0 ? "text-emerald-600" : "text-rose-600",
+                  totalPnl >= 0 ? "text-emerald-600" : "text-rose-600",
                 )}>
-                  {fmtUsdc(realizedPnl, true)}
+                  {fmtUsdc(totalPnl, true)}
                 </span>
               </div>
+              {unrealizedPnl !== 0 && (
+                <div className="flex items-center justify-between text-xs text-muted-foreground">
+                  <span>realized {fmtUsdc(realizedPnl, true)}</span>
+                  <span className={unrealizedPnl >= 0 ? "text-emerald-500" : "text-amber-500"}>
+                    open {fmtUsdc(unrealizedPnl, true)}
+                  </span>
+                </div>
+              )}
               <div className="flex items-center justify-between text-xs text-muted-foreground">
                 <span>{fillCount} fills · {dumpCount} dumps</span>
                 <span className={totalDumpCost > 0 ? "text-rose-500" : ""}>
@@ -883,10 +903,19 @@ export function CockpitView(): React.JSX.Element {
     refreshInterval: 30_000,
   });
 
+  // Lightweight 24h stats sourced from the Polymarket activity endpoint.
+  // Independent of the DB so values survive bot restarts / DB resets.
+  const { data: activityStats } = useSWR<import("@/app/api/activity-stats/route").ActivityStats>(
+    "/api/activity-stats",
+    fetcher,
+    { refreshInterval: 60_000 },
+  );
+
   const totals = data?.totals;
   const markets = data?.markets ?? [];
   const circuitTrips = data?.circuitTrips ?? [];
   const recentTrips = circuitTrips.slice(0, 5);
+  const recentFillTrips = data?.recentFillTrips ?? [];
   const hasLiveData = data?.hasLiveData ?? false;
   const liveApiErrors = data?.liveApiErrors ?? [];
 
@@ -937,35 +966,39 @@ export function CockpitView(): React.JSX.Element {
         </div>
       )}
 
-      {/* ── Top-level stats ────────────────────────────────── */}
+      {/* ── Top-level stats (24h, sourced from Polymarket activity API) ── */}
       {totals !== undefined && (
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <StatCard
-            label="Rewards Earned"
+            label="Today's Rewards"
             value={fmtUsdc(totals.totalEpochRewards)}
-            sub="today"
+            sub="earned today"
             positive={totals.totalEpochRewards > 0 ? true : null}
             accent="blue"
           />
           <StatCard
-            label="P&L"
-            value={fmtUsdc(totals.totalRealized, true)}
-            sub="all time"
-            positive={totals.totalRealized > 0 ? true : totals.totalRealized < 0 ? false : null}
+            label="24h P&L"
+            value={activityStats ? fmtUsdc(activityStats.h24.pnlUsdc, true) : "—"}
+            sub="realized from trades"
+            positive={
+              activityStats
+                ? activityStats.h24.pnlUsdc > 0 ? true : activityStats.h24.pnlUsdc < 0 ? false : null
+                : null
+            }
             icon={TrendingUp}
           />
           <StatCard
-            label="Total Fills"
-            value={totals.totalFills.toString()}
-            sub="trades matched"
+            label="24h Fills"
+            value={activityStats ? activityStats.h24.fillCount.toString() : "—"}
+            sub="buy orders filled"
             positive={null}
             icon={Activity}
           />
           <StatCard
-            label="Dump Cost"
-            value={totals.totalSpreadCost > 0 ? `−${fmtUsdc(totals.totalSpreadCost)}` : "$0.00"}
-            sub="spread paid to exit"
-            positive={totals.totalSpreadCost === 0 ? null : false}
+            label="Active Markets"
+            value={totals.activeMarkets.toString()}
+            sub="markets"
+            positive={totals.activeMarkets > 0 ? true : null}
           />
         </div>
       )}
@@ -995,6 +1028,30 @@ export function CockpitView(): React.JSX.Element {
             </div>
           </CardContent>
         </Card>
+      )}
+
+      {/* ── Fill trip banner ───────────────────────────────── */}
+      {recentFillTrips.length > 0 && (
+        <div className="rounded-md border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 space-y-2">
+          <div className="flex items-center gap-2 text-sm font-medium text-amber-700 dark:text-amber-400">
+            <Zap className="h-4 w-4 shrink-0" />
+            <span>
+              {recentFillTrips.length === 1
+                ? "1 market was fill-tripped in the last 24h"
+                : `${recentFillTrips.length} markets were fill-tripped in the last 24h`}
+            </span>
+          </div>
+          <div className="space-y-1">
+            {recentFillTrips.map((trip) => (
+              <div key={trip.marketId} className="flex items-center justify-between text-sm pl-6">
+                <span className="text-amber-800 dark:text-amber-300 truncate">{trip.title}</span>
+                <span className="text-amber-600 dark:text-amber-500 shrink-0 ml-4">
+                  {fmtRelTime(trip.trippedAt)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
       )}
 
       {/* ── Market sections ─────────────────────────────────── */}

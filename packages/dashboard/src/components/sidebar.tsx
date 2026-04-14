@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Activity,
+  Clock,
   LayoutDashboard,
   TrendingUp,
 } from "lucide-react";
@@ -17,6 +18,7 @@ function fetcher<T>(url: string): Promise<T> {
 const nav = [
   { href: "/", label: "Cockpit", icon: LayoutDashboard },
   { href: "/markets", label: "Markets", icon: Activity },
+  { href: "/history", label: "History", icon: Clock },
   { href: "/orders", label: "Orders", icon: TrendingUp },
 ] as const;
 

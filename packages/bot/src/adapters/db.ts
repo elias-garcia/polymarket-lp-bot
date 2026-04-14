@@ -34,6 +34,7 @@ export type Database = ReturnType<typeof drizzle<typeof schema>>;
 const marketPhaseSchema = z.enum([
   "ELIGIBLE",
   "ACTIVE",
+  "FILL_TRIPPED",
   "DISABLED",
 ]);
 
@@ -236,6 +237,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           recentFillRisk: 0,
           marketShareFactor: 0, // unknown until first scan — 0 prevents stale ranking
           compositeScore: Number(row.rewardScore), // fallback to rewardScore until first scan
+          shieldUsdc: 0, // unknown until first scan — 0 means no shield data yet
           status: parsePhase(row.status),
           rewardScore: Number(row.rewardScore),
         };
@@ -605,6 +607,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         recentFillRisk?: number;
         marketShareFactor?: number;
         compositeScore?: number;
+        shieldUsdc?: number;
       }>,
       scannedAt: Date,
     ): Promise<void> {
@@ -630,6 +633,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           recentFillRisk: String(c.recentFillRisk ?? 0),
           marketShareFactor: String(c.marketShareFactor ?? 0),
           compositeScore: String(c.compositeScore ?? 0),
+          shieldUsdc: String(c.shieldUsdc ?? 0),
         })),
       );
     },

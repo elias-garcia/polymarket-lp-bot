@@ -172,13 +172,19 @@ export async function reconcile(
     if (persisted !== undefined) {
       market = {
         ...market,
+        // Restore token balances — critical for FILL_TRIPPED markets where the
+        // dump failed and the bot must resume ASK-only quoting after a restart.
+        // Without this, yesBalance stays 0 and the BUY-suppression guard never
+        // fires, causing the bot to place fresh BUY orders into a hostile market.
+        yesBalance: persisted.yesBalance,
+        noBalance: persisted.noBalance,
         avgYesCost: persisted.avgYesCost,
         avgNoCost: persisted.avgNoCost,
         realizedPnl: persisted.realizedPnl,
         unrealizedPnl: calcUnrealizedPnl(
           {
-            yesBalance: market.yesBalance,
-            noBalance: market.noBalance,
+            yesBalance: persisted.yesBalance,
+            noBalance: persisted.noBalance,
             avgYesCost: persisted.avgYesCost,
             avgNoCost: persisted.avgNoCost,
           },
@@ -199,6 +205,8 @@ export async function reconcile(
           tripped: persisted.tripped,
           hardTripped: persisted.hardTripped,
           realizedPnl: persisted.realizedPnl,
+          yesBalance: persisted.yesBalance,
+          noBalance: persisted.noBalance,
         },
         "Restored runtime state from DB",
       );

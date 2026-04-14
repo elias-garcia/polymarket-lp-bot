@@ -180,7 +180,7 @@ async function main(): Promise<void> {
       log: log.child("reward-scanner"),
     }),
     createEventScheduleEngine({ bus, store, log: log.child("event-schedule") }),
-    createLpSpreadEngine({ bus, store, log: log.child("lp-spread") }),
+    createLpSpreadEngine({ bus, store, getBook: (id) => dryRunDataFeedEngine.getBook(id), log: log.child("lp-spread") }),
     createOrderManagerEngine({
       bus,
       store,

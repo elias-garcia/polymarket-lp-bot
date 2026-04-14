@@ -53,6 +53,32 @@ export type LpConfig = {
    * Suggested: 100.
    */
   depthShieldMinUsdc: number;
+  /**
+   * Maximum acceptable slippage for the dump FAK order, expressed as a fraction
+   * of the original fill price (0–1).
+   *
+   * When a BUY LP order is filled, the bot immediately places an aggressive FAK
+   * SELL to exit the position. The dump signs at the worst (deepest) bid in the
+   * book to sweep all available liquidity. However, in thin markets the worst bid
+   * can be catastrophically below the actual market price — e.g. a lone 10¢ stub
+   * in a 52¢ market — causing a massive instant loss.
+   *
+   * This guard aborts the dump and falls back to ASK-only quoting when the best
+   * available bid is more than `maxDumpSlippage` below the fill price:
+   *
+   *   minAcceptablePrice = fillPrice × (1 − maxDumpSlippage)
+   *   if bestBid < minAcceptablePrice → emit dump-failed → ASK-only mode
+   *
+   * ASK-only quoting then posts the YES inventory at the current ask, unwinding
+   * the position gradually at a sane price rather than in a single catastrophic trade.
+   *
+   * Example: fillPrice = 0.52, maxDumpSlippage = 0.25
+   *   → minAcceptablePrice = 0.39
+   *   → a 0.10 best bid aborts the dump; a 0.40 best bid proceeds
+   *
+   * Suggested: 0.25 (25% max slippage from fill price).
+   */
+  maxDumpSlippage: number;
 };
 
 // ─── Order Sizing ────────────────────────────────────────────────────
@@ -287,6 +313,12 @@ type LpMarketConfigBase = {
    * Balances reward efficiency, our actual share of the pool, and fill risk.
    */
   compositeScore: number;
+  /**
+   * Depth shield threshold in USDC — max(volume24h × depthShieldMultiplier, depthShieldMinUsdc).
+   * Stored alongside the config so the dashboard can display the correct value without
+   * needing to know the bot's depthShieldMultiplier/depthShieldMinUsdc config.
+   */
+  shieldUsdc: number;
 };
 
 export type BinaryLpMarketConfig = LpMarketConfigBase & { negRisk: false };

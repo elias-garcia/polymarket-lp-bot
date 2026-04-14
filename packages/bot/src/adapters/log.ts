@@ -1,7 +1,15 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import pino from "pino";
 import type { TransportTargetOptions } from "pino";
 import type { LogAdapter, LogContext } from "../domain/log";
 import type { LogLevel, NodeEnv } from "../domain/env";
+
+// Absolute path to logs.ndjson — always in packages/bot/ regardless of the
+// working directory the process was started from.
+// __dirname equivalent: packages/bot/src/adapters/
+// ../.. → packages/bot/
+const LOG_FILE = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..", "logs.ndjson");
 
 // ─── Dependencies ─────────────────────────────────────────────────
 
@@ -31,7 +39,7 @@ export const createLogAdapter = ({ level, nodeEnv }: LogAdapterDeps): LogAdapter
     //   jq 'select(.level >= 40)' logs.ndjson   # warn+
     const targets: TransportTargetOptions[] = [
       { target: "pino/file", level, options: { destination: 1 } },
-      { target: "pino/file", level, options: { destination: "logs.ndjson", append: false } },
+      { target: "pino/file", level, options: { destination: LOG_FILE, append: false } },
     ];
     return wrapPino(pino({ level, transport: { targets } }));
   }

@@ -308,25 +308,55 @@ describe("shieldedBidPrice", () => {
     expect(result).toBe(0.19); // Steps back one level to where the whale is
   });
 
+  // ── Guard 1: uninitialized book ────────────────────────────────────────
+  // Regression: bestBid=0 / bestAsk=0 is the default runtime state before the
+  // WebSocket delivers a book snapshot. This must NOT be treated as an inverted
+  // book (0 >= 0 = true) — doing so permanently blocks order placement for any
+  // market whose subscription stalls or whose bot restarted without fresh data.
+  // Expected: returns spreadBidPrice (fall through, PostOnly protects crossing).
+
+  it("returns spreadBidPrice when both bestBid and bestAsk are 0 (no snapshot yet)", () => {
+    const lookup = lookupFromMap(bidMap([]), tick);
+    // Both sides zero — default uninitialized state after bot restart
+    expect(shieldedBidPrice(0.62, 0, 0, tick, rewardsMax, 1000, lookup)).toBe(0.62);
+  });
+
+  it("returns spreadBidPrice when bestBid is 0 but bestAsk is valid", () => {
+    const lookup = lookupFromMap(bidMap([]), tick);
+    expect(shieldedBidPrice(0.62, 0, 0.65, tick, rewardsMax, 1000, lookup)).toBe(0.62);
+  });
+
+  it("returns spreadBidPrice when bestAsk is 0 but bestBid is valid", () => {
+    const lookup = lookupFromMap(bidMap([[0.62, 5000]]), tick);
+    expect(shieldedBidPrice(0.62, 0.62, 0, tick, rewardsMax, 1000, lookup)).toBe(0.62);
+  });
+
+  it("returns spreadBidPrice when book uninitialized and shield is disabled", () => {
+    // shieldUsdc=0 path must also skip the inversion guard for uninitialized books
+    const lookup = lookupFromMap(bidMap([]), tick);
+    expect(shieldedBidPrice(0.50, 0, 0, tick, rewardsMax, 0, lookup)).toBe(0.50);
+  });
+
+  // ── Guard 2: genuinely inverted book ───────────────────────────────────
   // Regression: inverted book (bestBid >= bestAsk) must return null so the
   // caller never places a BUY that would cross the spread as a taker.
   // Observed in production: a large taker swept the ask side, momentarily
   // leaving bestBid=0.57 > bestAsk=0.54 in the bot's stale book snapshot.
   // The bot placed a BUY at 0.57, which immediately filled as a taker fill
   // instead of resting as a maker — causing an unrecognised fill.
-  it("returns null when book is inverted (bestBid >= bestAsk)", () => {
+
+  it("returns null when book is inverted (bestBid > bestAsk, both valid)", () => {
     const lookup = lookupFromMap(bidMap([[0.57, 6249]]), tick);
-    // bestBid 0.57 >= bestAsk 0.54 → inverted
     expect(shieldedBidPrice(0.57, 0.57, 0.54, tick, rewardsMax, 1000, lookup)).toBeNull();
   });
 
-  it("returns null when bestBid equals bestAsk (locked market)", () => {
+  it("returns null when bestBid equals bestAsk (locked market, both valid)", () => {
     const lookup = lookupFromMap(bidMap([[0.50, 5000]]), tick);
     expect(shieldedBidPrice(0.50, 0.50, 0.50, tick, rewardsMax, 1000, lookup)).toBeNull();
   });
 
-  it("returns null when shield disabled but book is inverted", () => {
-    // shieldUsdc=0 path still guards against crossing
+  it("returns null when shield disabled but book is genuinely inverted", () => {
+    // shieldUsdc=0 path still guards against crossing when data is valid
     const lookup = lookupFromMap(bidMap([]), tick);
     expect(shieldedBidPrice(0.57, 0.57, 0.54, tick, rewardsMax, 0, lookup)).toBeNull();
   });

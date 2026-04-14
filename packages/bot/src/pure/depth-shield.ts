@@ -186,11 +186,16 @@ export function shieldedBidPrice(
   shieldUsdc: number,
   lookup: DepthLookup,
 ): number | null {
-  // Inverted book: best bid has crossed above best ask (stale snapshot or a
-  // large taker just swept through). Any BUY we place at bestBid would
-  // immediately cross the spread and fill as a taker rather than rest as a
-  // maker. Return null so the caller skips this tick — even when the shield
-  // is disabled.
+  // Guard 1 — uninitialized book: the WebSocket snapshot hasn't arrived yet.
+  // bestBid=0 or bestAsk=0 is the default state before any data is received.
+  // Skip the inversion check entirely and return the last computed spread price;
+  // PostOnly guarantees we cannot accidentally fill as a taker even if stale.
+  if (bestBid <= 0 || bestAsk <= 0) return spreadBidPrice;
+
+  // Guard 2 — inverted book: bestBid has crossed above bestAsk (stale snapshot
+  // or a large taker just swept through). Any BUY at bestBid would immediately
+  // cross the spread and fill as a taker rather than rest as a maker.
+  // Return null so the caller skips this tick — even when the shield is disabled.
   if (bestBid >= bestAsk) return null;
 
   if (shieldUsdc <= 0) return spreadBidPrice;

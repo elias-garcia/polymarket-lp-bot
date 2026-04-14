@@ -1,1 +1,0 @@
-ALTER TABLE "wallet_credentials" ADD COLUMN "proxy_address" text;

@@ -66,6 +66,7 @@ const OUTCOME_STYLES: Record<string, OutcomeStyle> = {
   skipped_insufficient_bid_depth:  { label: "Low Bid Depth",  variant: "outline",  className: "text-orange-600 border-orange-400" },
   skipped_midpoint_out_of_range:   { label: "Mid Out of Range", variant: "outline", className: "text-slate-500 border-slate-400" },
   skipped_high_maker_fee:          { label: "High Maker Fee",   variant: "outline", className: "text-rose-600 border-rose-400" },
+  skipped_thin_dump_book:          { label: "Thin Dump Book",   variant: "outline", className: "text-orange-600 border-orange-400" },
 };
 
 function getOutcomeStyle(outcome: string): OutcomeStyle {

@@ -5,11 +5,13 @@ import type {
   LpSpreadCalculatedEvent,
   LpDumpCompletedEvent,
   MarketPhaseChangedEvent,
+  MarketsRefreshedEvent,
 } from "../domain/events";
 import type { MarketId } from "../domain/market";
 import type { StateStore } from "../core/state";
 import type { LogAdapter } from "../domain/log";
 import type { Engine } from "./index";
+import type { BookSide } from "./data-feed-engine";
 import { isMidpointSafeToQuote } from "../pure/lp-spread";
 
 /**
@@ -32,21 +34,45 @@ import { isMidpointSafeToQuote } from "../pure/lp-spread";
  *   - Initial placement (no orders yet)
  *   - Best bid/ask changed (book moved, our orders are stale)
  *   - Dump completed (orders were cancelled, need fresh ones)
+ *
+ * Depth erosion (external orders at our BUY tick consumed by a taker):
+ *   Handled by the existing tick:spread → onTickReconcile path in the order
+ *   manager. Every tick, buildDesiredOrders re-reads the live book, strips
+ *   our own order from the bid depth, and re-runs the shield walk. If
+ *   external depth has dropped below the threshold, the BUY is cancelled
+ *   and re-placed at a safer price on the next tick once depth replenishes.
+ *   No separate event chain is needed.
  */
 
 export type LpSpreadEngineDeps = {
   bus: EventEmitter<BotEvents>;
   store: StateStore;
+  /** Live order book accessor from the data-feed engine. */
+  getBook: (marketId: MarketId) => BookSide | undefined;
   log: LogAdapter;
 };
 
 export function createLpSpreadEngine({
   bus,
   store,
+  getBook,
   log,
 }: LpSpreadEngineDeps): Engine {
   // Track last emitted spread per market to avoid redundant re-posts
   const lastEmitted = new Map<MarketId, LpSpreadCalculatedEvent>();
+
+  // ─── Startup gate ─────────────────────────────────────────────────
+  //
+  // At boot we restore marketConfigs from the DB. Those markets may no longer
+  // be eligible (rewards ended, score dropped, market resolved). The reward
+  // scanner runs its first scan in onReady() and emits `markets:refreshed`
+  // with the authoritative active set; we MUST NOT emit any spread events —
+  // and therefore must not place any orders — until that first scan has
+  // completed and removed any stale markets from the active set.
+  //
+  // Once `markets:refreshed` fires for the first time we flip this flag and
+  // run the startup sweep over the now-validated market set.
+  let warmedUp = false;
 
   // ─── Core Calculation ─────────────────────────────────────────────
 
@@ -59,6 +85,17 @@ export function createLpSpreadEngine({
     const marketConfig = state.marketConfigs[marketId];
 
     if (market === undefined || marketConfig === undefined) return;
+
+    // Startup gate: don't emit until the reward scanner's first run has
+    // validated the market set. See `warmedUp` declaration above.
+    if (!warmedUp) {
+      log.debug(
+        { marketId },
+        "Spread engine not yet warmed up (waiting for first reward scan) — skipping",
+      );
+      return;
+    }
+
     if (market.midpoint === 0) return;
     if (market.circuitBreaker.tripped) return;
     if (market.phase !== "ACTIVE") return;
@@ -72,9 +109,23 @@ export function createLpSpreadEngine({
       return;
     }
 
-    // Need best bid/ask from the book to anchor our orders
-    if (market.bestBid <= 0 || market.bestAsk <= 0) {
-      log.debug({ marketId }, "No best bid/ask yet — waiting for book data");
+    // Read bestBid/bestAsk from the LIVE order book — never from state.
+    //
+    // state.bestBid/bestAsk are snapshots that can lag behind the actual book
+    // (the Varillas/Mena incident was caused by exactly this). The live book is
+    // updated in-place by every WS message in the data-feed engine and is the
+    // only authoritative source for pricing decisions. If the book isn't yet
+    // available for this market (fresh subscription, reconnect window), we
+    // skip — quoting on stale data is worse than not quoting.
+    const book = getBook(marketId);
+    if (book === undefined || book.bids.size === 0 || book.asks.size === 0) {
+      log.debug({ marketId }, "Live book not yet available — waiting for book data");
+      return;
+    }
+    const liveBestBid = Math.max(...book.bids.keys());
+    const liveBestAsk = Math.min(...book.asks.keys());
+    if (liveBestBid <= 0 || liveBestAsk <= 0) {
+      log.debug({ marketId, liveBestBid, liveBestAsk }, "Invalid live best bid/ask — waiting");
       return;
     }
 
@@ -88,8 +139,8 @@ export function createLpSpreadEngine({
     if (trigger === null && hasOrders) {
       const existingBid = activeOrderList.find((o) => o.side === "BUY");
       const existingAsk = activeOrderList.find((o) => o.side === "SELL");
-      const expectedBid = computeBidPrice(market.bestBid, market.tickSize);
-      const expectedAsk = computeAskPrice(market.bestAsk, market.tickSize);
+      const expectedBid = computeBidPrice(liveBestBid, market.tickSize);
+      const expectedAsk = computeAskPrice(liveBestAsk, market.tickSize);
 
       if (
         existingBid !== undefined && existingBid.price === expectedBid &&
@@ -103,11 +154,11 @@ export function createLpSpreadEngine({
 
     const effectiveTrigger = trigger ?? "drift";
 
-    // Quote AT the best bid/ask. The depth-shield walk in order-manager-engine
+    // Quote AT the live best bid/ask. The depth-shield walk in order-manager-engine
     // steps us back only as far as needed to have enough USDC queued ahead.
     const tick = market.tickSize;
-    const bidPrice = computeBidPrice(market.bestBid, tick);
-    const askPrice = computeAskPrice(market.bestAsk, tick);
+    const bidPrice = computeBidPrice(liveBestBid, tick);
+    const askPrice = computeAskPrice(liveBestAsk, tick);
 
     const totalSpread = askPrice - bidPrice;
     const spreadRatio = marketConfig.rewardsMaxSpread > 0
@@ -133,7 +184,7 @@ export function createLpSpreadEngine({
     // and exposes us to fill risk for no reward. Log and skip.
     if (spreadRatio >= 1.0) {
       log.info(
-        { marketId, spreadRatio: spreadRatio.toFixed(3), bestBid: market.bestBid, bestAsk: market.bestAsk },
+        { marketId, spreadRatio: spreadRatio.toFixed(3), liveBestBid, liveBestAsk },
         "Book too wide (s/v ≥ 1.0, score = 0) — suppressing orders",
       );
       return;
@@ -167,8 +218,8 @@ export function createLpSpreadEngine({
         marketId,
         bid: bidPrice.toFixed(4),
         ask: askPrice.toFixed(4),
-        bestBid: market.bestBid.toFixed(4),
-        bestAsk: market.bestAsk.toFixed(4),
+        bestBid: liveBestBid.toFixed(4),
+        bestAsk: liveBestAsk.toFixed(4),
         totalSpread: totalSpread.toFixed(4),
         spreadRatio: spreadRatio.toFixed(3),
         trigger: effectiveTrigger,
@@ -232,12 +283,45 @@ export function createLpSpreadEngine({
     }
   }
 
+  /**
+   * First `markets:refreshed` event flips the warmup gate and triggers a
+   * sweep over the (now-validated) ACTIVE market set. Subsequent refreshes
+   * are no-ops here — newly added markets pick up spread events through the
+   * normal `midpoint:updated` and `market:phase-changed` paths.
+   */
+  function onMarketsRefreshed(_event: MarketsRefreshedEvent): void {
+    if (warmedUp) return;
+    warmedUp = true;
+    log.info({}, "Spread engine warmed up — first reward scan complete, running startup sweep");
+    runStartupSweep();
+  }
+
+  function runStartupSweep(): void {
+    const state = store.getState();
+    let sweptCount = 0;
+    for (const marketId of Object.keys(state.marketConfigs)) {
+      const market = state.markets[marketId];
+      if (
+        market !== undefined &&
+        market.phase === "ACTIVE" &&
+        market.midpoint > 0
+      ) {
+        calculateForMarket(marketId, "initial");
+        sweptCount++;
+      }
+    }
+    if (sweptCount > 0) {
+      log.info({ sweptCount }, "Startup sweep: calculated initial spreads for already-active markets");
+    }
+  }
+
   return {
     start(): Promise<void> {
       bus.on("midpoint:updated", onMidpointUpdated);
       bus.on("lp:dump-completed", onDumpCompleted);
       bus.on("market:phase-changed", onPhaseChanged);
-      log.info({}, "LP Spread engine started (book-anchored mode)");
+      bus.on("markets:refreshed", onMarketsRefreshed);
+      log.info({}, "LP Spread engine started (book-anchored mode) — gated until first reward scan");
       return Promise.resolve();
     },
 
@@ -252,32 +336,19 @@ export function createLpSpreadEngine({
      * happens to move for those markets.
      */
     onReady(): void {
-      const state = store.getState();
-      let sweptCount = 0;
-      for (const marketId of Object.keys(state.marketConfigs)) {
-        const market = state.markets[marketId];
-        if (
-          market !== undefined &&
-          market.phase === "ACTIVE" &&
-          market.midpoint > 0
-        ) {
-          calculateForMarket(marketId, "initial");
-          sweptCount++;
-        }
-      }
-      if (sweptCount > 0) {
-        log.info(
-          { sweptCount },
-          "Startup sweep: calculated initial spreads for already-active markets",
-        );
-      }
+      // No-op until `markets:refreshed` arrives. The startup sweep is run by
+      // onMarketsRefreshed() once the first reward scan validates the active
+      // market set — running it earlier risks placing orders on stale markets
+      // that the scanner is about to remove.
     },
 
     stop(): Promise<void> {
       bus.removeListener("midpoint:updated", onMidpointUpdated);
       bus.removeListener("lp:dump-completed", onDumpCompleted);
       bus.removeListener("market:phase-changed", onPhaseChanged);
+      bus.removeListener("markets:refreshed", onMarketsRefreshed);
       lastEmitted.clear();
+      warmedUp = false;
       log.info({}, "LP Spread engine stopped");
       return Promise.resolve();
     },

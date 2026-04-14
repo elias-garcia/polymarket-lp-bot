@@ -1,0 +1,239 @@
+/**
+ * Pure helpers for dump order price selection.
+ *
+ * Kept separate from the I/O-heavy fill-handler-engine so it can be unit-tested
+ * in isolation without mocking the bus, adapters, or state store.
+ *
+ * ── Context ─────────────────────────────────────────────────────────────────
+ *
+ * The LP bot exclusively places BUY (maker) orders. When a BUY fill is detected,
+ * the dump is always a SELL FAK against the bid side of the book.
+ *
+ * ── Orderbook direction convention ──────────────────────────────────────────
+ *
+ * getOrderbook() returns bids sorted highest → lowest:
+ *   bids[0]    = highest bid = best price for our SELL dump (most USDC received)
+ *   bids[last] = lowest bid  = worst price (deepest stub)
+ *
+ * ── Price selection logic ────────────────────────────────────────────────────
+ *
+ *   minAcceptable = fillPrice × (1 − maxSlippage)
+ *
+ *   Guard:  if bids[0] < minAcceptable → abort (book too thin/hostile)
+ *           emit dump-failed → ASK-only quoting unwinds at a sane price
+ *
+ *   dumpPrice = Math.max(bids[last].price, minAcceptable)
+ *               ^ sweeps the book from bestBid down to the floor,
+ *                 without signing below the slippage limit so deep
+ *                 stub bids (e.g. a lone 10¢ bid in a 52¢ market) are excluded
+ */
+
+export type OrderbookLevel = Readonly<{ price: number; size: number }>;
+
+/** Result of selectDumpPrice — either proceed with a computed price or abort. */
+export type DumpPriceDecision =
+  | {
+      proceed: true;
+      /** Price to sign the FAK SELL order at. */
+      dumpPrice: number;
+      /** Best available bid (bids[0] = highest bid). */
+      bestPrice: number;
+      /** Worst available bid (bids[last] = lowest bid). */
+      worstPrice: number;
+    }
+  | {
+      proceed: false;
+      /** Why the dump was rejected. */
+      reason: "empty_book" | "slippage_exceeded";
+      /** Best available bid at decision time (undefined when book is empty). */
+      bestPrice: number | undefined;
+    };
+
+/**
+ * Remove the bot's own resting BUY order from a bid snapshot before running
+ * the dump-liquidity check.
+ *
+ * When a BUY fill occurs, the bot's resting order is consumed — it cannot be
+ * dumped into. If the book is passed raw (including our order), the dump check
+ * would count our own liquidity as available post-fill depth, which is wrong.
+ *
+ * Algorithm:
+ *  1. Find the price level that matches our order price.
+ *  2. Subtract our remaining size from that level's size.
+ *  3. Drop the level if its remaining size ≤ 0 (we were the sole maker).
+ *  4. All other levels are returned unchanged.
+ *
+ * @param bids           - Raw bid-side levels from getOrderbook() (highest → lowest).
+ * @param botOrderPrice  - Price of the bot's resting BUY order.
+ * @param botOrderSize   - Remaining (unfilled) size of the bot's BUY order.
+ *
+ * @returns Adjusted bid array with the bot's contribution removed.
+ */
+export function stripBotBuyOrder(
+  bids: ReadonlyArray<OrderbookLevel>,
+  botOrderPrice: number,
+  botOrderSize: number,
+): ReadonlyArray<OrderbookLevel> {
+  return bids
+    .map((b) =>
+      b.price === botOrderPrice
+        ? { price: b.price, size: b.size - botOrderSize }
+        : b,
+    )
+    .filter((b) => b.size > 0);
+}
+
+/**
+ * Pre-entry dump liquidity check — run at market selection time.
+ *
+ * When a BUY LP order is filled, the bot immediately places a FAK SELL to exit.
+ * That dump needs BID liquidity at a price close to the fill price. In thin markets
+ * the best bid is the ONLY meaningful bid — once it is consumed by the fill, the
+ * next level may be a stub at 10¢ in a 52¢ market, causing `selectDumpPrice` to
+ * abort the dump and fall back to ASK-only quoting.
+ *
+ * This function enforces two independent guards:
+ *
+ *   PRICE guard (always active):
+ *   - Simulated fill price ≈ bestBid (conservative upper bound)
+ *   - minDumpPrice = bestBid × (1 − maxDumpSlippage)
+ *   - Pass: there is at least one bid level strictly below bestBid at ≥ minDumpPrice
+ *   - Fail: only the best bid level exists, OR the next level is below minDumpPrice
+ *
+ *   SIZE guard (active when minRequiredSize is provided):
+ *   - Sums the total token depth of all bid levels with price ≥ minDumpPrice.
+ *   - Pass: total available size ≥ minRequiredSize.
+ *   - Fail: insufficient depth to absorb the expected fill.
+ *
+ * The size guard prevents a subtle false-positive: a market can pass the price
+ * check (next bid level is within slippage tolerance) yet have only a few tokens
+ * at that level — far too little to absorb a full position dump. Without this
+ * check the bot enters the market, gets filled, and finds the FAK can only
+ * partially fill, leaving it holding stranded inventory.
+ *
+ * Example (Alycia Parks bug):
+ *   Bot order: 3,300 tokens @ 61¢. After stripping:
+ *     61¢ → 2,100 other tokens, 60¢ → 100 tokens
+ *   minDumpPrice = 61 × 0.975 = 59.475¢.
+ *   Price check: 60¢ ≥ 59.475¢ → PASS (old behaviour — false positive).
+ *   Size check:  2,100 + 100 = 2,200 < 3,300 → FAIL (correct rejection).
+ *
+ * @param bids             - Bid-side levels from getOrderbook(): highest → lowest.
+ *                           Must already have the bot's own order stripped via
+ *                           stripBotBuyOrder() before calling this function.
+ * @param maxDumpSlippage  - Same value used by selectDumpPrice (0–1).
+ * @param minRequiredSize  - Minimum token depth needed above the floor. Pass the
+ *                           bot's order size (or estimated fill size). Omit / pass
+ *                           undefined to skip the size guard.
+ *
+ * @returns true if both guards pass; false if either rejects.
+ */
+export function hasSufficientDumpLiquidity(
+  bids: ReadonlyArray<OrderbookLevel>,
+  maxDumpSlippage: number,
+  minRequiredSize?: number,
+): boolean {
+  if (bids.length === 0) return false;
+
+  const bestBid = bids[0]!.price;
+  const minDumpPrice = bestBid * (1 - maxDumpSlippage);
+
+  // ── Price guard ──────────────────────────────────────────────────────────
+  // Find the first bid level that is strictly below the best bid.
+  // After the fill, the best-bid level is consumed by the taker. The dump FAK
+  // will see only levels strictly below. Many stacked orders at the same price
+  // are all consumed together, so we skip them with the strict-less-than check.
+  const nextLevel = bids.find((b) => b.price < bestBid);
+
+  if (nextLevel === undefined) {
+    // Only one price level in the entire book — the dump would find no bids.
+    return false;
+  }
+
+  if (nextLevel.price < minDumpPrice) {
+    return false;
+  }
+
+  // ── Size guard ───────────────────────────────────────────────────────────
+  // Sum all bid depth at prices ≥ minDumpPrice. This is the total size the
+  // FAK SELL can absorb. If it is less than the expected fill size the dump
+  // will only partially fill and leave stranded inventory.
+  //
+  // Note: this intentionally includes the bestBid level itself. Even if the
+  // fill consumes some orders at that level, other makers at the same price
+  // may remain, and they are valid dump targets.
+  if (minRequiredSize !== undefined && minRequiredSize > 0) {
+    const availableSize = bids
+      .filter((b) => b.price >= minDumpPrice)
+      .reduce((sum, b) => sum + b.size, 0);
+
+    if (availableSize < minRequiredSize) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+/**
+ * Round a raw dump price UP to the nearest cent (2 decimal places).
+ *
+ * The exchange enforces strict amount precision for FAK orders:
+ *   - SELL maker_amount (YES tokens)   : max 2 decimal places
+ *   - SELL taker_amount (USDC received): max 4 decimal places
+ *
+ * `taker_amount = size × price`. With `size` at most 2dp, price must be at most
+ * 2dp to guarantee `taker_amount ≤ 4dp`. Otherwise a price like 0.3997 with
+ * size 7.68 gives taker_amount = 3.069696 (6dp) and the order is rejected.
+ *
+ * Ceiling (not floor) is used so the price stays at or above the raw value,
+ * which means we stay at or above the slippage floor — never accidentally
+ * signing at a price we explicitly rejected as too cheap.
+ *
+ * Examples:
+ *   0.3997  → 0.40  (floating-point artifact of fillPrice × (1 − slippage))
+ *   0.40    → 0.40  (already a whole cent — no change)
+ *   0.3900  → 0.39  (already a whole cent — no change)
+ */
+export function ceilToCent(price: number): number {
+  return Math.ceil(price * 100) / 100;
+}
+
+/**
+ * Decide the price for a dump FAK SELL order given the live bid book and fill context.
+ *
+ * @param bids         - Bid-side orderbook levels as returned by getOrderbook():
+ *                       sorted highest → lowest. bids[0] = highest bid (best for our SELL).
+ * @param fillPrice    - Price at which our BUY LP maker order was originally filled.
+ * @param maxSlippage  - Maximum acceptable loss as a fraction of fillPrice (0–1).
+ *                       Example: 0.25 = accept bids down to fillPrice × 0.75.
+ *
+ * @returns DumpPriceDecision — either { proceed: true, dumpPrice } or { proceed: false, reason }
+ */
+export function selectDumpPrice(
+  bids: ReadonlyArray<OrderbookLevel>,
+  fillPrice: number,
+  maxSlippage: number,
+): DumpPriceDecision {
+  if (bids.length === 0) {
+    return { proceed: false, reason: "empty_book", bestPrice: undefined };
+  }
+
+  // bids[0] = highest bid (best we can receive per token sold)
+  // bids[last] = lowest bid (worst/deepest — the stub we want to avoid)
+  const bestPrice = bids[0]!.price;
+  const worstPrice = bids[bids.length - 1]!.price;
+
+  // Guard: if even the best available bid is below our slippage floor, the book
+  // is too thin or hostile to dump into safely. Fall back to ASK-only quoting.
+  const minAcceptable = fillPrice * (1 - maxSlippage);
+  if (bestPrice < minAcceptable) {
+    return { proceed: false, reason: "slippage_exceeded", bestPrice };
+  }
+
+  // Sign the FAK at the deeper of: worst available bid or the floor.
+  // This sweeps the book from bestPrice down to dumpPrice without ever
+  // signing below minAcceptable — stubs below the floor are not matched.
+  const dumpPrice = Math.max(worstPrice, minAcceptable);
+  return { proceed: true, dumpPrice, bestPrice, worstPrice };
+}

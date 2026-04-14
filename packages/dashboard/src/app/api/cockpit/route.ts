@@ -13,7 +13,7 @@ import {
   lpDumpCompletedEvents,
   scannerCandidates,
 } from "@polymarket/shared/schema";
-import { desc, eq, not, gte, sql } from "drizzle-orm";
+import { and, desc, eq, not, gte, sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
 
 /**
@@ -488,17 +488,6 @@ async function fetchMarketTrades(conditionId: string): Promise<MarketTrade[]> {
 
 // ─── Depth shield ─────────────────────────────────────────────────
 
-/**
- * Compute the depth shield threshold in USDC.
- * Mirrors the bot's computeShieldThreshold helper exactly so the
- * dashboard stays in sync without needing to import bot code.
- */
-function computeShieldUsdc(volume24h: number): number {
-  const multiplier = parseFloat(process.env["DEPTH_SHIELD_MULTIPLIER"] ?? "0.50");
-  const minUsdc = parseFloat(process.env["DEPTH_SHIELD_MIN_USDC"] ?? "400");
-  return Math.max(volume24h * multiplier, minUsdc);
-}
-
 // ─── Real-time reward share ────────────────────────────────────────
 
 /**
@@ -621,6 +610,7 @@ export async function GET(): Promise<Response> {
     // ── DB queries ────────────────────────────────────────────────
     const [
       configs,
+      recentFillTrippedRows,
       states,
       latestResets,
       recentSpreads,
@@ -634,8 +624,30 @@ export async function GET(): Promise<Response> {
       db
         .select()
         .from(marketConfigs)
-        .where(not(eq(marketConfigs.status, "DISABLED")))
+        .where(
+          and(
+            not(eq(marketConfigs.status, "DISABLED")),
+            not(eq(marketConfigs.status, "FILL_TRIPPED")),
+          ),
+        )
         .orderBy(desc(marketConfigs.rewardScore)),
+
+      // Separate query for fill-tripped markets — only those tripped in the
+      // last 24h so the banner auto-dismisses after the session is stale.
+      db
+        .select({
+          marketId: marketConfigs.marketId,
+          title: marketConfigs.title,
+          trippedAt: marketConfigs.updatedAt,
+        })
+        .from(marketConfigs)
+        .where(
+          and(
+            eq(marketConfigs.status, "FILL_TRIPPED"),
+            gte(marketConfigs.updatedAt, new Date(Date.now() - 24 * 60 * 60 * 1000)),
+          ),
+        )
+        .orderBy(desc(marketConfigs.updatedAt)),
 
       db.select().from(marketRuntimeState),
 
@@ -680,10 +692,11 @@ export async function GET(): Promise<Response> {
         SELECT COALESCE(SUM(spread_cost::numeric), 0) AS total FROM lp_dump_completed_events
       `),
 
-      // Latest volume24h, fillRisk, recentFillRisk, and marketShareFactor per market (most recent scan wins).
-      db.execute<{ market_id: string; volume_24h: string; fill_risk: string; recent_fill_risk: string; market_share_factor: string }>(sql`
+      // Latest volume24h, fillRisk, recentFillRisk, marketShareFactor, and shieldUsdc per market (most recent scan wins).
+      db.execute<{ market_id: string; volume_24h: string; fill_risk: string; recent_fill_risk: string; market_share_factor: string; shield_usdc: string }>(sql`
         SELECT DISTINCT ON (market_id) market_id, volume_24h, fill_risk, recent_fill_risk,
-               COALESCE(market_share_factor, 0) AS market_share_factor
+               COALESCE(market_share_factor, 0) AS market_share_factor,
+               COALESCE(shield_usdc, 0) AS shield_usdc
         FROM scanner_candidates
         ORDER BY market_id, scanned_at DESC
       `),
@@ -724,6 +737,9 @@ export async function GET(): Promise<Response> {
     const fillRiskMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.fill_risk)]));
     const recentFillRiskMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.recent_fill_risk)]));
     const marketShareFactorMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.market_share_factor)]));
+    // shieldUsdc is written by the bot using its actual depthShieldMultiplier/depthShieldMinUsdc config.
+    // Reading it from DB avoids the dashboard having to replicate the formula with potentially wrong defaults.
+    const shieldUsdcMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.shield_usdc)]));
 
     const walletEarningsMap = new Map(walletEarnings.map((e) => [e.conditionId, e]));
 
@@ -802,7 +818,7 @@ export async function GET(): Promise<Response> {
       const fillRisk = fillRiskMap.get(c.marketId) ?? 0;
       const recentFillRisk = recentFillRiskMap.get(c.marketId) ?? 0;
       const scannerShareFactor = marketShareFactorMap.get(c.marketId) ?? 0;
-      const shieldUsdc = computeShieldUsdc(volume24h);
+      const shieldUsdc = shieldUsdcMap.get(c.marketId) ?? 0;
 
       // Real-time share: uses actual open orders + live book (both sides).
       // More accurate than the scanner estimate because it knows our exact
@@ -854,6 +870,7 @@ export async function GET(): Promise<Response> {
               netExposure,
               positionUtilPct,
               realizedPnl: Number(s.realizedPnl),
+              unrealizedPnl: Number(s.unrealizedPnl),
               tripped: s.tripped,
               hardTripped: s.hardTripped,
               reason: s.reason,
@@ -896,6 +913,7 @@ export async function GET(): Promise<Response> {
 
     // ── Totals ────────────────────────────────────────────────────
     const totalRealized = states.reduce((sum, s) => sum + Number(s.realizedPnl), 0);
+    const totalUnrealized = states.reduce((sum, s) => sum + Number(s.unrealizedPnl), 0);
     const dailyStartingPnl =
       latestResets[0] !== undefined ? Number(latestResets[0].newStartingPnl) : 0;
     // Use the dedicated totalEarnings endpoint for the hero banner —
@@ -913,6 +931,12 @@ export async function GET(): Promise<Response> {
       timestamp: t.timestamp.toISOString(),
     }));
 
+    const recentFillTrips = recentFillTrippedRows.map((r) => ({
+      marketId: r.marketId,
+      title: r.title,
+      trippedAt: r.trippedAt.toISOString(),
+    }));
+
     const hasLiveData = creds !== null;
 
     return NextResponse.json({
@@ -922,6 +946,8 @@ export async function GET(): Promise<Response> {
       markets,
       totals: {
         totalRealized,
+        totalUnrealized,
+        totalPnl: totalRealized + totalUnrealized,
         dailyPnl: totalRealized - dailyStartingPnl,
         totalEpochRewards,
         totalFills,
@@ -929,6 +955,7 @@ export async function GET(): Promise<Response> {
         activeMarkets: configs.length,
       },
       circuitTrips,
+      recentFillTrips,
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);

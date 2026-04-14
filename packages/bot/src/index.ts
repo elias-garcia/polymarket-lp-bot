@@ -130,6 +130,7 @@ async function main(): Promise<void> {
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
     maxMakerFeeBps: config.rewardScanner.maxMakerFeeBps,
     recentFillRiskWeight: config.rewardScanner.recentFillRiskWeight,
+    maxDumpSlippage: config.lp.maxDumpSlippage,
     log: log.child("rewards"),
   });
 
@@ -274,6 +275,7 @@ async function main(): Promise<void> {
       chainAdapter,
       auth: userWsAuth,
       log: log.child("fill-handler"),
+      maxDumpSlippage: config.lp.maxDumpSlippage,
     }),
     createSnapshotEngine({
       bus,
@@ -304,6 +306,7 @@ async function main(): Promise<void> {
     createLpSpreadEngine({
       bus,
       store,
+      getBook: (marketId) => dataFeedEngine.getBook(marketId),
       log: log.child("lp-spread"),
     }),
     createOrderManagerEngine({

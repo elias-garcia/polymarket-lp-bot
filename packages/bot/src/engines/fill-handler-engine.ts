@@ -12,6 +12,7 @@ import {
   computeSpreadCost,
   dumpSideFor,
 } from "../pure/fill-math";
+import { selectDumpPrice, ceilToCent } from "../pure/dump";
 
 type TradeMessage = Extract<UserMessage, { event_type: "trade" }>;
 type OrderMessage = Extract<UserMessage, { event_type: "order" }>;
@@ -38,6 +39,13 @@ export type FillHandlerEngineDeps = {
   chainAdapter: ChainAdapter;
   auth: WsClobUserAuth;
   log: LogAdapter;
+  /**
+   * Maximum acceptable slippage for the dump FAK, as a fraction of the fill price.
+   * If the best available bid is more than this far below the fill price, the dump
+   * is aborted and lp:dump-failed is emitted so ASK-only quoting handles the position.
+   * Example: 0.25 = abort if best bid < fillPrice × 0.75.
+   */
+  maxDumpSlippage: number;
 };
 
 export function createFillHandlerEngine({
@@ -48,29 +56,17 @@ export function createFillHandlerEngine({
   chainAdapter,
   auth,
   log,
+  maxDumpSlippage,
 }: FillHandlerEngineDeps): Engine {
   /**
-   * Deduplication map: Polymarket sends one WS message per status transition
-   * (MATCHED → MINED → CONFIRMED). We only act on MATCHED — track processed
-   * trade IDs to guard against any duplicate deliveries of that status too.
+   * Deduplication set for WS trade events. Polymarket delivers one message per
+   * status transition (MATCHED → MINED → CONFIRMED) and may also replay MATCHED.
+   * We only act on MATCHED — this set blocks any duplicate delivery.
    *
-   * Stored as Map<tradeId, timestamp> so entries can be TTL-evicted alongside
-   * dumpedOrderIds and placedOrders in evictExpiredEntries().
+   * Cleared on stop(). Size is bounded by the number of trades in all subscribed
+   * markets during a session — small enough to never need active eviction.
    */
-  const processedTradeIds = new Map<string, number>(); // tradeId → timestamp
-
-  /**
-   * Order-level deduplication: once an orderId triggers a dump cycle we
-   * cancel all open orders for that market (including the filled one). Any
-   * subsequent fill event for the same orderId is a WS replay or a race
-   * between partial fills and the cancel. Either way, the position has been
-   * handled — ignore it to prevent cascade dump loops.
-   *
-   * The set is bounded: orders older than DUMP_DEDUP_TTL_MS are evicted so
-   * the set doesn't grow unboundedly across long-running sessions.
-   */
-  const dumpedOrderIds = new Map<string, number>(); // orderId → timestamp
-  const DUMP_DEDUP_TTL_MS = 10 * 60 * 1_000; // 10 min
+  const processedTradeIds = new Set<string>();
 
   /**
    * Independent record of every LP order we placed, keyed by orderId.
@@ -80,9 +76,11 @@ export function createFillHandlerEngine({
    * event arrives. This map lets the fill handler still recognize the order
    * as ours and trigger the dump.
    *
-   * TTL-evicted alongside dumpedOrderIds so it doesn't grow unboundedly.
+   * Never evicted proactively — fills can arrive slightly after the cancel WS
+   * event, so removing on cancel would break the cancel-race protection.
+   * Cleared on stop(). Size is bounded by orders placed per session (small).
    */
-  type PlacedOrder = { side: "BUY" | "SELL"; marketId: string; tokenId: string; ts: number };
+  type PlacedOrder = { side: "BUY" | "SELL"; marketId: string; tokenId: string };
   const placedOrders = new Map<string, PlacedOrder>();
 
   /**
@@ -147,19 +145,6 @@ export function createFillHandlerEngine({
     bus.emit("lp:dump-failed", failedEvent);
   }
 
-  function evictExpiredEntries(): void {
-    const cutoff = Date.now() - DUMP_DEDUP_TTL_MS;
-    for (const [tradeId, ts] of processedTradeIds) {
-      if (ts < cutoff) processedTradeIds.delete(tradeId);
-    }
-    for (const [orderId, ts] of dumpedOrderIds) {
-      if (ts < cutoff) dumpedOrderIds.delete(orderId);
-    }
-    for (const [orderId, entry] of placedOrders) {
-      if (entry.ts < cutoff) placedOrders.delete(orderId);
-    }
-  }
-
   function handleTrade(msg: TradeMessage): void {
     // ── Diagnostic entry log — emitted for every trade event reaching this handler ──
     log.info(
@@ -191,10 +176,7 @@ export function createFillHandlerEngine({
       log.warn({ tradeId: msg.id }, "Duplicate MATCHED trade event — ignoring");
       return;
     }
-    processedTradeIds.set(msg.id, Date.now());
-
-    // Evict old entries periodically (cheap — runs per-fill, set is tiny).
-    evictExpiredEntries();
+    processedTradeIds.add(msg.id);
 
     // Check if this trade is the fill confirmation for one of our pending dump orders.
     // Dump orders are taker orders — their orderId appears in taker_order_id, not maker_orders.
@@ -223,6 +205,59 @@ export function createFillHandlerEngine({
       return;
     }
 
+    // ── Taker-fill detection ──────────────────────────────────────────────────
+    // In negRisk markets, a BUY YES order can be matched against a SELL NO order
+    // on the complementary side — even with post_only=true — because Polymarket's
+    // CLOB does not enforce PostOnly for cross-side negRisk matches. The resulting
+    // trade has the bot's orderId in taker_order_id (not in maker_orders), so the
+    // normal maker-order loop below would miss it entirely, leaving the bot with
+    // untracked inventory and no dump triggered.
+    //
+    // We detect this BEFORE the makerOrders loop and route it through the same
+    // fill-trip-dump path, using msg.price (the taker's YES price) and msg.size
+    // (total tokens acquired) directly — which are correct here since the bot IS
+    // the taker.
+    const takerEntry = placedOrders.get(msg.taker_order_id);
+    if (takerEntry !== undefined && takerEntry.marketId === marketId) {
+      log.warn(
+        {
+          tradeId: msg.id,
+          orderId: msg.taker_order_id,
+          side: takerEntry.side,
+          tradePrice: msg.price,
+          tradeSize: msg.size,
+          marketPhase: market.phase,
+        },
+        "Fill handler: LP order filled as TAKER — PostOnly not enforced (likely negRisk complementary match) — tripping market and dumping",
+      );
+
+      bus.emit("order:filled", {
+        orderId: msg.taker_order_id,
+        marketId,
+        tokenId: marketConfig.yesTokenId,
+        side: takerEntry.side,
+        price: msg.price,
+        filledSize: msg.size,
+        timestamp: new Date(msg.timestamp),
+      });
+
+      if (market.phase !== "FILL_TRIPPED") {
+        bus.emit("market:fill-tripped", { marketId, timestamp: new Date() });
+      }
+
+      const dumpSide = dumpSideFor(takerEntry.side);
+      void executeDump(
+        marketId,
+        dumpSide,
+        msg.size,
+        msg.price,
+        marketConfig.yesTokenId,
+        marketConfig.negRisk,
+        marketConfig.makerFeeRate,
+      );
+      return;
+    }
+
     // maker_orders contains ALL maker orders matched in this trade — including
     // the counterparty's complementary order (e.g. their BUY NO when we BUY YES).
     // We filter below to only act on order IDs we recognise as our own.
@@ -234,16 +269,14 @@ export function createFillHandlerEngine({
 
     // Diagnostic: show full state of lookup tables so we can see why orders
     // might or might not be recognized.
-    const activeOrderIds = Object.keys(market.activeOrders);
-    const placedOrderIds = [...placedOrders.keys()];
     log.info(
       {
         tradeId: msg.id,
         marketId,
+        marketPhase: market.phase,
         makerOrderIds: makerOrders.map((m) => m.order_id),
-        activeOrdersInState: activeOrderIds,
-        placedOrdersTracked: placedOrderIds,
-        dumpedOrderIds: [...dumpedOrderIds.keys()],
+        activeOrdersInState: Object.keys(market.activeOrders),
+        placedOrdersTracked: [...placedOrders.keys()],
       },
       "Fill handler: lookup tables at time of fill",
     );
@@ -283,50 +316,42 @@ export function createFillHandlerEngine({
           makerSide,
           inPlacedOrders: placedOrders.has(orderId),
           inActiveOrders: orderId in market.activeOrders,
-          inDumped: dumpedOrderIds.has(orderId),
+          marketPhase: market.phase,
         },
         "Fill handler: evaluating maker order",
       );
 
-      if (makerSide === undefined && !dumpedOrderIds.has(orderId)) {
-        // Not in placedOrders, not in activeOrders, not a dumped replay → counterparty
+      // makerSide is undefined → not our order (counterparty).
+      if (makerSide === undefined) {
         log.debug({ tradeId: msg.id, orderId }, "Fill handler: maker order not recognized — treating as counterparty");
         continue;
       }
 
-      // Guard: once an orderId has triggered a dump, any subsequent fill event
-      // for it is either a WS replay or a race with the cancel-all that ran
-      // after the first dump. The position has already been handled — skip.
-      if (dumpedOrderIds.has(orderId)) {
+      // market.phase tells us whether this is the first fill or an additional partial.
+      // The first fill sets phase to FILL_TRIPPED (synchronously, via bus.emit below).
+      // Subsequent partial fills from the same sweep arrive with phase already FILL_TRIPPED.
+      if (market.phase === "FILL_TRIPPED") {
         log.warn(
-          { tradeId: msg.id, orderId, filledSize, price },
-          "Fill received for already-dumped order — WS replay or race, ignoring",
+          { tradeId: msg.id, orderId, filledSize, price, side: makerSide },
+          "Fill handler: additional partial fill for already-tripped market — accumulating for dump",
         );
-        continue;
+      } else {
+        log.info(
+          {
+            marketId,
+            tradeId: msg.id,
+            orderId,
+            makerSide,
+            takerSide: msg.side,
+            price,
+            filledSize,
+          },
+          "LP maker order filled — tripping market, initiating dump & discard",
+        );
       }
-
-      // After the two guards above, makerSide is guaranteed to be defined:
-      // guard 1 skips if (undefined && !dumped), guard 2 skips if dumped.
-      const side = makerSide!; // eslint-disable-line @typescript-eslint/no-non-null-assertion
 
       totalFilledSize += filledSize;
       ourFills.push({ price, size: filledSize });
-
-      log.info(
-        {
-          marketId,
-          tradeId: msg.id,
-          orderId,
-          makerSide: side,
-          takerSide: msg.side,
-          price,
-          filledSize,
-        },
-        "LP maker order filled — tripping market, initiating dump & discard",
-      );
-
-      // Mark this order as handled so replays are ignored.
-      dumpedOrderIds.set(orderId, Date.now());
 
       // 1. Emit order:filled so the state store updates balances and P&L.
       //    Use the maker's side (our side) so inventory tracking is correct.
@@ -334,13 +359,13 @@ export function createFillHandlerEngine({
         orderId,
         marketId,
         tokenId: marketConfig.yesTokenId,
-        side,
+        side: makerSide,
         price,
         filledSize,
         timestamp: new Date(msg.timestamp),
       });
 
-      ourFillSide = side;
+      ourFillSide = makerSide;
     }
 
     // If all fills in this trade were replays, nothing left to do.
@@ -373,13 +398,14 @@ export function createFillHandlerEngine({
     );
 
     // 3. Permanently discard this market for the session and cancel all LP orders.
-    //    market:fill-tripped → state phase → FILL_TRIPPED (blocks all future quoting
-    //    via phase gate) + order manager cancels all resting orders + scanner frees
-    //    the slot for a safer replacement.
-    bus.emit("market:fill-tripped", {
-      marketId,
-      timestamp: new Date(),
-    });
+    //    Only emit on the FIRST fill — subsequent partial fills find the market
+    //    already in FILL_TRIPPED phase (set synchronously by the first emit).
+    if (market.phase !== "FILL_TRIPPED") {
+      bus.emit("market:fill-tripped", {
+        marketId,
+        timestamp: new Date(),
+      });
+    }
 
     // 4. Execute the dump as an aggressive FAK at market price
     void executeDump(marketId, dumpSide, totalFilledSize, avgFillPrice, marketConfig.yesTokenId, marketConfig.negRisk, marketConfig.makerFeeRate);
@@ -413,22 +439,90 @@ export function createFillHandlerEngine({
     const BASE_DELAY_MS = 2_000;
     const MAX_DELAY_MS = 6_000;
 
+    // ── Entry log ─────────────────────────────────────────────────────────────
+    // Emitted before any async work so the dump intent is always visible in logs,
+    // even if the subsequent book fetch or sign step fails or hangs.
+    log.info(
+      {
+        marketId,
+        dumpSide,
+        size,
+        fillPrice: fillPrice.toFixed(4),
+        tokenId,
+        maxDumpSlippage,
+        minAcceptablePrice: (fillPrice * (1 - maxDumpSlippage)).toFixed(4),
+      },
+      "Dump: initiated — fetching live orderbook",
+    );
+
     try {
       // Step 1: fetch the live orderbook to get the current market prices.
       const book = await clobAdapter.getOrderbook(tokenId);
 
-      // For a SELL we match against bids (buyers); for a BUY against asks (sellers).
-      // bids are sorted highest→lowest, asks lowest→highest.
-      // The LAST entry is the worst available price — signing there means
-      // "accept every price in the book right now" (true market sweep).
+      // For a SELL dump we match against bids (buyers).
+      // bids are sorted highest→lowest by getOrderbook — bids[0] = best (highest) bid.
       const levels = dumpSide === "SELL" ? book.bids : book.asks;
 
-      if (levels.length === 0) {
-        // No liquidity on the other side — nothing to fill against.
-        log.warn(
-          { marketId, dumpSide, size },
-          "Dump skipped — book is empty on the matching side, no liquidity available",
-        );
+      // ── Orderbook snapshot log ────────────────────────────────────────────
+      // This is the single most useful log for post-incident diagnosis.
+      // Shows exactly what the book looked like when the dump decision was made.
+      const topLevels = levels.slice(0, 5).map((l) => ({
+        price: l.price.toFixed(4),
+        size: l.size.toFixed(2),
+      }));
+      const bestPrice = levels[0]?.price;
+      const worstPrice = levels[levels.length - 1]?.price;
+      const slippagePct =
+        bestPrice !== undefined && fillPrice > 0
+          ? (((fillPrice - bestPrice) / fillPrice) * 100).toFixed(1)
+          : "n/a";
+      log.info(
+        {
+          marketId,
+          dumpSide,
+          bookDepth: levels.length,
+          bestPrice: bestPrice?.toFixed(4),
+          worstPrice: worstPrice?.toFixed(4),
+          fillPrice: fillPrice.toFixed(4),
+          slippageFromFillPct: slippagePct,
+          minAcceptablePrice: (fillPrice * (1 - maxDumpSlippage)).toFixed(4),
+          top5Levels: topLevels,
+        },
+        "Dump: orderbook snapshot",
+      );
+
+      // ── Dump price selection (pure, testable) ─────────────────────────────
+      // selectDumpPrice enforces a slippage floor so we never sign below
+      // fillPrice × (1 − maxDumpSlippage), preventing catastrophic dumps into
+      // deep stub bids (e.g. a lone 10¢ bid in a 52¢ market).
+      const priceDecision = selectDumpPrice(levels, fillPrice, maxDumpSlippage);
+
+      if (!priceDecision.proceed) {
+        if (priceDecision.reason === "empty_book") {
+          log.warn(
+            { marketId, dumpSide, size },
+            "Dump aborted — book is empty on the matching side; ASK-only quoting will unwind the position",
+          );
+        } else {
+          // slippage_exceeded — this is what catches the Shymanovich scenario
+          const actualSlippagePct =
+            priceDecision.bestPrice !== undefined
+              ? (((fillPrice - priceDecision.bestPrice) / fillPrice) * 100).toFixed(1)
+              : "n/a";
+          log.warn(
+            {
+              marketId,
+              dumpSide,
+              size,
+              bestPrice: priceDecision.bestPrice?.toFixed(4),
+              fillPrice: fillPrice.toFixed(4),
+              minAcceptablePrice: (fillPrice * (1 - maxDumpSlippage)).toFixed(4),
+              actualSlippagePct,
+              maxSlippagePct: (maxDumpSlippage * 100).toFixed(0),
+            },
+            "Dump aborted — best available price exceeds slippage limit; ASK-only quoting will unwind the position gradually",
+          );
+        }
         const failedEvent: LpDumpFailedEvent = {
           marketId,
           dumpSide,
@@ -440,17 +534,46 @@ export function createFillHandlerEngine({
         return;
       }
 
-      // Use the worst (deepest) price in the book as the signed floor/ceiling.
-      // This is identical to how Polymarket's own SDK implements createMarketOrder().
-      const worstLevel = levels[levels.length - 1]!;
-      const dumpPrice = worstLevel.price;
+      const { dumpPrice: rawDumpPrice, bestPrice: decidedBestPrice, worstPrice: decidedWorstPrice } = priceDecision;
 
+      // ── Amount precision guard ────────────────────────────────────────────
+      // The exchange enforces: SELL maker_amount (tokens) ≤ 2 decimal places,
+      //                        SELL taker_amount (USDC)   ≤ 4 decimal places.
+      //
+      // taker_amount = size × price.  With size ≤ 2dp and price ≤ 2dp, the
+      // product is at most 4dp.  But selectDumpPrice returns prices like 0.3997
+      // (floating-point artifact of fillPrice × (1 − slippage)), which gives
+      // 7.68 × 0.3997 = 3.069696 — 6dp — and the exchange rejects the order.
+      //
+      // Fix: ceil rawDumpPrice to the nearest cent before signing.
+      // Ceiling (not floor) keeps us at or above the slippage floor, so we
+      // never accidentally sign at a price we rejected as too low.
+      const dumpPrice = ceilToCent(rawDumpPrice);
+
+      // ── Price decision log ────────────────────────────────────────────────
+      // Shows exactly what price was selected and why — useful to distinguish
+      // "swept the full book" (dumpPrice = worstBid) from "floored at slippage
+      // limit" (dumpPrice = minAcceptable > worstBid).
+      const isFlooredAtSlippage = dumpPrice > decidedWorstPrice;
       log.info(
-        { marketId, dumpSide, size, dumpPrice, bookDepth: levels.length },
-        "Dump: fetched live book — placing FAK at worst available price (market order)",
+        {
+          marketId,
+          dumpSide,
+          size,
+          fillPrice: fillPrice.toFixed(4),
+          dumpPrice: dumpPrice.toFixed(4),
+          bestPrice: decidedBestPrice.toFixed(4),
+          worstPrice: decidedWorstPrice.toFixed(4),
+          minAcceptablePrice: (fillPrice * (1 - maxDumpSlippage)).toFixed(4),
+          isFlooredAtSlippage,
+          bookDepth: levels.length,
+        },
+        isFlooredAtSlippage
+          ? "Dump: price floored at slippage limit — deep stub bids below floor will not be swept"
+          : "Dump: price set to worst available bid — sweeping full book depth",
       );
 
-      // Step 2: sign the order once at the live market price.
+      // Step 2: sign the order once at the computed dump price.
       const signedOrder = await chainAdapter.signOrder({
         tokenId,
         side: dumpSide,
@@ -460,6 +583,11 @@ export function createFillHandlerEngine({
         feeRateBps: makerFeeRate,
       });
 
+      log.debug(
+        { marketId, dumpSide, dumpPrice: dumpPrice.toFixed(4), size, tokenId },
+        "Dump: order signed — submitting FAK",
+      );
+
       // Step 3: place the FAK, retrying only on balance-not-settled errors.
       let dumpOrderId: string | undefined;
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
@@ -468,6 +596,11 @@ export function createFillHandlerEngine({
             { tokenId, side: dumpSide, price: dumpPrice, size, signedOrder, orderType: "FAK" },
           ]);
           dumpOrderId = responses[0]?.orderId;
+          const responseStatus = responses[0]?.status;
+          log.info(
+            { marketId, attempt, dumpOrderId, responseStatus },
+            "Dump: FAK placement response received",
+          );
           break; // placed successfully — await WS fill/cancel confirmation
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -476,13 +609,17 @@ export function createFillHandlerEngine({
           if (isBalanceError && attempt < MAX_ATTEMPTS) {
             const delayMs = Math.min(BASE_DELAY_MS * Math.pow(1.5, attempt - 1), MAX_DELAY_MS);
             log.warn(
-              { marketId, attempt, maxAttempts: MAX_ATTEMPTS, delayMs },
+              { marketId, attempt, maxAttempts: MAX_ATTEMPTS, delayMs, error: msg },
               "Dump rejected — YES tokens not yet settled on-chain, retrying...",
             );
             await new Promise((resolve) => setTimeout(resolve, delayMs));
             continue;
           }
 
+          log.error(
+            { marketId, attempt, maxAttempts: MAX_ATTEMPTS, isBalanceError, error: msg },
+            "Dump FAK placement failed — non-retryable error",
+          );
           throw err; // non-retryable or out of retries → outer catch → dump-failed
         }
       }
@@ -519,13 +656,28 @@ export function createFillHandlerEngine({
       });
 
       log.info(
-        { marketId, dumpOrderId, dumpSide, dumpPrice: dumpPrice.toFixed(4), size },
-        "Dump FAK order placed — awaiting WS fill confirmation",
+        {
+          marketId,
+          dumpOrderId,
+          dumpSide,
+          dumpPrice: dumpPrice.toFixed(4),
+          fillPrice: fillPrice.toFixed(4),
+          size,
+          confirmTimeoutMs: DUMP_CONFIRM_TIMEOUT_MS,
+        },
+        "Dump FAK order placed — awaiting WS fill/cancel confirmation",
       );
     } catch (err: unknown) {
       log.error(
-        { error: err, marketId, dumpSide, size, attempts: MAX_ATTEMPTS },
-        "Dump FAK failed — re-enabling ASK-only quoting to gradually offload inventory",
+        {
+          error: err,
+          marketId,
+          dumpSide,
+          size,
+          fillPrice: fillPrice.toFixed(4),
+          maxAttempts: MAX_ATTEMPTS,
+        },
+        "Dump FAK failed with unhandled error — re-enabling ASK-only quoting to gradually offload inventory",
       );
 
       const failedEvent: LpDumpFailedEvent = {
@@ -558,7 +710,6 @@ export function createFillHandlerEngine({
       side: event.side,
       marketId: event.marketId,
       tokenId: event.tokenId,
-      ts: event.timestamp.getTime(),
     });
     log.debug(
       {
@@ -590,7 +741,6 @@ export function createFillHandlerEngine({
       bus.removeListener("order:placed", onOrderPlaced);
       await wsAdapter.disconnect();
       processedTradeIds.clear();
-      dumpedOrderIds.clear();
       placedOrders.clear();
       // Cancel pending dump timeouts so they don't fire after shutdown
       for (const pending of pendingDumpOrders.values()) {

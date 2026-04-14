@@ -330,23 +330,28 @@ export const reduceMarketRemoved: Reducer<"market:removed"> = (state, payload) =
  * market:fill-tripped reducer.
  *
  * A maker LP order was filled — the market is permanently excluded from quoting
- * for the rest of this session. Removes it from marketConfigs and sets the phase
- * to FILL_TRIPPED so every downstream gate (reconcileOrders, tick reconcile,
- * spread engine) blocks further activity automatically.
+ * for the rest of this session. Sets the phase to FILL_TRIPPED so every
+ * downstream gate (reconcileOrders, tick reconcile, spread engine) blocks
+ * further activity automatically.
  *
  * Unlike DISABLED, the scanner will never re-add a FILL_TRIPPED market.
+ *
+ * NOTE: marketConfig is intentionally kept in state (not removed). Simultaneous
+ * partial fills for the same LP order arrive as separate WS trade events within
+ * milliseconds of each other. The first fill trips the market; subsequent fills
+ * must still be able to look up yesTokenId/negRisk/makerFeeRate to execute their
+ * own dump. Keeping the config in state is the simplest way to provide that.
+ * Downstream consumers gate on market.phase === "FILL_TRIPPED", not on config
+ * presence, so leaving the config does not re-enable quoting.
  */
 export const reduceMarketFillTripped: Reducer<"market:fill-tripped"> = (state, payload) => {
-  const { [payload.marketId]: _removed, ...remainingConfigs } = state.marketConfigs;
-
   const market = state.markets[payload.marketId];
   if (market === undefined) {
-    return { ...state, marketConfigs: remainingConfigs };
+    return state;
   }
 
   return {
     ...state,
-    marketConfigs: remainingConfigs,
     markets: {
       ...state.markets,
       [payload.marketId]: { ...market, phase: "FILL_TRIPPED" },

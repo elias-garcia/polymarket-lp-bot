@@ -193,7 +193,8 @@ CREATE TABLE "scanner_candidates" (
 	"fill_risk" numeric DEFAULT '0' NOT NULL,
 	"recent_fill_risk" numeric DEFAULT '0' NOT NULL,
 	"market_share_factor" numeric DEFAULT '0' NOT NULL,
-	"composite_score" numeric DEFAULT '0' NOT NULL
+	"composite_score" numeric DEFAULT '0' NOT NULL,
+	"shield_usdc" numeric DEFAULT '0' NOT NULL
 );
 --> statement-breakpoint
 CREATE TABLE "scanner_run_events" (
@@ -248,6 +249,7 @@ CREATE TABLE "wallet_credentials" (
 	"api_passphrase" text NOT NULL,
 	"clob_url" text DEFAULT 'https://clob.polymarket.com' NOT NULL,
 	"signature_type" integer DEFAULT 0 NOT NULL,
+	"proxy_address" text,
 	"updated_at" timestamp with time zone NOT NULL
 );
 --> statement-breakpoint
