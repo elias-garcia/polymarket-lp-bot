@@ -33,39 +33,6 @@ export function hasVolumeData(volume24h: number | undefined): boolean {
 }
 
 /**
- * Returns true when the market's competitiveness meets or exceeds `min`.
- * When `min` is undefined no floor is enforced.
- *
- * `competitiveness` is the raw decimal from the rewards API (e.g. 0.37).
- */
-export function isCompetitivenessAcceptable(
-  competitiveness: number,
-  min: number | undefined,
-): boolean {
-  if (min === undefined) return true;
-  return competitiveness >= min;
-}
-
-/**
- * Returns true when the market's max incentive spread meets or exceeds `minDecimal`.
- *
- * **Unit handling (important):** the rewards API returns `rewards_max_spread` in
- * *percentage* units (e.g. 4.5 = 4.5 %).  The config stores `minRewardsMaxSpread`
- * in *decimal price units* (e.g. 0.02 = 2 %).  This function divides
- * `rewardsMaxSpreadPct` by 100 before comparing, so callers can pass the raw API
- * value without pre-converting — and both Phase-2 and Phase-3 use the same logic.
- *
- * When `minDecimal` is undefined no floor is enforced.
- */
-export function isRewardsMaxSpreadAcceptable(
-  rewardsMaxSpreadPct: number,
-  minDecimal: number | undefined,
-): boolean {
-  if (minDecimal === undefined) return true;
-  return rewardsMaxSpreadPct / 100 >= minDecimal;
-}
-
-/**
  * Returns true when the reward period has not yet expired.
  *
  * If `rewardEndDate` is undefined (no configured end) the period is assumed
@@ -136,44 +103,6 @@ export function isEventNotStartingTooSoon(
   const startMs = new Date(gameStartTime).getTime();
   if (isNaN(startMs)) return false;
   return startMs - now >= thresholdMs;
-}
-
-/**
- * Compute the expected s/v ratio for book-anchored pricing (ticksBehind = 0).
- *
- *   s = liveMarketSpread / 2        (half the current bid–ask spread)
- *   v = rewardsMaxSpreadDecimal     (max incentive spread in decimal price units)
- *   s/v = s / v
- *
- * Both arguments must be in the **same units** (decimal price, e.g. 0.04).
- * Returns `NaN` when `rewardsMaxSpreadDecimal` is zero.
- */
-export function computeExpectedSvRatio(
-  liveMarketSpread: number,
-  rewardsMaxSpreadDecimal: number,
-): number {
-  if (rewardsMaxSpreadDecimal === 0) return NaN;
-  return liveMarketSpread / (2 * rewardsMaxSpreadDecimal);
-}
-
-/**
- * Returns true when the expected s/v under book-anchored pricing is at or
- * below `maxSvRatio`.  A high s/v earns negligible rewards:
- *   score = ((1 − s/v))²  →  at s/v = 0.80, score = 0.04 ≈ zero.
- *
- * `liveMarketSpread` and `rewardsMaxSpreadDecimal` must both be in decimal
- * price units (e.g. 0.04, not 4).
- *
- * `maxSvRatio` defaults to 0.80.
- */
-export function isSvRatioAcceptable(
-  liveMarketSpread: number,
-  rewardsMaxSpreadDecimal: number,
-  maxSvRatio: number = 0.80,
-): boolean {
-  const sv = computeExpectedSvRatio(liveMarketSpread, rewardsMaxSpreadDecimal);
-  if (isNaN(sv)) return true; // v = 0: no spread constraint, edge case — allow
-  return sv <= maxSvRatio;
 }
 
 /**

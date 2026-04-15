@@ -485,12 +485,41 @@ export function createOrderManagerEngine({
 
     // ── Cancel stale orders ───────────────────────────────────────────
     if (allActive.length > 0) {
+      // Classify per-order so the Orders tab can show *why* we cancelled:
+      //   • depth_change → shield walk stepped the desired price back (or empty
+      //     desired set because shield couldn't be satisfied at all) ⇒ liquidity
+      //     at our placement tick changed.
+      //   • drift        → desired price matches the raw spread target, but the
+      //     resting order is at a different price ⇒ the spread (best bid/ask)
+      //     moved.
+      //   • stale        → only size differs (e.g. capital rebalance).
+      const reasonFor = (o: { side: string; price: number; size: number }):
+        "depth_change" | "drift" | "stale" => {
+        const d = desired.find((x) => x.side === o.side);
+        if (d === undefined) {
+          // No desired order on this side — shield unsatisfied or SELL without inventory.
+          return "depth_change";
+        }
+        const dSnap = snapPrice(d.price, tickSize);
+        const rSnap = snapPrice(o.price, tickSize);
+        if (dSnap !== rSnap) {
+          // Price changed — was it the spread target or the shield walk?
+          const spreadTarget = o.side === "BUY" ? spread.bidPrice : spread.askPrice;
+          const targetSnap = snapPrice(spreadTarget, tickSize);
+          return dSnap === targetSnap ? "drift" : "depth_change";
+        }
+        return "stale"; // size-only change
+      };
+
       try {
         const ids = allActive.map((o) => o.orderId);
         const result = await clobAdapter.cancelOrders(ids);
         const now = new Date();
+        const orderById = new Map(allActive.map((o) => [o.orderId, o]));
         for (const orderId of result.cancelled) {
-          bus.emit("order:cancelled", { orderId, marketId: spread.marketId, reason: "stale", timestamp: now });
+          const o = orderById.get(orderId);
+          const reason = o !== undefined ? reasonFor(o) : "stale";
+          bus.emit("order:cancelled", { orderId, marketId: spread.marketId, reason, timestamp: now });
         }
         log.debug(
           { marketId: spread.marketId, count: result.cancelled.length },
@@ -560,7 +589,7 @@ export function createOrderManagerEngine({
 
   async function cancelAllForMarket(
     marketId: MarketId,
-    reason: "circuit_breaker" | "stale" | "exchange" | "market_disabled" | "drift" | "fill_tripped",
+    reason: "circuit_breaker" | "stale" | "exchange" | "market_disabled" | "drift" | "depth_change" | "fill_tripped",
     logMessage: string,
   ): Promise<void> {
     const state = store.getState();

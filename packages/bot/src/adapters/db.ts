@@ -1,5 +1,5 @@
 import { drizzle } from "drizzle-orm/postgres-js";
-import { desc, eq, ne, sql } from "drizzle-orm";
+import { eq, ne, sql } from "drizzle-orm";
 import postgres from "postgres";
 import { z } from "zod";
 import * as schema from "../db/schema";
@@ -19,7 +19,6 @@ import type {
   MarketPhaseChangedEvent,
   MarketRemovedEvent,
   ScannerRunEvent,
-  DailyResetEvent,
   TickSpreadEvent,
   TickRiskEvent,
   RewardEarningsFetchedEvent,
@@ -69,7 +68,6 @@ export type PersistedRuntimeState = Readonly<{
   realizedPnl: number;
   unrealizedPnl: number;
   tripped: boolean;
-  hardTripped: boolean;
   reason?: string;
   trippedAt?: Date;
 }>;
@@ -114,9 +112,6 @@ export type DbAdapter = {
   /** Load cost basis (avgYesCost, avgNoCost) computed from fill events. */
   loadCostBasis(): Promise<Record<string, PersistedCostBasis>>;
 
-  /** Daily starting PnL from the most recent daily reset. */
-  loadDailyStartingPnl(): Promise<number>;
-
   // ── Event inserts (one per event type) ─────────────────────────
   insertMidpointEvent(event: MidpointUpdatedEvent): Promise<void>;
   insertFillEvent(event: OrderFilledEvent): Promise<void>;
@@ -131,7 +126,6 @@ export type DbAdapter = {
   insertMarketRemovedEvent(event: MarketRemovedEvent): Promise<void>;
   insertMarketFillTrippedEvent(event: MarketFillTrippedEvent): Promise<void>;
   insertScannerRunEvent(event: ScannerRunEvent): Promise<void>;
-  insertDailyReset(event: DailyResetEvent): Promise<void>;
   insertTickSpreadEvent(event: TickSpreadEvent): Promise<void>;
   insertTickRiskEvent(event: TickRiskEvent): Promise<void>;
   insertRewardEarningsFetchedEvent(event: RewardEarningsFetchedEvent): Promise<void>;
@@ -168,11 +162,16 @@ export type DbAdapter = {
       eventStartTime?: string | null;
       minOrderSize?: number | null;
       volume24h?: number;
+      bidVol24h?: number;
       depthBidUsdc?: number;
       depthAskUsdc?: number;
+      queueAheadUsdc?: number;
       fillRisk?: number;
-      recentFillRisk?: number;
       marketShareFactor?: number;
+      expectedDailyReward?: number;
+      expectedFillsPerDay?: number;
+      dumpCostPerDay?: number;
+      feeCostPerDay?: number;
       compositeScore?: number;
     }>,
     scannedAt: Date,
@@ -231,11 +230,16 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           eventStartTime: row.eventStartTime ?? null,
           makerFeeRate: row.makerFeeRate ?? 0,
           volume24h: 0, // DB-restored configs don't have live data — refreshed on next scan
+          bidVol24h: 0,
           depthBidUsdc: 0,
           depthAskUsdc: 0,
+          queueAheadUsdc: 0,
           fillRisk: 0,
-          recentFillRisk: 0,
           marketShareFactor: 0, // unknown until first scan — 0 prevents stale ranking
+          expectedDailyReward: 0, // unknown until first scan
+          expectedFillsPerDay: 0,
+          dumpCostPerDay: 0,
+          feeCostPerDay: 0,
           compositeScore: Number(row.rewardScore), // fallback to rewardScore until first scan
           shieldUsdc: 0, // unknown until first scan — 0 means no shield data yet
           status: parsePhase(row.status),
@@ -308,7 +312,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           realizedPnl: Number(row.realizedPnl),
           unrealizedPnl: Number(row.unrealizedPnl),
           tripped: row.tripped,
-          hardTripped: row.hardTripped,
           ...(row.reason !== null && { reason: row.reason }),
           ...(row.trippedAt !== null && { trippedAt: row.trippedAt }),
         };
@@ -329,7 +332,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         realizedPnl: String(s.realizedPnl),
         unrealizedPnl: String(s.unrealizedPnl),
         tripped: s.circuitBreaker.tripped,
-        hardTripped: s.circuitBreaker.hardTripped,
         reason: s.circuitBreaker.reason ?? null,
         trippedAt: s.circuitBreaker.trippedAt ?? null,
         updatedAt: new Date(),
@@ -372,19 +374,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
       }
 
       return acc;
-    },
-
-    async loadDailyStartingPnl(): Promise<number> {
-      const result = await db
-        .select({
-          newStartingPnl: schema.dailyResets.newStartingPnl,
-        })
-        .from(schema.dailyResets)
-        .orderBy(desc(schema.dailyResets.timestamp))
-        .limit(1);
-
-      const row = result[0];
-      return row !== undefined ? Number(row.newStartingPnl) : 0;
     },
 
     // ── Event Inserts ─────────────────────────────────────────────
@@ -526,14 +515,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
       });
     },
 
-    async insertDailyReset(e: DailyResetEvent): Promise<void> {
-      await db.insert(schema.dailyResets).values({
-        previousDayPnl: String(e.previousDayPnl),
-        newStartingPnl: String(e.newStartingPnl),
-        timestamp: e.timestamp,
-      });
-    },
-
     async insertTickSpreadEvent(e: TickSpreadEvent): Promise<void> {
       await db.insert(schema.tickSpreadEvents).values({
         marketId: e.marketId,
@@ -601,11 +582,16 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         eventStartTime?: string | null;
         minOrderSize?: number | null;
         volume24h?: number;
+        bidVol24h?: number;
         depthBidUsdc?: number;
         depthAskUsdc?: number;
+        queueAheadUsdc?: number;
         fillRisk?: number;
-        recentFillRisk?: number;
         marketShareFactor?: number;
+        expectedDailyReward?: number;
+        expectedFillsPerDay?: number;
+        dumpCostPerDay?: number;
+        feeCostPerDay?: number;
         compositeScore?: number;
         shieldUsdc?: number;
       }>,
@@ -627,11 +613,16 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           eventStartTime: c.eventStartTime ?? null,
           minOrderSize: c.minOrderSize ?? null,
           volume24h: String(c.volume24h ?? 0),
+          bidVol24h: String(c.bidVol24h ?? 0),
           depthBidUsdc: String(c.depthBidUsdc ?? 0),
           depthAskUsdc: String(c.depthAskUsdc ?? 0),
+          queueAheadUsdc: String(c.queueAheadUsdc ?? 0),
           fillRisk: String(c.fillRisk ?? 0),
-          recentFillRisk: String(c.recentFillRisk ?? 0),
           marketShareFactor: String(c.marketShareFactor ?? 0),
+          expectedDailyReward: String(c.expectedDailyReward ?? 0),
+          expectedFillsPerDay: String(c.expectedFillsPerDay ?? 0),
+          dumpCostPerDay: String(c.dumpCostPerDay ?? 0),
+          feeCostPerDay: String(c.feeCostPerDay ?? 0),
           compositeScore: String(c.compositeScore ?? 0),
           shieldUsdc: String(c.shieldUsdc ?? 0),
         })),

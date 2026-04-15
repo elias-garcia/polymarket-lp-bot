@@ -1,5 +1,5 @@
 {
-  "id": "28668337-1aa5-4827-9e44-a1a475bacaec",
+  "id": "922227f4-0264-4bfd-95c4-9a268e1298b2",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -143,71 +143,6 @@
         },
         "idx_circuit_tripped_timestamp": {
           "name": "idx_circuit_tripped_timestamp",
-          "columns": [
-            {
-              "expression": "timestamp",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.daily_resets": {
-      "name": "daily_resets",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "integer",
-          "primaryKey": true,
-          "notNull": true,
-          "identity": {
-            "type": "always",
-            "name": "daily_resets_id_seq",
-            "schema": "public",
-            "increment": "1",
-            "startWith": "1",
-            "minValue": "1",
-            "maxValue": "2147483647",
-            "cache": "1",
-            "cycle": false
-          }
-        },
-        "previous_day_pnl": {
-          "name": "previous_day_pnl",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "new_starting_pnl": {
-          "name": "new_starting_pnl",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "timestamp": {
-          "name": "timestamp",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "idx_daily_resets_timestamp": {
-          "name": "idx_daily_resets_timestamp",
           "columns": [
             {
               "expression": "timestamp",
@@ -1064,13 +999,6 @@
           "notNull": true,
           "default": false
         },
-        "hard_tripped": {
-          "name": "hard_tripped",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
         "reason": {
           "name": "reason",
           "type": "text",
@@ -1717,6 +1645,13 @@
           "notNull": true,
           "default": "'0'"
         },
+        "bid_vol_24h": {
+          "name": "bid_vol_24h",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'0'"
+        },
         "depth_bid_usdc": {
           "name": "depth_bid_usdc",
           "type": "numeric",
@@ -1731,6 +1666,13 @@
           "notNull": true,
           "default": "'0'"
         },
+        "queue_ahead_usdc": {
+          "name": "queue_ahead_usdc",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'0'"
+        },
         "fill_risk": {
           "name": "fill_risk",
           "type": "numeric",
@@ -1738,15 +1680,36 @@
           "notNull": true,
           "default": "'0'"
         },
-        "recent_fill_risk": {
-          "name": "recent_fill_risk",
+        "market_share_factor": {
+          "name": "market_share_factor",
           "type": "numeric",
           "primaryKey": false,
           "notNull": true,
           "default": "'0'"
         },
-        "market_share_factor": {
-          "name": "market_share_factor",
+        "expected_daily_reward": {
+          "name": "expected_daily_reward",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'0'"
+        },
+        "expected_fills_per_day": {
+          "name": "expected_fills_per_day",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'0'"
+        },
+        "dump_cost_per_day": {
+          "name": "dump_cost_per_day",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'0'"
+        },
+        "fee_cost_per_day": {
+          "name": "fee_cost_per_day",
           "type": "numeric",
           "primaryKey": false,
           "notNull": true,

@@ -12,13 +12,6 @@ CREATE TABLE "circuit_tripped_events" (
 	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
-CREATE TABLE "daily_resets" (
-	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "daily_resets_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
-	"previous_day_pnl" numeric NOT NULL,
-	"new_starting_pnl" numeric NOT NULL,
-	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
-);
---> statement-breakpoint
 CREATE TABLE "fill_events" (
 	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "fill_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
 	"order_id" text NOT NULL,
@@ -115,7 +108,6 @@ CREATE TABLE "market_runtime_state" (
 	"realized_pnl" numeric DEFAULT '0' NOT NULL,
 	"unrealized_pnl" numeric DEFAULT '0' NOT NULL,
 	"tripped" boolean DEFAULT false NOT NULL,
-	"hard_tripped" boolean DEFAULT false NOT NULL,
 	"reason" text,
 	"tripped_at" timestamp with time zone,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
@@ -188,11 +180,16 @@ CREATE TABLE "scanner_candidates" (
 	"event_start_time" text,
 	"min_order_size" integer,
 	"volume_24h" numeric DEFAULT '0' NOT NULL,
+	"bid_vol_24h" numeric DEFAULT '0' NOT NULL,
 	"depth_bid_usdc" numeric DEFAULT '0' NOT NULL,
 	"depth_ask_usdc" numeric DEFAULT '0' NOT NULL,
+	"queue_ahead_usdc" numeric DEFAULT '0' NOT NULL,
 	"fill_risk" numeric DEFAULT '0' NOT NULL,
-	"recent_fill_risk" numeric DEFAULT '0' NOT NULL,
 	"market_share_factor" numeric DEFAULT '0' NOT NULL,
+	"expected_daily_reward" numeric DEFAULT '0' NOT NULL,
+	"expected_fills_per_day" numeric DEFAULT '0' NOT NULL,
+	"dump_cost_per_day" numeric DEFAULT '0' NOT NULL,
+	"fee_cost_per_day" numeric DEFAULT '0' NOT NULL,
 	"composite_score" numeric DEFAULT '0' NOT NULL,
 	"shield_usdc" numeric DEFAULT '0' NOT NULL
 );
@@ -257,7 +254,6 @@ CREATE INDEX "idx_circuit_reset_market" ON "circuit_reset_events" USING btree ("
 CREATE INDEX "idx_circuit_reset_timestamp" ON "circuit_reset_events" USING btree ("timestamp");--> statement-breakpoint
 CREATE INDEX "idx_circuit_tripped_market" ON "circuit_tripped_events" USING btree ("market_id");--> statement-breakpoint
 CREATE INDEX "idx_circuit_tripped_timestamp" ON "circuit_tripped_events" USING btree ("timestamp");--> statement-breakpoint
-CREATE INDEX "idx_daily_resets_timestamp" ON "daily_resets" USING btree ("timestamp");--> statement-breakpoint
 CREATE INDEX "idx_fill_events_market" ON "fill_events" USING btree ("market_id");--> statement-breakpoint
 CREATE INDEX "idx_fill_events_order" ON "fill_events" USING btree ("order_id");--> statement-breakpoint
 CREATE INDEX "idx_fill_events_timestamp" ON "fill_events" USING btree ("timestamp");--> statement-breakpoint

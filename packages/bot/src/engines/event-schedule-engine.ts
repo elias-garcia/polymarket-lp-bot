@@ -40,7 +40,6 @@ export function createEventScheduleEngine({
     const market = state.markets[marketId];
 
     if (market === undefined) return;
-    if (market.circuitBreaker.hardTripped) return;
 
     // ─── ELIGIBLE → ACTIVE ─────────────────────────────────────────
     // When a market is ELIGIBLE and has received its first midpoint, activate it.

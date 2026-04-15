@@ -21,21 +21,22 @@ export type MarketPhase =
   /** Hard-disabled: circuit breaker or reward period ended. */
   | "DISABLED";
 
-// ─── Circuit Breaker State (simplified for dump & reset) ─────────────
-// Only anomaly (soft) and portfolio-level (hard) trips remain.
+// ─── Circuit Breaker State ──────────────────────────────────────────
+// Only per-market anomaly trips remain. Portfolio-level hard stops were
+// removed (unreliable PnL calc with stranded FILL_TRIPPED inventory);
+// FILL_TRIPPED markets are gated by phase, not by this struct.
 
 export type CircuitBreakerState = Readonly<{
   tripped: boolean;
   reason?: string | undefined;
   trippedAt?: Date | undefined;
-  hardTripped: boolean;
 }>;
 
 // ─── LP Fill Tracking ─────────────────────────────────────────────────
 // Minimal fill tracking — we treat fills as costs to monitor, not P&L sources.
 
 export type LpFillMetrics = Readonly<{
-  /** Total fills today (reset on daily:reset). */
+  /** Total fills today (rolls over on UTC day change). */
   dailyFillCount: number;
   /** Timestamp (ms) of the most recent fill. */
   lastFillAt: number;
@@ -103,8 +104,6 @@ export type BotState = Readonly<{
   markets: Record<MarketId, MarketState>;
   /** Active LP market configs — refreshed from reward scanner + DB hot-reload. */
   marketConfigs: Readonly<Record<string, LpMarketConfig>>;
-  /** Snapshot of total PnL at UTC day start (for daily circuit breaker). */
-  dailyStartingPnl: number;
 }>;
 
 // ─── Initial State Factories ─────────────────────────────────────────
@@ -114,7 +113,6 @@ export function initialCircuitBreakerState(): CircuitBreakerState {
     tripped: false,
     reason: undefined,
     trippedAt: undefined,
-    hardTripped: false,
   };
 }
 

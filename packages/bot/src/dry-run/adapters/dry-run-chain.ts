@@ -48,7 +48,7 @@ export function createDryRunChainAdapter({
 
   log.info({ startingUsdcBalance }, "[DRY-RUN] Virtual USDC balance initialized");
 
-  // eslint-disable-next-line @typescript-eslint/require-await
+   
   async function signOrder(params: SignOrderParams): Promise<SignedOrder> {
     return {
       salt: 0,
@@ -92,15 +92,15 @@ export function createDryRunChainAdapter({
     signOrder,
     // Return virtual token balances — paper trading positions are fully
     // simulated and should not read real on-chain balances.
-    // eslint-disable-next-line @typescript-eslint/require-await
+     
     getTokenBalance: async (tokenId) => virtualTokenBalances.get(tokenId) ?? 0,
-    // eslint-disable-next-line @typescript-eslint/require-await
+     
     getUsdcBalance: async () => virtualBalance,
     // Paper trading: simulate a healthy MATIC balance so startup checks pass.
-    // eslint-disable-next-line @typescript-eslint/require-await
+     
     getNativeBalance: async () => 1.0,
     // Paper trading: approvals are no-ops — no real transactions are sent.
-    // eslint-disable-next-line @typescript-eslint/require-await
+     
     ensureUsdcApproved: async (_requiredUsdc: number) => ({ ctfApproved: false, negRiskApproved: false }),
     adjustBalance,
     adjustTokenBalance,

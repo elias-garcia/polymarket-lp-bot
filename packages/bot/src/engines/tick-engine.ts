@@ -44,40 +44,41 @@ export function createTickEngine({
 }: TickEngineDeps): Engine {
   let tickCount = 0;
   let intervalHandle: NodeJS.Timeout | null = null;
-  let currentUtcDate: string = new Date().toISOString().slice(0, 10);
 
-  function checkDailyReset(now: Date): void {
-    const todayUtc = now.toISOString().slice(0, 10);
-
-    if (todayUtc !== currentUtcDate) {
-      const state = store.getState();
-
-      let currentTotalPnl = 0;
-      for (const market of Object.values(state.markets)) {
-        currentTotalPnl += market.realizedPnl + market.unrealizedPnl;
-      }
-      const previousDayPnl = currentTotalPnl - state.dailyStartingPnl;
-
-      bus.emit("daily:reset", {
-        previousDayPnl,
-        newStartingPnl: currentTotalPnl,
-        timestamp: now,
-      });
-
-      currentUtcDate = todayUtc;
-      log.info({ previousDayPnl, newStartingPnl: currentTotalPnl }, "Daily PnL reset");
-    }
+  // ─── Startup gate ─────────────────────────────────────────────────
+  //
+  // At boot `state.marketConfigs` is hydrated from the DB — the persisted
+  // set from the last run, which may contain markets that are no longer
+  // eligible (rewards ended, score dropped, market resolved). If the tick
+  // engine starts iterating that set immediately, it emits per-market
+  // `tick:spread` / `tick:risk` events for stale markets. Downstream
+  // engines (lp-spread, order-manager) have their own gates, but the tick
+  // emissions still show up in logs and make the bot look like it's
+  // "running" on markets that shouldn't be traded.
+  //
+  // We wait for the reward scanner's first `markets:refreshed` before
+  // emitting any per-market ticks.
+  let warmedUp = false;
+  function onMarketsRefreshed(): void {
+    if (warmedUp) return;
+    warmedUp = true;
+    log.info({}, "Tick engine warmed up — first reward scan complete, resuming per-market ticks");
   }
 
   async function onTick(): Promise<void> {
     try {
       const now = new Date();
 
-      checkDailyReset(now);
-
       // Market configs are managed by the reward scanner — read directly from state.
       // The reward scanner emits "markets:refreshed" when configs change, which
       // updates state.marketConfigs via the reducer.
+      // Startup gate: don't iterate persisted marketConfigs until the
+      // reward scanner has validated them. See `warmedUp` declaration above.
+      if (!warmedUp) {
+        log.debug({}, "Tick engine not yet warmed up (waiting for first reward scan) — skipping per-market ticks");
+        return;
+      }
+
       const state = store.getState();
       const marketIds: ReadonlyArray<MarketId> = Object.keys(state.marketConfigs);
 
@@ -87,18 +88,9 @@ export function createTickEngine({
       }
 
       for (const marketId of marketIds) {
-        // Skip hard-tripped or disabled markets
-        const market = state.markets[marketId];
-        if (market?.circuitBreaker.hardTripped) {
-          continue;
-        }
-
         bus.emit("tick:spread", { marketId, tickCount, timestamp: now });
         bus.emit("tick:risk", { marketId, tickCount, timestamp: now });
       }
-
-      // Portfolio-level risk check — runs once after all per-market checks
-      bus.emit("tick:portfolio-risk", { tickCount, timestamp: now });
 
       // Periodic fill-rate summary (every 20 ticks ≈ 5 min at 15s interval)
       if (tickCount > 0 && tickCount % 20 === 0) {
@@ -143,8 +135,10 @@ export function createTickEngine({
   return {
     start(): Promise<void> {
       tickCount = 0;
+      warmedUp = false;
+      bus.on("markets:refreshed", onMarketsRefreshed);
       intervalHandle = setInterval(() => void onTick(), config.tickIntervalMs);
-      log.info({ tickIntervalMs: config.tickIntervalMs }, "LP Tick engine started");
+      log.info({ tickIntervalMs: config.tickIntervalMs }, "LP Tick engine started — gated until first reward scan");
       return Promise.resolve();
     },
 
@@ -153,6 +147,8 @@ export function createTickEngine({
         clearInterval(intervalHandle);
         intervalHandle = null;
       }
+      bus.removeListener("markets:refreshed", onMarketsRefreshed);
+      warmedUp = false;
       log.info({}, "LP Tick engine stopped");
       return Promise.resolve();
     },

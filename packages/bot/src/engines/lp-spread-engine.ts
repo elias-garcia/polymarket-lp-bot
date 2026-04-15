@@ -3,7 +3,6 @@ import type {
   BotEvents,
   MidpointUpdatedEvent,
   LpSpreadCalculatedEvent,
-  LpDumpCompletedEvent,
   MarketPhaseChangedEvent,
   MarketsRefreshedEvent,
 } from "../domain/events";
@@ -33,7 +32,6 @@ import { isMidpointSafeToQuote } from "../pure/lp-spread";
  * Re-post triggers:
  *   - Initial placement (no orders yet)
  *   - Best bid/ask changed (book moved, our orders are stale)
- *   - Dump completed (orders were cancelled, need fresh ones)
  *
  * Depth erosion (external orders at our BUY tick consumed by a taker):
  *   Handled by the existing tick:spread → onTickReconcile path in the order
@@ -78,7 +76,7 @@ export function createLpSpreadEngine({
 
   function calculateForMarket(
     marketId: MarketId,
-    forceTrigger: "drift" | "dump_reset" | "initial" | null,
+    forceTrigger: "drift" | "initial" | null,
   ): void {
     const state = store.getState();
     const market = state.markets[marketId];
@@ -195,8 +193,7 @@ export function createLpSpreadEngine({
     if (
       last !== undefined &&
       last.bidPrice === bidPrice &&
-      last.askPrice === askPrice &&
-      effectiveTrigger !== "dump_reset"
+      last.askPrice === askPrice
     ) {
       return;
     }
@@ -250,18 +247,6 @@ export function createLpSpreadEngine({
     // React to real-time book changes immediately via WebSocket.
     // No periodic tick needed — if the book doesn't move, orders stay valid.
     calculateForMarket(event.marketId, null);
-  }
-
-  function onDumpCompleted(event: LpDumpCompletedEvent): void {
-    log.info(
-      {
-        marketId: event.marketId,
-        spreadCost: event.spreadCost.toFixed(4),
-        size: event.size,
-      },
-      "Dump completed — re-posting symmetric orders",
-    );
-    calculateForMarket(event.marketId, "dump_reset");
   }
 
   /**
@@ -318,7 +303,6 @@ export function createLpSpreadEngine({
   return {
     start(): Promise<void> {
       bus.on("midpoint:updated", onMidpointUpdated);
-      bus.on("lp:dump-completed", onDumpCompleted);
       bus.on("market:phase-changed", onPhaseChanged);
       bus.on("markets:refreshed", onMarketsRefreshed);
       log.info({}, "LP Spread engine started (book-anchored mode) — gated until first reward scan");
@@ -344,7 +328,6 @@ export function createLpSpreadEngine({
 
     stop(): Promise<void> {
       bus.removeListener("midpoint:updated", onMidpointUpdated);
-      bus.removeListener("lp:dump-completed", onDumpCompleted);
       bus.removeListener("market:phase-changed", onPhaseChanged);
       bus.removeListener("markets:refreshed", onMarketsRefreshed);
       lastEmitted.clear();

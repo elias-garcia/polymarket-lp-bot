@@ -43,7 +43,7 @@ export async function reconcile(
   log.info({}, "Starting LP bot reconciliation...");
 
   // ── 1. Load everything in parallel ───────────────────────
-  const [persistedConfigs, openOrders, runtimeState, costBasis, dailyStartingPnl] =
+  const [persistedConfigs, openOrders, runtimeState, costBasis] =
     await Promise.all([
       db.loadMarketConfigs().catch((err: unknown) => {
         log.error({ error: err }, "Failed to load market configs from DB — starting empty");
@@ -52,7 +52,6 @@ export async function reconcile(
       clob.getOpenOrders(),
       db.loadAllMarketRuntimeState().catch((): Record<string, PersistedRuntimeState> => ({})),
       db.loadCostBasis().catch((): Record<string, PersistedCostBasis> => ({})),
-      db.loadDailyStartingPnl().catch(() => 0),
     ]);
 
   log.info(
@@ -111,7 +110,7 @@ export async function reconcile(
   if (persistedMarketIds.size === 0) {
     log.info({}, "No persisted markets — reward scanner will populate on first poll");
     return {
-      state: { markets: {}, marketConfigs: {}, dailyStartingPnl },
+      state: { markets: {}, marketConfigs: {} },
       markets: {},
     };
   }
@@ -192,7 +191,6 @@ export async function reconcile(
         ),
         circuitBreaker: {
           tripped: persisted.tripped,
-          hardTripped: persisted.hardTripped,
           reason: persisted.reason,
           trippedAt: persisted.trippedAt,
         },
@@ -203,7 +201,6 @@ export async function reconcile(
           marketId,
           phase: restoredPhase,
           tripped: persisted.tripped,
-          hardTripped: persisted.hardTripped,
           realizedPnl: persisted.realizedPnl,
           yesBalance: persisted.yesBalance,
           noBalance: persisted.noBalance,
@@ -228,7 +225,7 @@ export async function reconcile(
   );
 
   return {
-    state: { markets, marketConfigs, dailyStartingPnl },
+    state: { markets, marketConfigs },
     markets: marketConfigs,
   };
 }

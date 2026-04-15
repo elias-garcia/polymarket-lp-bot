@@ -161,7 +161,7 @@ export const createManagedConnection = (
       socket.on("pong", clearPongTimer);
 
       socket.on("message", (data) => {
-        // eslint-disable-next-line @typescript-eslint/no-base-to-string
+         
         const raw = data.toString("utf8");
         try {
           const parsed = JSON.parse(raw) as Record<string, unknown>;

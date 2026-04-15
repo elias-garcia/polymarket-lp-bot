@@ -115,11 +115,16 @@ export function createRewardScannerEngine({
       eventStartTime: string | null;
       minOrderSize: number | null;
       volume24h: number;
+      bidVol24h: number;
       depthBidUsdc: number;
       depthAskUsdc: number;
+      queueAheadUsdc: number;
       fillRisk: number;
-      recentFillRisk: number;
       marketShareFactor: number;
+      expectedDailyReward: number;
+      expectedFillsPerDay: number;
+      dumpCostPerDay: number;
+      feeCostPerDay: number;
       compositeScore: number;
       shieldUsdc: number;
     };
@@ -150,11 +155,16 @@ export function createRewardScannerEngine({
         eventStartTime: cfg.eventStartTime ?? null,
         minOrderSize: cfg.minOrderSize,
         volume24h: cfg.volume24h,
+        bidVol24h: cfg.bidVol24h,
         depthBidUsdc: cfg.depthBidUsdc,
         depthAskUsdc: cfg.depthAskUsdc,
+        queueAheadUsdc: cfg.queueAheadUsdc,
         fillRisk: cfg.fillRisk,
-        recentFillRisk: cfg.recentFillRisk,
         marketShareFactor: cfg.marketShareFactor,
+        expectedDailyReward: cfg.expectedDailyReward,
+        expectedFillsPerDay: cfg.expectedFillsPerDay,
+        dumpCostPerDay: cfg.dumpCostPerDay,
+        feeCostPerDay: cfg.feeCostPerDay,
         compositeScore: cfg.compositeScore,
         shieldUsdc: cfg.shieldUsdc,
       });
@@ -182,11 +192,16 @@ export function createRewardScannerEngine({
           eventStartTime: cfg.eventStartTime ?? null,
           minOrderSize: cfg.minOrderSize,
           volume24h: cfg.volume24h,
+        bidVol24h: cfg.bidVol24h,
           depthBidUsdc: cfg.depthBidUsdc,
           depthAskUsdc: cfg.depthAskUsdc,
+          queueAheadUsdc: cfg.queueAheadUsdc,
           fillRisk: cfg.fillRisk,
-          recentFillRisk: cfg.recentFillRisk,
           marketShareFactor: cfg.marketShareFactor,
+          expectedDailyReward: cfg.expectedDailyReward,
+          expectedFillsPerDay: cfg.expectedFillsPerDay,
+          dumpCostPerDay: cfg.dumpCostPerDay,
+          feeCostPerDay: cfg.feeCostPerDay,
           compositeScore: cfg.compositeScore,
           shieldUsdc: cfg.shieldUsdc,
         });
@@ -197,12 +212,10 @@ export function createRewardScannerEngine({
       let outcomeDetail: string | null = null;
       if (sk.reason === "capital_too_low" && sk.minOrderSize !== undefined) {
         outcomeDetail = `min=$${sk.minOrderSize}${sk.capitalNeeded !== undefined ? ` need=$${sk.capitalNeeded}` : ""}`;
-      } else if (sk.reason === "sv_too_high" && sk.svRatio !== undefined) {
-        outcomeDetail = `s/v=${sk.svRatio.toFixed(2)}`;
-      } else if (sk.reason === "no_depth_room" && sk.svRatio !== undefined) {
-        outcomeDetail = `s/v=${sk.svRatio.toFixed(2)} maxTicks=0`;
-      } else if (sk.reason === "spread_too_narrow" && sk.rewardsMaxSpread !== undefined) {
-        outcomeDetail = `v=${(sk.rewardsMaxSpread * 100).toFixed(1)}%`;
+      } else if (sk.reason === "shield_unsatisfiable") {
+        outcomeDetail = "insufficient in-zone bid depth";
+      } else if (sk.reason === "zone_too_narrow") {
+        outcomeDetail = "bid-ask spread exceeds 2× rewards max-spread";
       } else if (sk.reason === "high_maker_fee" && sk.makerFeeRate !== undefined) {
         outcomeDetail = `${sk.makerFeeRate} bps (${(sk.makerFeeRate / 100).toFixed(1)}%)`;
       } else if (sk.reason === "clob_failed" && sk.clobError !== undefined) {
@@ -222,11 +235,16 @@ export function createRewardScannerEngine({
         eventStartTime: sk.eventStartTime ?? null,
         minOrderSize: sk.minOrderSize ?? null,
         volume24h: sk.volume24h ?? 0,
+        bidVol24h: sk.bidVol24h ?? 0,
         depthBidUsdc: sk.depthBidUsdc ?? 0,
         depthAskUsdc: sk.depthAskUsdc ?? 0,
+        queueAheadUsdc: sk.queueAheadUsdc ?? 0,
         fillRisk: sk.fillRisk ?? 0,
-        recentFillRisk: sk.recentFillRisk ?? 0,
         marketShareFactor: sk.marketShareFactor ?? 0,
+        expectedDailyReward: sk.expectedDailyReward ?? 0,
+        expectedFillsPerDay: sk.expectedFillsPerDay ?? 0,
+        dumpCostPerDay: sk.dumpCostPerDay ?? 0,
+        feeCostPerDay: sk.feeCostPerDay ?? 0,
         compositeScore: sk.compositeScore ?? 0,
         shieldUsdc: sk.shieldUsdc ?? 0,
       });
@@ -400,7 +418,25 @@ export function createRewardScannerEngine({
         : allConfigs;
 
       rankableConfigs.sort((a, b) => b.compositeScore - a.compositeScore);
-      const desired = rankableConfigs.slice(0, rewardScanner.maxActiveMarkets);
+      // Positive-EV gate: compositeScore = expectedDailyReward − dumpCost − feeCost.
+      // A negative score means expected fill costs exceed expected rewards —
+      // entering such a market is strictly worse than leaving the slot empty
+      // (idle USDC has zero opportunity cost here). So we filter before the
+      // top-N slice rather than relying on the sort alone. Rare in practice,
+      // but happens on hot markets where dump cost dominates.
+      const positiveEvConfigs = rankableConfigs.filter((m) => m.compositeScore > 0);
+      const negativeEvCount = rankableConfigs.length - positiveEvConfigs.length;
+      if (negativeEvCount > 0) {
+        log.info(
+          {
+            negativeEvCount,
+            positiveEvCount: positiveEvConfigs.length,
+            worstScore: rankableConfigs[rankableConfigs.length - 1]?.compositeScore,
+          },
+          "Reward scanner: excluded negative-EV markets from desired set",
+        );
+      }
+      const desired = positiveEvConfigs.slice(0, rewardScanner.maxActiveMarkets);
       const desiredIds = new Set<string>(desired.map((m) => m.marketId));
 
       // ── Diff ─────────────────────────────────────────────────────
@@ -500,7 +536,9 @@ export function createRewardScannerEngine({
             score: parseFloat(m.compositeScore.toFixed(2)),
             reward: parseFloat(m.rewardScore.toFixed(2)),
             fillRisk: parseFloat(m.fillRisk.toFixed(2)),
-            recentFillRisk: parseFloat(m.recentFillRisk.toFixed(2)),
+            expReward: parseFloat(m.expectedDailyReward.toFixed(2)),
+            dumpCost: parseFloat(m.dumpCostPerDay.toFixed(2)),
+            feeCost: parseFloat(m.feeCostPerDay.toFixed(2)),
             rate: m.ratePerDay,
             competitiveness: parseFloat(m.competitiveness.toFixed(3)),
             isNew: !currentIds.has(m.marketId),
@@ -513,7 +551,7 @@ export function createRewardScannerEngine({
             title: m.title,
             score: parseFloat(m.compositeScore.toFixed(2)),
             fillRisk: parseFloat(m.fillRisk.toFixed(2)),
-            recentFillRisk: parseFloat(m.recentFillRisk.toFixed(2)),
+            expReward: parseFloat(m.expectedDailyReward.toFixed(2)),
           })),
           validTotal: allConfigs.length,
           skippedTotal: skipped.length,
@@ -585,7 +623,18 @@ export function createRewardScannerEngine({
       // market:removed for them would trigger a second cancelAllForMarket, which
       // could cancel the dump FAK placed by executeDump.
       for (const marketId of toRemove) {
-        if (store.getState().markets[marketId]?.phase === "FILL_TRIPPED") continue;
+        const currentMarket = store.getState().markets[marketId];
+        if (currentMarket?.phase === "FILL_TRIPPED") continue;
+        // Emit phase-changed first so market_phase_log captures the transition.
+        if (currentMarket !== undefined && currentMarket.phase !== "DISABLED") {
+          bus.emit("market:phase-changed", {
+            marketId,
+            oldPhase: currentMarket.phase,
+            newPhase: "DISABLED",
+            reason: "reward_ended",
+            timestamp: now,
+          });
+        }
         bus.emit("market:removed", {
           marketId,
           reason: "reward_ended",

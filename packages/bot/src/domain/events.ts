@@ -49,8 +49,9 @@ export type OrderCancelledEvent = Readonly<{
   orderId: OrderId;
   marketId: MarketId;
   reason:
-    | "stale"
-    | "drift"          // midpoint drifted outside comfort band
+    | "stale"          // size changed (capital rebalance) or other non-price reason
+    | "drift"          // spread target (best bid/ask) moved
+    | "depth_change"   // liquidity at our placement tick changed — shield walk stepped back
     | "circuit_breaker"
     | "exchange"
     | "market_disabled"
@@ -75,7 +76,7 @@ export type LpSpreadCalculatedEvent = Readonly<{
   /** Current s/v ratio at time of calculation. */
   spreadRatio: number;
   /** Trigger reason — for logging and debugging. */
-  trigger: "drift" | "dump_reset" | "initial";
+  trigger: "drift" | "initial";
   timestamp: Date;
 }>;
 
@@ -195,7 +196,7 @@ export type MarketPhaseChangedEvent = Readonly<{
 
 export type MarketRemovedEvent = Readonly<{
   marketId: MarketId;
-  reason: "reward_ended" | "below_threshold" | "disabled" | "hard_tripped";
+  reason: "reward_ended" | "below_threshold" | "disabled";
   timestamp: Date;
 }>;
 
@@ -212,17 +213,18 @@ export type MarketFillTrippedEvent = Readonly<{
   timestamp: Date;
 }>;
 
-// ─── Circuit Breaker Events (unchanged from MM bot) ──────────────────
+// ─── Circuit Breaker Events ──────────────────────────────────────────
+//
+// Only per-market anomaly breaker remains. Portfolio-level hard stops
+// (drawdown, daily loss, exposure cap) were removed — they relied on
+// valuing stranded inventory in portfolio PnL, which caused spurious
+// trips at boot. Per-market FILL_TRIPPED + capital allocator limits
+// already cover the real failure modes.
 
 export type CircuitTrippedEvent = Readonly<{
   marketId: MarketId;
-  reason:
-    | "daily_loss"
-    | "anomaly"
-    | "portfolio_drawdown"
-    | "max_exposure";
+  reason: "anomaly";
   details: string;
-  hard: boolean;
   timestamp: Date;
 }>;
 
@@ -236,12 +238,6 @@ export type CircuitResetEvent = Readonly<{
 export type SnapshotMarketEvent = Readonly<{
   marketId: MarketId;
   trigger: "fill" | "dump" | "circuit_trip" | "circuit_reset" | "phase_change";
-  timestamp: Date;
-}>;
-
-export type DailyResetEvent = Readonly<{
-  previousDayPnl: number;
-  newStartingPnl: number;
   timestamp: Date;
 }>;
 
@@ -260,11 +256,6 @@ export type TickSpreadEvent = Readonly<{
 
 export type TickRiskEvent = Readonly<{
   marketId: MarketId;
-  tickCount: number;
-  timestamp: Date;
-}>;
-
-export type TickPortfolioRiskEvent = Readonly<{
   tickCount: number;
   timestamp: Date;
 }>;
@@ -296,12 +287,10 @@ export type BotEvents = {
   "circuit:reset": [event: CircuitResetEvent];
   // System
   "snapshot:market": [event: SnapshotMarketEvent];
-  "daily:reset": [event: DailyResetEvent];
   "markets:refreshed": [event: MarketsRefreshedEvent];
   // Ticks
   "tick:spread": [event: TickSpreadEvent];
   "tick:risk": [event: TickRiskEvent];
-  "tick:portfolio-risk": [event: TickPortfolioRiskEvent];
 };
 
 export type BotEventName = keyof BotEvents;

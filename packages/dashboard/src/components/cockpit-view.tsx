@@ -15,7 +15,7 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
-import { cn, fmtUsdc, fmtPct, fmtCents, fmtRelTime, fmtCountdown } from "@/lib/utils";
+import { cn, fmtUsdc, fmtPct, fmtCents, fmtRelTime, fmtCountdown, fmtTokenSize } from "@/lib/utils";
 
 // ─── Types ────────────────────────────────────────────────────────
 
@@ -52,6 +52,7 @@ type MarketConfig = {
   yesTokenId: string;
   noTokenId: string;
   volume24h: number;
+  bidVol24h: number;
   /**
    * Reward pool share (0–1). Preferred source: real-time computation from
    * actual open orders + live book (both YES bids and NO bids).
@@ -68,10 +69,9 @@ type MarketState = {
   noBalance: number;
   netExposure: number;
   positionUtilPct: number;
-  realizedPnl: number;
-  unrealizedPnl: number;
+  /** Cashflow P&L from activity feed: Σ SELL.usdcSize − Σ BUY.usdcSize. */
+  pnl: number;
   tripped: boolean;
-  hardTripped: boolean;
   reason: string | null;
   updatedAt: string;
 } | null;
@@ -112,20 +112,16 @@ type MarketRow = {
   totalDumpCost: number;
   recentTrades: MarketTrade[];
   shieldUsdc: number;
+  queueAheadUsdc: number;
   fillRisk: number;
-  recentFillRisk: number;
-};
-
-type CircuitTrip = {
-  marketId: string;
-  reason: string;
-  details: string;
-  timestamp: string;
+  expectedDailyReward: number;
+  expectedFillsPerDay: number;
+  dumpCostPerDay: number;
+  feeCostPerDay: number;
+  compositeScore: number;
 };
 
 type Totals = {
-  totalRealized: number;
-  totalUnrealized: number;
   totalPnl: number;
   dailyPnl: number;
   totalEpochRewards: number;
@@ -146,7 +142,6 @@ type CockpitData = {
   liveApiErrors: string[];
   markets: MarketRow[];
   totals: Totals;
-  circuitTrips: CircuitTrip[];
   recentFillTrips: FillTrip[];
 };
 
@@ -209,7 +204,6 @@ function MarketStatusBadge({
   config: MarketConfig;
   state: MarketState;
 }): React.JSX.Element {
-  if (state?.hardTripped) return <Badge variant="danger">Hard Tripped</Badge>;
   if (state?.tripped) return <Badge variant="warning">Tripped</Badge>;
   if (config.status === "ACTIVE") return <Badge variant="success">Active</Badge>;
   if (config.status === "DISABLED") return <Badge variant="danger">Disabled</Badge>;
@@ -244,6 +238,7 @@ function DepthLadder({
   noTokenId,
   midpoint,
   rewardsMaxSpread,
+  queueAheadUsdc,
 }: {
   liveBook: LiveBook;
   openOrders: OpenOrder[];
@@ -251,6 +246,7 @@ function DepthLadder({
   noTokenId: string;
   midpoint: number | null;
   rewardsMaxSpread: number;
+  queueAheadUsdc: number;
 }): React.JSX.Element {
   if (!liveBook) {
     return (
@@ -332,15 +328,6 @@ function DepthLadder({
   const zoneLo = mid - v;
   const zoneHi = mid + v;
 
-  // ── Size formatter ─────────────────────────────────────────────
-  function fmtSize(n: number): string {
-    if (n >= 1_000) {
-      const k = n / 1000;
-      return `${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1)}k`;
-    }
-    return n.toFixed(0);
-  }
-
   // ── USDC formatter (compact, no cents needed for book display) ──
   function fmtBookUsdc(n: number): string {
     if (n >= 1_000) {
@@ -413,7 +400,7 @@ function DepthLadder({
               ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
               : "bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300",
           )}>
-            ours&nbsp;{fmtSize(ourSize)}&nbsp;<span className="opacity-50 font-normal text-[10px]">·</span>&nbsp;<span className="opacity-75 font-normal">{fmtBookUsdc(ourSize * level.price)}</span>
+            ours&nbsp;{fmtTokenSize(ourSize)}&nbsp;<span className="opacity-50 font-normal text-[10px]">·</span>&nbsp;<span className="opacity-75 font-normal">{fmtBookUsdc(ourSize * level.price)}</span>
           </span>
         )}
 
@@ -425,7 +412,7 @@ function DepthLadder({
 
         {/* cumulative size + USDC value */}
         <span className="relative z-10 shrink-0 text-sm text-right text-muted-foreground tabular-nums whitespace-nowrap">
-          {fmtSize(level.cumulative)}
+          {fmtTokenSize(level.cumulative)}
           <span className="opacity-40 mx-0.5">·</span>
           <span className="opacity-75">{fmtBookUsdc(level.cumulativeUsdc)}</span>
         </span>
@@ -454,6 +441,14 @@ function DepthLadder({
       <div className="flex items-center gap-2 pl-6 pr-2 py-[3px] bg-secondary/50 border-y border-border">
         <span className="text-xs text-muted-foreground font-medium">mid</span>
         <span className="font-mono text-xs font-semibold">{fmtCents(mid)}</span>
+        {queueAheadUsdc > 0 && (
+          <span
+            className="text-xs font-mono text-cyan-600 dark:text-cyan-400"
+            title="USDC queued ahead of our BUY at the shielded tick — the actual FIFO protection. Denominator of fill risk."
+          >
+            {fmtBookUsdc(queueAheadUsdc)}&nbsp;ahead
+          </span>
+        )}
         <span className="text-xs text-amber-500 ml-auto">zone ±{fmtPct(v)}</span>
       </div>
 
@@ -488,44 +483,95 @@ function DepthLadder({
 function ActivityPanel({
   trades,
   shieldUsdc,
+  queueAheadUsdc,
+  bidVol24h,
 }: {
   trades: MarketTrade[];
   shieldUsdc: number;
+  queueAheadUsdc: number;
+  bidVol24h: number;
 }): React.JSX.Element {
   const notionals = trades.map((t) => t.size * t.price);
-  const scaleMax = shieldUsdc > 0 ? shieldUsdc : Math.max(...notionals, 1);
+  // Scale bars against queue-ahead: what % of our actual FIFO protection does this trade eat?
+  // Falls back to shieldUsdc (the threshold) when queueAheadUsdc is unavailable.
+  const scaleMax = queueAheadUsdc > 0 ? queueAheadUsdc
+    : shieldUsdc > 0 ? shieldUsdc
+    : Math.max(...notionals, 1);
   const totalNotional = notionals.reduce((s, n) => s + n, 0);
   const buyCount = trades.filter((t) => t.side === "BUY").length;
   const sellCount = trades.length - buyCount;
   const maxNotional = notionals.length > 0 ? Math.max(...notionals) : 0;
-  const maxPct = shieldUsdc > 0 ? (maxNotional / shieldUsdc) * 100 : 0;
+  // maxPct: largest single trade as % of the queue ahead (= 1 fill-worth)
+  const maxPct = scaleMax > 0 ? (maxNotional / scaleMax) * 100 : 0;
+
+  function fmtNotional(n: number): string {
+    return n < 1 ? `${(n * 100).toFixed(0)}¢` : fmtUsdc(n);
+  }
 
   return (
     <div className="flex flex-col gap-2 min-h-0">
-      <div className="flex items-center justify-between flex-wrap gap-x-2">
-        <div className="flex items-center gap-2 text-muted-foreground">
-          <span className="font-mono text-sm font-semibold text-foreground">
-            {totalNotional < 1 ? `${(totalNotional * 100).toFixed(0)}¢` : fmtUsdc(totalNotional)}
-          </span>
-          <span className="text-border">·</span>
-          <span className={cn("text-sm font-semibold", buyCount >= sellCount ? "text-emerald-500" : "text-muted-foreground")}>
-            {buyCount} buys
-          </span>
-          <span className="text-xs text-border">/</span>
-          <span className={cn("text-sm font-semibold", sellCount > buyCount ? "text-rose-500" : "text-muted-foreground")}>
-            {sellCount} sells
-          </span>
-        </div>
-        <div className={cn(
-          "flex items-center gap-1 rounded px-2 py-1 text-sm font-semibold",
-          maxPct >= 100 ? "bg-rose-100 dark:bg-rose-900/40 text-rose-600 dark:text-rose-400"
-            : maxPct >= 50 ? "bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400"
-            : "bg-emerald-100 dark:bg-emerald-900/40 text-emerald-600 dark:text-emerald-400",
-        )}>
+      {/* ── Header row: label · totals · badges ──────────────────── */}
+      <div className="flex items-center gap-2">
+        {/* Section label — same visual weight as sibling panels */}
+        <span className="text-xs font-medium text-muted-foreground uppercase tracking-wide shrink-0">
+          Market activity
+        </span>
+        <span className="text-border text-xs">·</span>
+        {/* Totals */}
+        <span className="font-mono text-sm font-semibold text-foreground">
+          {fmtNotional(totalNotional)}
+        </span>
+        <span className={cn("text-sm font-semibold", buyCount >= sellCount ? "text-emerald-500" : "text-muted-foreground")}>
+          {buyCount} buys
+        </span>
+        <span className="text-xs text-border">/</span>
+        <span className={cn("text-sm font-semibold", sellCount > buyCount ? "text-rose-500" : "text-muted-foreground")}>
+          {sellCount} sells
+        </span>
+        {/* Shield badge pushed to the right */}
+        <div
+          className={cn(
+            "ml-auto inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-semibold leading-none",
+            maxPct >= 100 ? "bg-rose-100 dark:bg-rose-900/40 text-rose-600 dark:text-rose-400"
+              : maxPct >= 50 ? "bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400"
+              : "bg-emerald-100 dark:bg-emerald-900/40 text-emerald-600 dark:text-emerald-400",
+          )}
+          title="Depth shield threshold — minimum queue required before placing"
+        >
           <span>🛡</span>
           <span>{fmtUsdc(shieldUsdc)}</span>
         </div>
       </div>
+
+      {/* 24h bid-consuming volume — always visible */}
+      <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
+        <span>Bid vol 24h</span>
+        <span className="font-mono font-medium text-foreground">
+          ${fmtTokenSize(bidVol24h)}
+        </span>
+        {queueAheadUsdc > 0 && (() => {
+          const rate = bidVol24h / 24 / queueAheadUsdc;
+          const rateStr = rate < 0.1 ? "<0.1" : rate < 10 ? rate.toFixed(1) : rate.toFixed(0);
+          return (
+            <>
+              <span className="text-border">·</span>
+              <span
+                className={cn(
+                  "font-mono",
+                  rate >= 2 ? "text-rose-500"
+                    : rate >= 0.5 ? "text-amber-500"
+                    : "text-emerald-600 dark:text-emerald-400",
+                )}
+                title="Estimated queue-eats per hour: (bid vol / 24h) ÷ queue ahead"
+              >
+                ≈{rateStr}×/hr
+              </span>
+            </>
+          );
+        })()}
+      </div>
+
+      {/* Trade list */}
       <div className="flex-1 overflow-y-auto divide-y divide-border/50 min-h-0">
         {trades.length === 0 ? (
           <p className="text-xs text-muted-foreground py-2">No recent trades</p>
@@ -534,7 +580,8 @@ function ActivityPanel({
             const isBuy = t.side === "BUY";
             const notional = t.size * t.price;
             const barPct = Math.min(100, Math.round((notional / scaleMax) * 100));
-            const exceedsShield = shieldUsdc > 0 && notional >= shieldUsdc;
+            // Red bar: trade alone would eat our entire queue protection
+            const dangerousTrade = scaleMax > 0 && notional >= scaleMax;
             return (
               <div key={t.id} className="flex items-center gap-1.5 py-1 text-sm font-mono">
                 <span className={cn("shrink-0 font-semibold w-8 text-center", isBuy ? "text-emerald-500" : "text-rose-500")}>
@@ -542,11 +589,13 @@ function ActivityPanel({
                 </span>
                 <span className="w-10 shrink-0">{fmtCents(t.price)}</span>
                 <div className="flex-1 h-1.5 bg-secondary rounded-full overflow-hidden">
-                  <div className={cn("h-full rounded-full", exceedsShield ? "bg-rose-500" : isBuy ? "bg-emerald-400" : "bg-rose-400")}
-                    style={{ width: `${barPct.toString()}%` }} />
+                  <div
+                    className={cn("h-full rounded-full", dangerousTrade ? "bg-rose-500" : isBuy ? "bg-emerald-400" : "bg-rose-400")}
+                    style={{ width: `${barPct.toString()}%` }}
+                  />
                 </div>
-                <span className={cn("w-14 text-right shrink-0", exceedsShield ? "text-rose-500 font-semibold" : "text-muted-foreground")}>
-                  {notional < 1 ? `${(notional * 100).toFixed(0)}¢` : fmtUsdc(notional)}
+                <span className={cn("w-14 text-right shrink-0", dangerousTrade ? "text-rose-500 font-semibold" : "text-muted-foreground")}>
+                  {fmtNotional(notional)}
                 </span>
                 <span className="text-muted-foreground shrink-0 w-16 text-right whitespace-nowrap">
                   {fmtRelTime(t.timestamp)}
@@ -556,12 +605,12 @@ function ActivityPanel({
           })
         )}
       </div>
-      {shieldUsdc > 0 && (
-        <div className="flex items-center justify-between text-xs text-muted-foreground pt-0.5 border-t border-border/40">
-          <span>bar width = % of shield</span>
-          <span className="font-mono">{maxPct > 0 ? `peak ${maxPct.toFixed(0)}%` : "no trades"}</span>
-        </div>
-      )}
+
+      {/* Footer: scale reference */}
+      <div className="flex items-center justify-between text-xs text-muted-foreground pt-0.5 border-t border-border/40">
+        <span>bar width = % of {queueAheadUsdc > 0 ? "queue ahead" : "shield"}</span>
+        <span className="font-mono">{maxPct > 0 ? `peak ${maxPct.toFixed(0)}%` : "no trades"}</span>
+      </div>
     </div>
   );
 }
@@ -588,32 +637,21 @@ function RewardsHero({
 
   return (
     <div className="relative overflow-hidden rounded-xl border border-border bg-gradient-to-br from-slate-900 via-indigo-950/30 to-slate-900 px-6 py-5">
-      {/* Decorative concentric rings — mirroring Polymarket's gauge motif */}
-      <div className="pointer-events-none absolute right-5 top-1/2 -translate-y-1/2 opacity-20">
-        <div className="w-28 h-28 rounded-full border-2 border-indigo-400 flex items-center justify-center">
-          <div className="w-20 h-20 rounded-full border-2 border-indigo-400 flex items-center justify-center">
-            <div className="w-12 h-12 rounded-full border-2 border-indigo-400 flex items-center justify-center">
-              <Zap className="h-5 w-5 text-indigo-300" />
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <div className="relative z-10 flex items-center justify-between gap-4">
+      <div className="flex items-center justify-between gap-4">
         {/* Left: big earned number */}
         <div>
-          <div className="flex items-center gap-1.5 text-base text-muted-foreground">
+          <div className="flex items-center gap-1.5 text-sm text-white/60 mb-1">
             <Zap className="h-3.5 w-3.5 text-amber-400" />
             <span>Daily rewards</span>
           </div>
-          <div className="mt-1 text-4xl font-bold tabular-nums tracking-tight">
+          <div className="text-4xl font-bold tabular-nums tracking-tight text-white">
             {fmtUsdc(totals.totalEpochRewards)}
           </div>
-          <div className="mt-1.5 flex items-center gap-2 text-sm text-muted-foreground flex-wrap">
+          <div className="mt-1.5 flex items-center gap-2 text-sm text-white/50 flex-wrap">
             <span>{today} · earned today</span>
             {projectedDaily > 0 && (
               <>
-                <span className="text-border">·</span>
+                <span className="opacity-40">·</span>
                 <span className="text-emerald-400 font-medium">
                   ≈{fmtUsdc(projectedDaily)}/day projected
                 </span>
@@ -628,14 +666,14 @@ function RewardsHero({
             <div className="text-[26px] font-bold tabular-nums text-emerald-400">
               {totals.activeMarkets}
             </div>
-            <div className="text-xs text-muted-foreground">active markets</div>
+            <div className="text-xs text-white/50">active markets</div>
           </div>
           {totals.totalSpreadCost > 0 && (
             <div className="text-right">
               <div className="text-base font-semibold tabular-nums text-rose-400">
                 −{fmtUsdc(totals.totalSpreadCost)}
               </div>
-              <div className="text-xs text-muted-foreground">spread cost</div>
+              <div className="text-xs text-white/50">spread cost</div>
             </div>
           )}
         </div>
@@ -656,18 +694,14 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
     spread,
     liveBook,
     openOrders,
-    fillCount,
-    dumpCount,
-    totalDumpCost,
     recentTrades,
     shieldUsdc,
+    queueAheadUsdc,
   } = row;
 
-  const isTripped = state?.tripped || state?.hardTripped;
+  const isTripped = state?.tripped ?? false;
   const isInitializing = state === null && liveBook === null;
-  const realizedPnl = state?.realizedPnl ?? 0;
-  const unrealizedPnl = state?.unrealizedPnl ?? 0;
-  const totalPnl = realizedPnl + unrealizedPnl;
+  const totalPnl = state?.pnl ?? 0;
   const epochEarnings = earnings ? Number(earnings.rewardsUsdc) : 0;
 
   // The server already picked the best available share factor with priority:
@@ -706,7 +740,6 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
         <div className="flex items-start justify-between gap-2">
           <CardTitle className="text-base leading-tight">{config.title}</CardTitle>
           <div className="flex items-center gap-1.5 shrink-0">
-            {config.negRisk && <Badge variant="violet">NegRisk</Badge>}
             <MarketStatusBadge config={config} state={state} />
           </div>
         </div>
@@ -737,17 +770,27 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
               noTokenId={config.noTokenId}
               midpoint={state?.midpoint ?? null}
               rewardsMaxSpread={config.rewardsMaxSpread}
+              queueAheadUsdc={queueAheadUsdc}
             />
 
-            {spread !== null && (
-              <div className="flex items-center justify-between text-xs text-muted-foreground">
+            <div className="flex items-center justify-between text-xs text-muted-foreground">
+              {spread !== null ? (
                 <span>Spread {fmtPct(spread.totalSpread)} · zone {fmtPct(config.rewardsMaxSpread)}</span>
-                <span>{spread.trigger}</span>
-              </div>
-            )}
+              ) : (
+                <span>Zone ±{fmtPct(config.rewardsMaxSpread)}</span>
+              )}
+              <span className="tabular-nums">
+                {spread !== null && (
+                  <span className="mr-1.5">
+                    {spread.trigger.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase())}
+                  </span>
+                )}
+                {state !== null && <span className="opacity-60">{fmtRelTime(state.updatedAt)}</span>}
+              </span>
+            </div>
 
             {/* Bot P&L */}
-            <div className="rounded-md bg-secondary/50 px-3 py-2 space-y-1">
+            <div className="rounded-md bg-secondary/50 px-3 py-2">
               <div className="flex items-center justify-between text-sm">
                 <span className="text-muted-foreground">Total P&L</span>
                 <span className={cn(
@@ -757,92 +800,87 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
                   {fmtUsdc(totalPnl, true)}
                 </span>
               </div>
-              {unrealizedPnl !== 0 && (
-                <div className="flex items-center justify-between text-xs text-muted-foreground">
-                  <span>realized {fmtUsdc(realizedPnl, true)}</span>
-                  <span className={unrealizedPnl >= 0 ? "text-emerald-500" : "text-amber-500"}>
-                    open {fmtUsdc(unrealizedPnl, true)}
-                  </span>
-                </div>
-              )}
-              <div className="flex items-center justify-between text-xs text-muted-foreground">
-                <span>{fillCount} fills · {dumpCount} dumps</span>
-                <span className={totalDumpCost > 0 ? "text-rose-500" : ""}>
-                  {totalDumpCost > 0 ? `−${fmtUsdc(totalDumpCost)} cost` : "no dumps"}
-                </span>
-              </div>
             </div>
 
             {/* Rewards — pool share + epoch earnings */}
-            <div className="rounded-md bg-secondary/50 px-3 py-2 space-y-1.5">
-              {/* Header */}
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-1 text-sm text-muted-foreground">
-                  <Zap className="h-3 w-3" />
-                  <span className="font-medium">Rewards</span>
+            <div className="relative overflow-hidden rounded-md bg-gradient-to-br from-slate-900 via-indigo-950/40 to-slate-900 border border-indigo-900/40 px-3 py-2.5 space-y-2">
+              {/* Decorative rings — no icon */}
+              <div className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 opacity-10">
+                <div className="w-16 h-16 rounded-full border border-indigo-400 flex items-center justify-center">
+                  <div className="w-10 h-10 rounded-full border border-indigo-400" />
                 </div>
-                {/* Source badge */}
+              </div>
+
+              {/* Header: label + source badge */}
+              <div className="relative z-10 flex items-center justify-between">
+                <div className="flex items-center gap-1.5">
+                  <Zap className="h-3 w-3 text-amber-400" />
+                  <span className="text-sm font-semibold text-white/90">Rewards</span>
+                </div>
                 {shareSource !== null && (
                   <span className={cn(
                     "text-xs font-semibold px-1.5 py-0.5 rounded",
                     shareSource === "live"
-                      ? "bg-emerald-100 dark:bg-emerald-900/40 text-emerald-700 dark:text-emerald-400"
+                      ? "bg-emerald-500/20 text-emerald-400"
                       : shareSource === "actual"
-                      ? "bg-blue-100 dark:bg-blue-900/40 text-blue-700 dark:text-blue-400"
-                      : "bg-secondary text-muted-foreground",
+                      ? "bg-blue-500/20 text-blue-400"
+                      : "bg-white/10 text-white/50",
                   )}>
-                    {shareSource === "live" ? "live" : shareSource === "actual" ? "actual" : "est"}
+                    {shareSource === "live" ? "Live" : shareSource === "actual" ? "Actual" : "Est"}
                   </span>
                 )}
               </div>
 
-
-              {/* Pool share */}
-              <div className="flex items-center justify-between text-sm">
-                <span className="text-muted-foreground">Pool share</span>
-                <div className="flex items-center gap-2">
-                  {estDailyUsdc !== null && (
-                    <span className="font-mono text-xs text-muted-foreground">
-                      ≈{fmtUsdc(estDailyUsdc)}/day
-                    </span>
-                  )}
-                  {displaySharePct !== null ? (
-                    <span className={cn(
-                      "font-mono font-semibold",
-                      displaySharePct >= 5 ? "text-emerald-600"
-                        : displaySharePct >= 1 ? "text-amber-600"
-                        : "text-rose-500",
-                    )}>
-                      {displaySharePct >= 10
-                        ? `${displaySharePct.toFixed(1)}%`
-                        : displaySharePct < 0.01
-                        ? "<0.01%"
-                        : `${displaySharePct.toFixed(2)}%`}
-                    </span>
-                  ) : (
-                    <span className="text-muted-foreground font-mono">—</span>
-                  )}
+              {/* Earned today — hero value */}
+              <div className="relative z-10 flex items-end justify-between gap-2">
+                <div>
+                  <div className="text-2xl font-bold tabular-nums tracking-tight text-white">
+                    {fmtUsdc(epochEarnings)}
+                  </div>
+                  <div className="text-xs text-white/50 mt-0.5">earned today</div>
                 </div>
+                {estDailyUsdc !== null && (
+                  <div className="text-right pb-0.5">
+                    <div className="text-sm font-semibold tabular-nums text-emerald-400">
+                      ≈{fmtUsdc(estDailyUsdc)}/day
+                    </div>
+                    <div className="text-xs text-white/40">projected</div>
+                  </div>
+                )}
               </div>
 
-              {/* Earned today */}
-              <div className="flex items-center justify-between text-sm">
-                <span className="text-muted-foreground">Earned today</span>
-                <div className="flex items-center gap-2">
-                  {actualRatePerDay > 0 && (
-                    <span className="font-mono text-xs text-muted-foreground">
-                      {fmtUsdc(actualRatePerDay)}/day
-                    </span>
-                  )}
-                  <span className={cn(
-                    "font-semibold font-mono tabular-nums",
-                    epochEarnings > 0
-                      ? "text-blue-600 dark:text-blue-400"
-                      : "text-muted-foreground",
-                  )}>
-                    {fmtUsdc(epochEarnings)}
+              {/* Divider */}
+              <div className="relative z-10 border-t border-white/10" />
+
+              {/* Pool size */}
+              {config.ratePerDay > 0 && (
+                <div className="relative z-10 flex items-center justify-between text-xs">
+                  <span className="text-white/50">Pool size</span>
+                  <span className="font-mono text-white/70">
+                    {fmtUsdc(config.ratePerDay)}/day
                   </span>
                 </div>
+              )}
+
+              {/* Pool share */}
+              <div className="relative z-10 flex items-center justify-between text-xs">
+                <span className="text-white/50">Pool share</span>
+                {displaySharePct !== null ? (
+                  <span className={cn(
+                    "font-mono font-semibold",
+                    displaySharePct >= 5 ? "text-emerald-400"
+                      : displaySharePct >= 1 ? "text-amber-400"
+                      : "text-rose-400",
+                  )}>
+                    {displaySharePct >= 10
+                      ? `${displaySharePct.toFixed(1)}%`
+                      : displaySharePct < 0.01
+                      ? "<0.01%"
+                      : `${displaySharePct.toFixed(2)}%`}
+                  </span>
+                ) : (
+                  <span className="text-white/40 font-mono">—</span>
+                )}
               </div>
             </div>
 
@@ -852,17 +890,11 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
                 <span>Starts in <strong>{fmtCountdown(config.eventStartTime)}</strong></span>
               </div>
             )}
-
-            {state !== null && (
-              <p className="text-xs text-muted-foreground">
-                Updated {fmtRelTime(state.updatedAt)}
-              </p>
-            )}
           </div>
 
           {/* ── RIGHT: market activity feed ───────────────────── */}
           <div className="space-y-1.5">
-            {/* Mobile: tap-to-expand toggle */}
+            {/* Mobile: tap-to-expand toggle — label lives inside ActivityPanel header now */}
             <button
               type="button"
               onClick={() => setActivityOpen((o) => !o)}
@@ -878,13 +910,14 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
                 )}
               />
             </button>
-            {/* Desktop: always-visible label */}
-            <p className="hidden md:block text-xs font-medium text-muted-foreground uppercase tracking-wide">
-              Market activity
-            </p>
             {/* Panel: hidden on mobile until expanded, always shown on desktop */}
             <div className={cn(activityOpen ? "block" : "hidden", "md:block")}>
-              <ActivityPanel trades={recentTrades} shieldUsdc={shieldUsdc} />
+              <ActivityPanel
+                trades={recentTrades}
+                shieldUsdc={shieldUsdc}
+                queueAheadUsdc={queueAheadUsdc}
+                bidVol24h={config.bidVol24h}
+              />
             </div>
           </div>
 
@@ -913,9 +946,14 @@ export function CockpitView(): React.JSX.Element {
 
   const totals = data?.totals;
   const markets = data?.markets ?? [];
-  const circuitTrips = data?.circuitTrips ?? [];
-  const recentTrips = circuitTrips.slice(0, 5);
   const recentFillTrips = data?.recentFillTrips ?? [];
+
+  // Projected daily: Σ ratePerDay × marketShareFactor across all markets.
+  // Uses the best available share source per market (live → actual → scanner).
+  const projectedDaily = markets.reduce(
+    (sum, m) => sum + m.config.ratePerDay * m.config.marketShareFactor,
+    0,
+  );
   const hasLiveData = data?.hasLiveData ?? false;
   const liveApiErrors = data?.liveApiErrors ?? [];
 
@@ -966,68 +1004,37 @@ export function CockpitView(): React.JSX.Element {
         </div>
       )}
 
-      {/* ── Top-level stats (24h, sourced from Polymarket activity API) ── */}
+      {/* ── Rewards hero + secondary stat strip ─────────────── */}
       {totals !== undefined && (
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-          <StatCard
-            label="Today's Rewards"
-            value={fmtUsdc(totals.totalEpochRewards)}
-            sub="earned today"
-            positive={totals.totalEpochRewards > 0 ? true : null}
-            accent="blue"
-          />
-          <StatCard
-            label="24h P&L"
-            value={activityStats ? fmtUsdc(activityStats.h24.pnlUsdc, true) : "—"}
-            sub="realized from trades"
-            positive={
-              activityStats
-                ? activityStats.h24.pnlUsdc > 0 ? true : activityStats.h24.pnlUsdc < 0 ? false : null
-                : null
-            }
-            icon={TrendingUp}
-          />
-          <StatCard
-            label="24h Fills"
-            value={activityStats ? activityStats.h24.fillCount.toString() : "—"}
-            sub="buy orders filled"
-            positive={null}
-            icon={Activity}
-          />
-          <StatCard
-            label="Active Markets"
-            value={totals.activeMarkets.toString()}
-            sub="markets"
-            positive={totals.activeMarkets > 0 ? true : null}
-          />
-        </div>
-      )}
-
-      {/* ── Circuit breaker alerts ─────────────────────────── */}
-      {recentTrips.length > 0 && (
-        <Card className="border-rose-300 dark:border-rose-800">
-          <CardHeader className="pb-2">
-            <CardTitle className="text-base text-rose-600 flex items-center gap-1.5">
-              <AlertTriangle className="h-4 w-4" />
-              Recent Circuit Trips
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-2">
-              {recentTrips.map((trip, i) => (
-                <div key={i} className="flex items-start justify-between text-sm gap-2">
-                  <div>
-                    <span className="font-medium">{trip.reason}</span>
-                    <span className="text-muted-foreground ml-2">{trip.details}</span>
-                  </div>
-                  <span className="text-muted-foreground shrink-0">
-                    {fmtRelTime(trip.timestamp)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </CardContent>
-        </Card>
+        <>
+          <RewardsHero totals={totals} markets={markets} />
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <StatCard
+              label="Today's P&L"
+              value={activityStats ? fmtUsdc(activityStats.h24.pnlUsdc, true) : "—"}
+              sub="realized from trades"
+              positive={
+                activityStats
+                  ? activityStats.h24.pnlUsdc > 0 ? true : activityStats.h24.pnlUsdc < 0 ? false : null
+                  : null
+              }
+              icon={TrendingUp}
+            />
+            <StatCard
+              label="Today's Fills"
+              value={activityStats ? activityStats.h24.fillCount.toString() : "—"}
+              sub="markets filled today"
+              positive={null}
+              icon={Activity}
+            />
+            <StatCard
+              label="Active Markets"
+              value={totals.activeMarkets.toString()}
+              sub="earning rewards"
+              positive={totals.activeMarkets > 0 ? true : null}
+            />
+          </div>
+        </>
       )}
 
       {/* ── Fill trip banner ───────────────────────────────── */}
@@ -1037,8 +1044,8 @@ export function CockpitView(): React.JSX.Element {
             <Zap className="h-4 w-4 shrink-0" />
             <span>
               {recentFillTrips.length === 1
-                ? "1 market was fill-tripped in the last 24h"
-                : `${recentFillTrips.length} markets were fill-tripped in the last 24h`}
+                ? "1 market was fill-tripped today"
+                : `${recentFillTrips.length} markets were fill-tripped today`}
             </span>
           </div>
           <div className="space-y-1">

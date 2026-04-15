@@ -53,12 +53,17 @@ function makeConfig(overrides = {}) {
     maxPosition: 10_000,
     eventStartTime: null,
     volume24h: 10_000,
+  bidVol24h: 5_000,
     depthBidUsdc: 5_000,
     depthAskUsdc: 5_000,
+    queueAheadUsdc: 0,
     shieldUsdc: 1_000,
     fillRisk: 0.1,
-    recentFillRisk: 0,
     marketShareFactor: 1,
+    expectedDailyReward: 100,
+    expectedFillsPerDay: 2.4,
+    dumpCostPerDay: 0,
+    feeCostPerDay: 0,
     compositeScore: 100,
     makerFeeRate: 0,
     ...overrides,
@@ -70,7 +75,6 @@ function buildHarness(marketState: MarketState, book: BookSide | undefined) {
   const botState: BotState = {
     markets: { [MARKET_ID]: marketState },
     marketConfigs: { [MARKET_ID]: makeConfig() as unknown as BotState["marketConfigs"][string] },
-    dailyStartingPnl: 0,
   };
   const store = {
     getState: vi.fn(() => botState),

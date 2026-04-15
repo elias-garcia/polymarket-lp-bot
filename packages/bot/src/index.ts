@@ -9,6 +9,8 @@ import { createHttpClobAdapter } from "./adapters/http-clob";
 import { createChainAdapter } from "./adapters/chain";
 import { createDbAdapter } from "./adapters/db";
 import { createEventLogger } from "./core/event-logger";
+import { createEventNotifier } from "./core/event-notifier";
+import { createNotifierFromEnv } from "./adapters/notifier";
 import { createHttpRewardsAdapter } from "./adapters/http-rewards";
 import {
   createTickEngine,
@@ -55,6 +57,8 @@ async function main(): Promise<void> {
   let clobAdapterRef: Awaited<ReturnType<typeof createHttpClobAdapter>> | undefined;
   let enginesRef: ReadonlyArray<{ stop(): Promise<void> }> = [];
   let eventLoggerRef: { destroy(): void } | undefined;
+  let eventNotifierRef: { destroy(): void } | undefined;
+  let notifierRef: import("./adapters/notifier").NotifierAdapter | undefined;
   let storeRef: { destroy(): void } | undefined;
   let dbRef: { close(): Promise<void> } | undefined;
   let shuttingDown = false;
@@ -64,6 +68,10 @@ async function main(): Promise<void> {
     shuttingDown = true;
 
     log.info({ signal }, "Shutting down...");
+
+    if (notifierRef !== undefined) {
+      await notifierRef.notify(`🛑 <b>Polymarket LP bot</b> stopped`);
+    }
 
     if (clobAdapterRef !== undefined) {
       try {
@@ -83,6 +91,7 @@ async function main(): Promise<void> {
       await engine.stop();
     }
 
+    eventNotifierRef?.destroy();
     eventLoggerRef?.destroy();
     storeRef?.destroy();
     await dbRef?.close();
@@ -122,14 +131,10 @@ async function main(): Promise<void> {
       config.rewardScanner.skipMarketsStartingWithinHours !== undefined
         ? config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000
         : undefined,
-    minRewardsMaxSpread: config.rewardScanner.minRewardsMaxSpread,
-    maxExpectedSvRatio: config.rewardScanner.maxExpectedSvRatio,
-    minCompetitiveness: config.rewardScanner.minCompetitiveness,
     bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
     depthShieldMultiplier: config.lp.depthShieldMultiplier,
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
     maxMakerFeeBps: config.rewardScanner.maxMakerFeeBps,
-    recentFillRiskWeight: config.rewardScanner.recentFillRiskWeight,
     maxDumpSlippage: config.lp.maxDumpSlippage,
     log: log.child("rewards"),
   });
@@ -230,6 +235,18 @@ async function main(): Promise<void> {
   // ── 4. Wire State Store ────────────────────────────────────────────
   const store = createStateStore(bus, config, reconciledState);
   storeRef = store;
+
+  // ── 4b. Wire Event Notifier (Telegram, optional) ───────────────────
+  const notifier = createNotifierFromEnv(log.child("notifier"));
+  notifierRef = notifier;
+  const eventNotifier = createEventNotifier({
+    bus,
+    store,
+    notifier,
+    log: log.child("event-notifier"),
+  });
+  eventNotifierRef = eventNotifier;
+  void notifier.notify("🚀 <b>Polymarket LP bot</b> started");
 
   // ── 5. Create WS Adapters ──────────────────────────────────────────
   const marketWs = createWsClobMarketAdapter({

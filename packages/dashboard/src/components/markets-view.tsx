@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect } from "react";
+import { createPortal } from "react-dom";
 import useSWR from "swr";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -22,10 +23,16 @@ type Candidate = {
   eventStartTime: string | null;
   minOrderSize: number | null;
   volume24h: number;
+  bidVol24h: number;
   depthBidUsdc: number;
   depthAskUsdc: number;
+  queueAheadUsdc: number;
   fillRisk: number;
   marketShareFactor: number;
+  expectedDailyReward: number;
+  expectedFillsPerDay: number;
+  dumpCostPerDay: number;
+  feeCostPerDay: number;
   compositeScore: number;
 };
 
@@ -57,13 +64,12 @@ const OUTCOME_STYLES: Record<string, OutcomeStyle> = {
   skipped_capital_too_low:         { label: "Capital Low",    variant: "outline",  className: "text-rose-600 border-rose-400" },
   skipped_starts_too_soon:         { label: "Starts Soon",    variant: "outline",  className: "text-orange-600 border-orange-400" },
   skipped_no_event_schedule:       { label: "No Schedule",    variant: "outline",  className: "text-slate-500 border-slate-400" },
-  skipped_spread_too_narrow:       { label: "Narrow Spread",  variant: "outline",  className: "text-slate-500 border-slate-400" },
-  skipped_sv_too_high:             { label: "S/V Too High",   variant: "outline",  className: "text-slate-500 border-slate-400" },
-  skipped_no_depth_room:           { label: "No Depth Room",  variant: "outline",  className: "text-slate-500 border-slate-400" },
-  skipped_low_competitiveness:     { label: "Low Comp",       variant: "outline",  className: "text-slate-500 border-slate-400" },
   skipped_clob_failed:             { label: "CLOB Error",     variant: "outline",  className: "text-rose-600 border-rose-400" },
   skipped_token_ids:               { label: "Missing Tokens", variant: "outline",  className: "text-rose-600 border-rose-400" },
-  skipped_insufficient_bid_depth:  { label: "Low Bid Depth",  variant: "outline",  className: "text-orange-600 border-orange-400" },
+  skipped_shield_unsatisfiable:    { label: "Shield Unsatisfiable", variant: "outline",  className: "text-orange-600 border-orange-400" },
+  skipped_zone_too_narrow:         { label: "Zone Too Narrow",  variant: "outline",  className: "bg-violet-50 text-violet-700 border-violet-300 dark:bg-violet-950/30 dark:text-violet-300 dark:border-violet-700" },
+  // Synthetic outcome rendered client-side when an event has already started.
+  event_started:                   { label: "Started",          variant: "outline",  className: "bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800/40 dark:text-slate-400 dark:border-slate-600" },
   skipped_midpoint_out_of_range:   { label: "Mid Out of Range", variant: "outline", className: "text-slate-500 border-slate-400" },
   skipped_high_maker_fee:          { label: "High Maker Fee",   variant: "outline", className: "text-rose-600 border-rose-400" },
   skipped_thin_dump_book:          { label: "Thin Dump Book",   variant: "outline", className: "text-orange-600 border-orange-400" },
@@ -100,7 +106,6 @@ function fmtVolume(n: number): string {
 }
 
 function fmtDepth(n: number): string {
-  if (n === 0) return "—";
   if (n >= 1_000) return `$${(n / 1_000).toFixed(1)}K`;
   return `$${n.toFixed(0)}`;
 }
@@ -127,19 +132,13 @@ const fetcher = (url: string) => fetch(url).then((r) => r.json()) as Promise<Sca
 
 // ─── Sorting ──────────────────────────────────────────────────────
 
-type SortKey = "rank" | "ratePerDay" | "competitiveness" | "compositeScore" | "rewardScore" | "rewardsMaxSpread" | "depthBidUsdc" | "fillRisk" | "marketShareFactor" | "minOrderSize" | "volume24h";
+type SortKey = "rank" | "ratePerDay" | "competitiveness" | "compositeScore" | "rewardScore" | "fillRisk" | "marketShareFactor" | "bidVol24h" | "depthBidUsdc" | "queueAheadUsdc";
 type SortDir = "asc" | "desc";
 
 function sortCandidates(candidates: Candidate[], key: SortKey, dir: SortDir): Candidate[] {
   return [...candidates].sort((a, b) => {
-    let av: number, bv: number;
-    if (key === "minOrderSize") {
-      av = a.minOrderSize ?? 0;
-      bv = b.minOrderSize ?? 0;
-    } else {
-      av = a[key] as number;
-      bv = b[key] as number;
-    }
+    const av = a[key] as number;
+    const bv = b[key] as number;
     return dir === "asc" ? av - bv : bv - av;
   });
 }
@@ -180,35 +179,66 @@ function Th({ col, label, align = "right", sortKey, sortDir, onSort }: {
 // overflow:auto table container — an absolutely-positioned tooltip would be
 // clipped at the container boundary.
 
-type TooltipPos = { x: number; y: number };
-
 function DetailTooltip({ detail, children }: { detail: string; children: React.ReactNode }) {
-  const [pos, setPos] = useState<TooltipPos | null>(null);
+  const [pos, setPos] = useState<{ triggerCenter: number; triggerTop: number } | null>(null);
+  const [mounted, setMounted] = useState(false);
+
+  useEffect(() => { setMounted(true); }, []);
 
   const handleEnter = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
-    setPos({ x: rect.left + rect.width / 2, y: rect.top });
+    setPos({
+      triggerCenter: rect.left + rect.width / 2,
+      triggerTop: rect.top,
+    });
   }, []);
 
   const handleLeave = useCallback(() => setPos(null), []);
 
+  // Compute clamped bubble position relative to the viewport. The bubble is
+  // portaled to document.body so no ancestor's transform / backdrop-filter /
+  // overflow can influence its containing block.
+  const TOOLTIP_MAX_WIDTH = 360;
+  const VIEWPORT_MARGIN = 8;
+
+  let bubbleLeft = 0;
+  let arrowOffset = 0;
+  if (pos !== null && typeof window !== "undefined") {
+    const viewportW = window.innerWidth;
+    const halfW = Math.min(TOOLTIP_MAX_WIDTH, viewportW - VIEWPORT_MARGIN * 2) / 2;
+    const minCenter = VIEWPORT_MARGIN + halfW;
+    const maxCenter = viewportW - VIEWPORT_MARGIN - halfW;
+    const clampedCenter = Math.min(Math.max(pos.triggerCenter, minCenter), maxCenter);
+    bubbleLeft = clampedCenter;
+    arrowOffset = pos.triggerCenter - clampedCenter;
+  }
+
   return (
     <div className="inline-block" onMouseEnter={handleEnter} onMouseLeave={handleLeave}>
       {children}
-      {pos !== null && (
+      {mounted && pos !== null && createPortal(
         <div
           className="fixed z-[200] pointer-events-none"
           style={{
-            left: pos.x,
-            top: pos.y,
+            left: bubbleLeft,
+            top: pos.triggerTop,
             transform: "translate(-50%, calc(-100% - 6px))",
           }}
         >
-          <div className="bg-card text-card-foreground border border-border rounded-md px-2.5 py-1.5 text-xs font-mono shadow-lg whitespace-nowrap">
+          <div
+            className="bg-card text-card-foreground border border-border rounded-md px-2.5 py-1.5 text-xs font-mono shadow-lg whitespace-normal break-words text-center opacity-100"
+            style={{ maxWidth: TOOLTIP_MAX_WIDTH }}
+          >
             {detail}
           </div>
-          <div className="absolute top-full left-1/2 -translate-x-1/2 w-0 h-0 border-x-4 border-x-transparent border-t-4 border-t-border" />
-        </div>
+          {/* Arrow — stays anchored to the trigger center even when the
+              bubble has been clamped inward from the viewport edge. */}
+          <div
+            className="absolute top-full w-0 h-0 border-x-4 border-x-transparent border-t-4 border-t-border"
+            style={{ left: `calc(50% + ${arrowOffset}px)`, transform: "translateX(-50%)" }}
+          />
+        </div>,
+        document.body,
       )}
     </div>
   );
@@ -217,8 +247,8 @@ function DetailTooltip({ detail, children }: { detail: string; children: React.R
 // ─── Component ────────────────────────────────────────────────────
 
 export function MarketsView() {
-  const [sortKey, setSortKey] = useState<SortKey>("rank");
-  const [sortDir, setSortDir] = useState<SortDir>("asc");
+  const [sortKey, setSortKey] = useState<SortKey>("compositeScore");
+  const [sortDir, setSortDir] = useState<SortDir>("desc");
 
   function handleSort(key: SortKey) {
     if (key === sortKey) {
@@ -315,18 +345,16 @@ export function MarketsView() {
                 <tr className="border-b bg-muted/30 backdrop-blur-sm">
                   <Th col="rank"            label="#"        align="left"  sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <th className="px-4 py-3 text-left text-sm font-medium text-muted-foreground">Market</th>
-                  <Th col="ratePerDay"      label="Rate/Day"             sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="competitiveness" label="Comp"                 sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="compositeScore"  label="C.Score"              sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="rewardScore"     label="R.Score"              sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="rewardsMaxSpread" label="Max Sprd"            sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="depthBidUsdc"      label="Bid Depth"          sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="fillRisk"          label="Fill Risk"          sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="marketShareFactor" label="My Share"           sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <th className="px-4 py-3 text-right text-sm font-medium text-muted-foreground">Est. $/day</th>
-                  <Th col="minOrderSize"      label="Min Size"           sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="ratePerDay"       label="Rate/Day"    sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="competitiveness"  label="Comp"        sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="compositeScore"   label="C.Score"     sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="rewardScore"      label="R.Score"     sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="fillRisk"         label="Fill Risk"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="marketShareFactor" label="Share · Reward $/d" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="bidVol24h"        label="Bid Vol 24h" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="depthBidUsdc"     label="Bid Depth"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="queueAheadUsdc"   label="Queue Ahead" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <th className="px-4 py-3 text-right text-sm font-medium text-muted-foreground w-28">Starts In</th>
-                  <Th col="volume24h"       label="Vol 24h"              sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <th className="px-4 py-3 text-left text-sm font-medium text-muted-foreground w-36 pl-6">Outcome</th>
                 </tr>
               </thead>
@@ -393,21 +421,6 @@ export function MarketsView() {
                         {fmtScore(c.rewardScore)}
                       </td>
 
-                      {/* rewardsMaxSpread */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm text-muted-foreground">
-                        {fmtSpread(c.rewardsMaxSpread)}
-                      </td>
-
-                      {/* Bid Depth (BUY-side only — where we place LP orders) */}
-                      <td className={cn(
-                        "px-4 py-3 text-right tabular-nums font-mono text-sm",
-                        c.depthBidUsdc === 0 ? "text-muted-foreground/40" :
-                        c.depthBidUsdc >= 300 ? "text-emerald-600 dark:text-emerald-400" :
-                        "text-muted-foreground",
-                      )}>
-                        {fmtDepth(c.depthBidUsdc)}
-                      </td>
-
                       {/* Fill Risk */}
                       <td className={cn(
                         "px-4 py-3 text-right tabular-nums font-mono text-sm",
@@ -419,62 +432,92 @@ export function MarketsView() {
                         {fmtFillRisk(c.fillRisk)}
                       </td>
 
-                      {/* My Share — our estimated fraction of the reward pool.
-                          Green = meaningful (>5%), amber = thin (1–5%), red = diluted (<1%). */}
+                      {/* My Share · Reward $/day — combined cell.
+                          Share = our estimated fraction of the reward pool.
+                          Reward $/d = scanner-computed expected daily USDC earnings. */}
+                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm whitespace-nowrap">
+                        <span className={cn(
+                          c.marketShareFactor === 0    ? "text-muted-foreground/40" :
+                          c.marketShareFactor >= 0.05  ? "text-emerald-600 dark:text-emerald-400" :
+                          c.marketShareFactor >= 0.01  ? "text-amber-500" :
+                          "text-rose-500",
+                        )}>
+                          {fmtShare(c.marketShareFactor)}
+                        </span>
+                        <span className="text-muted-foreground/60 mx-1">·</span>
+                        <span className={cn(
+                          c.expectedDailyReward === 0 ? "text-muted-foreground/40" : "text-foreground",
+                        )}>
+                          {c.expectedDailyReward > 0 ? `$${c.expectedDailyReward.toFixed(2)}` : "—"}
+                        </span>
+                      </td>
+
+                      {/* 24h bid-consuming notional — the shield base */}
                       <td className={cn(
                         "px-4 py-3 text-right tabular-nums font-mono text-sm",
-                        c.marketShareFactor === 0    ? "text-muted-foreground/40" :
-                        c.marketShareFactor >= 0.05  ? "text-emerald-600 dark:text-emerald-400" :
-                        c.marketShareFactor >= 0.01  ? "text-amber-500" :
-                        "text-rose-500",
+                        c.bidVol24h === 0 ? "text-muted-foreground/40" :
+                        c.bidVol24h < 500 ? "text-emerald-600 dark:text-emerald-400" :
+                        c.bidVol24h < 5_000 ? "text-muted-foreground" :
+                        "text-amber-500",
                       )}>
-                        {fmtShare(c.marketShareFactor)}
+                        {fmtVolume(c.bidVol24h)}
                       </td>
 
-                      {/* Estimated daily earnings = ratePerDay × marketShareFactor */}
+                      {/* In-zone BUY-side depth (USDC) */}
                       <td className={cn(
                         "px-4 py-3 text-right tabular-nums font-mono text-sm",
-                        c.marketShareFactor === 0 ? "text-muted-foreground/40" : "text-foreground",
+                        c.depthBidUsdc === 0 ? "text-muted-foreground" :
+                        c.depthBidUsdc >= 300 ? "text-emerald-600 dark:text-emerald-400" :
+                        "text-muted-foreground",
                       )}>
-                        {fmtEstEarnings(c.ratePerDay, c.marketShareFactor)}
+                        {fmtDepth(c.depthBidUsdc)}
                       </td>
 
-                      {/* Min order size */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm text-muted-foreground">
-                        {c.minOrderSize !== null ? c.minOrderSize.toLocaleString() : "—"}
+                      {/* Queue ahead of our BUY at the placement tick —
+                          this is the FIFO protection and the denominator of
+                          fillRisk (queue-eats per hour). */}
+                      <td className={cn(
+                        "px-4 py-3 text-right tabular-nums font-mono text-sm",
+                        c.queueAheadUsdc === 0 ? "text-muted-foreground" :
+                        c.queueAheadUsdc >= 300 ? "text-emerald-600 dark:text-emerald-400" :
+                        "text-muted-foreground",
+                      )}>
+                        {fmtDepth(c.queueAheadUsdc)}
                       </td>
 
-                      {/* Event start time */}
+                      {/* Event start time — "—" once the event has already started
+                          (we surface that state as a "Started" badge in the Outcome cell
+                          instead, which reads more naturally). */}
                       <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
                         {c.eventStartTime
                           ? (() => {
                               const started = new Date(c.eventStartTime).getTime() <= Date.now();
-                              return (
-                                <span className={cn(started ? "text-rose-500" : "text-muted-foreground")}>
-                                  {started ? "started" : fmtCountdown(c.eventStartTime)}
-                                </span>
-                              );
+                              return started
+                                ? <span className="text-muted-foreground/40">—</span>
+                                : <span className="text-muted-foreground">{fmtCountdown(c.eventStartTime)}</span>;
                             })()
                           : <span className="text-muted-foreground/40">—</span>
                         }
                       </td>
 
-                      {/* 24h volume */}
-                      <td className={cn(
-                        "px-4 py-3 text-right tabular-nums font-mono text-sm",
-                        c.volume24h === 0 ? "text-muted-foreground/40" :
-                        c.volume24h < 1_000 ? "text-emerald-600 dark:text-emerald-400" :
-                        c.volume24h < 10_000 ? "text-muted-foreground" :
-                        "text-amber-500",
-                      )}>
-                        {fmtVolume(c.volume24h)}
-                      </td>
-
                       {/* Outcome badge — hover shows detail as a tooltip when present.
-                          For starts_too_soon the detail is computed client-side from
-                          eventStartTime so it stays live without a DB round-trip. */}
+                          If the event has already started we swap in a dedicated
+                          "Started" badge so the row reads naturally (the actual scanner
+                          outcome is no longer meaningful once entry has closed). */}
                       <td className="px-4 py-3 pl-6">
                         {(() => {
+                          const started = c.eventStartTime !== null && new Date(c.eventStartTime).getTime() <= Date.now();
+                          if (started) {
+                            const startedStyle = getOutcomeStyle("event_started");
+                            return (
+                              <Badge
+                                variant={startedStyle.variant}
+                                className={cn("text-sm whitespace-nowrap", startedStyle.className)}
+                              >
+                                {startedStyle.label}
+                              </Badge>
+                            );
+                          }
                           const tooltipDetail =
                             c.outcomeDetail ??
                             (c.outcome === "skipped_starts_too_soon" && c.eventStartTime

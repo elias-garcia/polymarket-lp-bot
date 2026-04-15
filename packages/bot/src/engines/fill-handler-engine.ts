@@ -242,6 +242,15 @@ export function createFillHandlerEngine({
       });
 
       if (market.phase !== "FILL_TRIPPED") {
+        // Emit phase-changed first so market_phase_log captures the
+        // ACTIVE → FILL_TRIPPED transition with the correct oldPhase.
+        bus.emit("market:phase-changed", {
+          marketId,
+          oldPhase: market.phase,
+          newPhase: "FILL_TRIPPED",
+          reason: "fill_tripped",
+          timestamp: new Date(),
+        });
         bus.emit("market:fill-tripped", { marketId, timestamp: new Date() });
       }
 
@@ -401,6 +410,15 @@ export function createFillHandlerEngine({
     //    Only emit on the FIRST fill — subsequent partial fills find the market
     //    already in FILL_TRIPPED phase (set synchronously by the first emit).
     if (market.phase !== "FILL_TRIPPED") {
+      // Emit phase-changed first so market_phase_log captures the
+      // ACTIVE → FILL_TRIPPED transition with the correct oldPhase.
+      bus.emit("market:phase-changed", {
+        marketId,
+        oldPhase: market.phase,
+        newPhase: "FILL_TRIPPED",
+        reason: "fill_tripped",
+        timestamp: new Date(),
+      });
       bus.emit("market:fill-tripped", {
         marketId,
         timestamp: new Date(),

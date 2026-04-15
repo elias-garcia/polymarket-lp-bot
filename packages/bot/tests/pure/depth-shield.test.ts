@@ -14,6 +14,7 @@ import {
   computeZoneBidDepthUsdc,
   computeZoneAskDepthUsdc,
   computeMarketShareFactor,
+  computeQueueAheadUsdc,
 } from "../../src/pure/depth-shield";
 
 // ─── Helpers ──────────────────────────────────────────────────────────
@@ -975,5 +976,109 @@ describe("scanner path (lookupFromArray → canSatisfyBidShield)", () => {
     const lookup = lookupFromArray(clobBids, tick);
     // 10 × 0.50 = $5 << $5000 → false
     expect(canSatisfyBidShield(0.50, 0.51, tick, rewardsMax, shield, lookup)).toBe(false);
+  });
+});
+
+// ─── computeQueueAheadUsdc ────────────────────────────────────────────
+//
+// Returns the USDC depth queued ahead of (and at) our placement tick in
+// the rewards zone — i.e. the FIFO protection actually shielding our order.
+// Placement tick is where `walkBidsForShield` first reaches `shieldUsdc`.
+
+describe("computeQueueAheadUsdc", () => {
+  const tick = 0.01;
+  const rewardsMax = 0.05;
+
+  it("returns 0 on an empty book", () => {
+    const lookup = lookupFromMap(bidMap([]), tick);
+    // walkBidsForShield returns cumulativeUsdc = 0 when bestBid level has no depth
+    expect(computeQueueAheadUsdc(0.50, 0.51, tick, rewardsMax, 100, lookup)).toBe(0);
+  });
+
+  it("stops accumulating at the placement tick (shield satisfied at bestBid)", () => {
+    // bestBid has plenty of size to satisfy the shield alone — placement is at bestBid,
+    // and queueAhead = size @ bestBid × bestBid price. Deeper levels are NOT counted.
+    const lookup = lookupFromMap(bidMap([
+      [0.50, 2000], // $1000 at bestBid — enough for a $500 shield
+      [0.49, 5000], // $2450 deeper — must NOT be counted
+    ]), tick);
+    const queueAhead = computeQueueAheadUsdc(0.50, 0.51, tick, rewardsMax, 500, lookup);
+    expect(queueAhead).toBeCloseTo(1000, 6); // 2000 × 0.50
+  });
+
+  it("includes all levels from bestBid through the placement tick", () => {
+    // Walk: $10 at 0.50 → $4.95 at 0.49 → $9.80 at 0.48 → cumulative $24.75 ≥ $20 shield.
+    // Placement is at 0.48; queueAhead = all three levels combined.
+    const lookup = lookupFromMap(bidMap([
+      [0.50, 20],   // $10
+      [0.49, 10],   // $4.90
+      [0.48, 25],   // $12.00
+      [0.47, 9999], // way deeper — excluded
+    ]), tick);
+    const queueAhead = computeQueueAheadUsdc(0.50, 0.51, tick, rewardsMax, 20, lookup);
+    expect(queueAhead).toBeCloseTo(10 + 4.9 + 12.0, 6);
+  });
+
+  it("is strictly less than total zone depth when placement is above the zone boundary", () => {
+    // 5% zone at bestBid=0.50/bestAsk=0.51 → rewardsBoundaryTicks = 4, so levels
+    // 0.46..0.50 are in-zone. Shield satisfied at 0.49 so queueAhead excludes
+    // the 0.48, 0.47, 0.46 levels — which computeZoneBidDepthUsdc would include.
+    const bids = [
+      { price: 0.50, size: 800 },  // $400
+      { price: 0.49, size: 1500 }, // $735 → cumulative $1135 ≥ $1000 shield
+      { price: 0.48, size: 1000 }, // in-zone but beneath our order
+      { price: 0.47, size: 1000 }, // in-zone but beneath our order
+    ];
+    const lookup = lookupFromArray(bids, tick);
+    const queueAhead = computeQueueAheadUsdc(0.50, 0.51, tick, rewardsMax, 1000, lookup);
+    const zoneDepth = computeZoneBidDepthUsdc(bids, [{ price: 0.51, size: 1 }], rewardsMax, tick);
+    expect(queueAhead).toBeLessThan(zoneDepth);
+    expect(queueAhead).toBeCloseTo(400 + 735, 6);
+  });
+
+  it("equals total zone depth when shield cannot be satisfied (fallback)", () => {
+    // Shield $10k unreachable within the zone — return the full in-zone depth
+    // as the best available protection, matching walkBidsForShield's cumulative.
+    const bids = [
+      { price: 0.50, size: 100 }, // $50
+      { price: 0.49, size: 200 }, // $98
+    ];
+    const lookup = lookupFromArray(bids, tick);
+    const queueAhead = computeQueueAheadUsdc(0.50, 0.51, tick, rewardsMax, 10_000, lookup);
+    expect(queueAhead).toBeCloseTo(50 + 98, 6);
+  });
+
+  it("returns 0 when the rewards zone is closed and bestBid itself has no depth", () => {
+    // Very wide spread collapses boundaryTicks to 0 — only bestBid is walked.
+    // No depth at bestBid → cumulative 0.
+    const lookup = lookupFromMap(bidMap([[0.30, 0], [0.29, 1000]]), tick);
+    expect(computeQueueAheadUsdc(0.30, 0.60, tick, rewardsMax, 500, lookup)).toBe(0);
+  });
+
+  it("respects the rewards zone boundary (walk stops at boundary tick)", () => {
+    // 2.5% zone, 1¢ spread → boundaryTicks = 1 (bestBid and 1 tick below).
+    // Deeper ticks are out-of-zone and must not be walked even if shield unreached.
+    const lookup = lookupFromMap(bidMap([
+      [0.70, 100], // $70
+      [0.69, 100], // $69  — in zone
+      [0.68, 9999], // out of zone — must be excluded
+    ]), tick);
+    const queueAhead = computeQueueAheadUsdc(0.70, 0.71, tick, 0.025, 1_000_000, lookup);
+    // Shield unreached; cumulative = in-zone only
+    expect(queueAhead).toBeCloseTo(70 + 69, 6);
+  });
+
+  it("scanner-path smoke test (flat CLOB array via lookupFromArray)", () => {
+    // Typical scanner input: raw {price,size}[] snapshot. Ensures the function
+    // composes correctly with the array-based lookup used by http-rewards.
+    const clobBids = [
+      { price: 0.65, size: 300 },
+      { price: 0.64, size: 500 },
+      { price: 0.63, size: 1000 },
+    ];
+    const lookup = lookupFromArray(clobBids, tick);
+    const queueAhead = computeQueueAheadUsdc(0.65, 0.66, tick, 0.05, 400, lookup);
+    // $195 at 0.65 alone is < $400; +$320 at 0.64 → $515 ≥ shield. Placement at 0.64.
+    expect(queueAhead).toBeCloseTo(195 + 320, 6);
   });
 });

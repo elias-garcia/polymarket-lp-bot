@@ -123,19 +123,6 @@ export const circuitResetEvents = pgTable(
   ],
 );
 
-// ─── daily:reset ─────────────────────────────────────────────────
-
-export const dailyResets = pgTable(
-  "daily_resets",
-  {
-    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
-    previousDayPnl: numeric("previous_day_pnl").notNull(),
-    newStartingPnl: numeric("new_starting_pnl").notNull(),
-    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [index("idx_daily_resets_timestamp").on(table.timestamp)],
-);
-
 // ═══════════════════════════════════════════════════════════════════
 // Market Runtime State — actual state written by bot only
 // ═══════════════════════════════════════════════════════════════════
@@ -152,9 +139,8 @@ export const marketRuntimeState = pgTable("market_runtime_state", {
   avgNoCost: numeric("avg_no_cost").notNull().default("0"),
   realizedPnl: numeric("realized_pnl").notNull().default("0"),
   unrealizedPnl: numeric("unrealized_pnl").notNull().default("0"),
-  // Circuit breaker (simplified: anomaly + portfolio-level only)
+  // Circuit breaker (per-market anomaly only)
   tripped: boolean("tripped").notNull().default(false),
-  hardTripped: boolean("hard_tripped").notNull().default(false),
   reason: text("reason"),
   trippedAt: timestamp("tripped_at", { withTimezone: true }),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -282,7 +268,7 @@ export const lpSpreadEvents = pgTable(
     askPrice: numeric("ask_price").notNull(),
     totalSpread: numeric("total_spread").notNull(),
     spreadRatio: numeric("spread_ratio").notNull(),
-    trigger: text("trigger").notNull(), // "drift" | "dump_reset" | "initial"
+    trigger: text("trigger").notNull(), // "drift" | "initial"
     timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index("idx_lp_spread_events_market").on(table.marketId)],
@@ -358,7 +344,7 @@ export const marketRemovedEvents = pgTable(
   {
     id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
     marketId: text("market_id").notNull(),
-    reason: text("reason").notNull(), // "reward_ended" | "below_threshold" | "disabled" | "hard_tripped"
+    reason: text("reason").notNull(), // "reward_ended" | "below_threshold" | "disabled"
     timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -482,9 +468,9 @@ export const scannerCandidates = pgTable(
      * What happened to this candidate in the scan:
      *   activated | already_active | updated | slots_full
      *   skipped_capital_too_low | skipped_starts_too_soon
-     *   skipped_no_event_schedule | skipped_spread_too_narrow
-     *   skipped_sv_too_high | skipped_low_competitiveness
-     *   skipped_clob_failed | skipped_token_ids
+     *   skipped_no_event_schedule | skipped_shield_unsatisfiable
+     *   skipped_midpoint_out_of_range | skipped_high_maker_fee
+     *   skipped_thin_dump_book | skipped_clob_failed | skipped_token_ids
      */
     outcome: text("outcome").notNull(),
     /** Optional detail string (e.g. "min=$12 need=$50" for capital_too_low). */
@@ -493,20 +479,30 @@ export const scannerCandidates = pgTable(
     eventStartTime: text("event_start_time"),
     /** Minimum order size in tokens required to earn rewards (from rewards_min_size). */
     minOrderSize: integer("min_order_size"),
-    /** 24-hour USDC trading volume from rewards API. */
+    /** 24-hour USDC trading volume from rewards API (two-sided; diagnostic only). */
     volume24h: numeric("volume_24h").notNull().default("0"),
+    /**
+     * 24-hour bid-consuming notional in USDC, derived from public trades.
+     * This is the base for the depth-shield threshold and the flow metric
+     * that actually threatens a resting BUY order.
+     */
+    bidVol24h: numeric("bid_vol_24h").notNull().default("0"),
     /** USDC depth at best bid level. */
     depthBidUsdc: numeric("depth_bid_usdc").notNull().default("0"),
     /** USDC depth at best ask level. */
     depthAskUsdc: numeric("depth_ask_usdc").notNull().default("0"),
-    /** Fill risk ratio: volume24h / (depthBidUsdc + 1). Structural/historical signal. */
-    fillRisk: numeric("fill_risk").notNull().default("0"),
     /**
-     * Recent fill risk: p90(notional) / shieldUsdc across the last 50 public trades.
-     * Current-activity signal — high when individual trades regularly approach or
-     * exceed the depth shield threshold.
+     * USDC queued strictly ahead of our order at the shielded placement tick.
+     * The FIFO protection our order actually sits behind — denominator of
+     * fillRisk. Computed after stripping the bot's own resting BUY (if any).
      */
-    recentFillRisk: numeric("recent_fill_risk").notNull().default("0"),
+    queueAheadUsdc: numeric("queue_ahead_usdc").notNull().default("0"),
+    /**
+     * Fill risk in queue-eats/hour, computed from the bid-consuming
+     * notional of paginated public trades over the last 24 h. 1 queue-eat/h
+     * ≈ 1 fill/h. Drives the expected-fills-per-day calculation.
+     */
+    fillRisk: numeric("fill_risk").notNull().default("0"),
     /**
      * Estimated fraction of the rewards pool our capital captures.
      * Computed via the S(v,s) = ((v-s)/v)² scoring formula:
@@ -514,7 +510,15 @@ export const scannerCandidates = pgTable(
      * where Q values are score-weighted token sizes across all bid levels in zone.
      */
     marketShareFactor: numeric("market_share_factor").notNull().default("0"),
-    /** Composite score: rewardScore × marketShareFactor / (1 + fillRisk + recentFillRiskWeight × recentFillRisk). */
+    /** Expected daily LP reward in USDC: ratePerDay × marketShareFactor. */
+    expectedDailyReward: numeric("expected_daily_reward").notNull().default("0"),
+    /** Expected fills per day: 24 × fillRisk. */
+    expectedFillsPerDay: numeric("expected_fills_per_day").notNull().default("0"),
+    /** Expected daily USD dump-slippage cost: fills × capital × maxDumpSlippage. */
+    dumpCostPerDay: numeric("dump_cost_per_day").notNull().default("0"),
+    /** Expected daily USD maker-fee cost: fills × capital × (makerFeeRate / 10_000). */
+    feeCostPerDay: numeric("fee_cost_per_day").notNull().default("0"),
+    /** Composite score in USDC/day: expectedDailyReward − dumpCostPerDay − feeCostPerDay. May be negative. */
     compositeScore: numeric("composite_score").notNull().default("0"),
     /**
      * Depth shield threshold in USDC — the bot-computed value of

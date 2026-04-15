@@ -3,7 +3,7 @@
 import useSWR from "swr";
 import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
-import { Trophy, TrendingUp, Activity, ExternalLink, RefreshCw } from "lucide-react";
+import { Trophy, TrendingUp, Activity, ExternalLink, RefreshCw, Zap } from "lucide-react";
 import type { HistoryResponse, RewardActivity } from "@/app/api/history/route";
 
 // ─── Helpers ──────────────────────────────────────────────────────
@@ -161,8 +161,9 @@ export function HistoryView(): React.JSX.Element {
 
       {isLoading && (
         <div className="space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            {[0, 1, 2].map((i) => <div key={i} className="h-24 animate-pulse rounded-xl bg-muted" />)}
+          <div className="h-32 animate-pulse rounded-xl bg-muted" />
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {[0, 1].map((i) => <div key={i} className="h-24 animate-pulse rounded-xl bg-muted" />)}
           </div>
           <div className="h-64 animate-pulse rounded-xl bg-muted" />
         </div>
@@ -170,15 +171,42 @@ export function HistoryView(): React.JSX.Element {
 
       {data && stats && (
         <>
-          {/* All-time stat boxes */}
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <StatBox
-              label="Total Rewards"
-              value={fmtUsdc(totalRewards)}
-              sub={`${fmtUsdc(stats.rewardsUsdc)} LP · ${fmtUsdc(stats.makerRebateUsdc)} rebates`}
-              positive={totalRewards > 0 ? true : null}
-              icon={Trophy}
-            />
+          {/* ── Rewards hero ─────────────────────────────────── */}
+          <div className="relative overflow-hidden rounded-xl border border-indigo-900/40 bg-gradient-to-br from-slate-900 via-indigo-950/30 to-slate-900 px-6 py-5">
+            {/* Decorative concentric rings */}
+            <div className="pointer-events-none absolute right-5 top-1/2 -translate-y-1/2 opacity-20">
+              <div className="w-28 h-28 rounded-full border-2 border-indigo-400 flex items-center justify-center">
+                <div className="w-20 h-20 rounded-full border-2 border-indigo-400 flex items-center justify-center">
+                  <div className="w-12 h-12 rounded-full border-2 border-indigo-400" />
+                </div>
+              </div>
+            </div>
+            <div className="relative z-10 flex items-center justify-between gap-4">
+              {/* Left: big total rewards */}
+              <div>
+                <div className="flex items-center gap-1.5 text-sm text-white/60 mb-1">
+                  <Zap className="h-3.5 w-3.5 text-amber-400" />
+                  <span>All-time rewards earned</span>
+                </div>
+                <div className="text-4xl font-bold tabular-nums tracking-tight text-white">
+                  {fmtUsdc(totalRewards)}
+                </div>
+                <div className="mt-1.5 text-sm text-white/50">
+                  {fmtUsdc(stats.rewardsUsdc)} LP rewards · {fmtUsdc(stats.makerRebateUsdc)} maker rebates
+                </div>
+              </div>
+              {/* Right: activity count */}
+              <div className="hidden sm:block shrink-0 text-right">
+                <div className="text-3xl font-bold tabular-nums text-white">
+                  {data.activities.length.toLocaleString()}
+                </div>
+                <div className="text-xs text-white/50 mt-0.5">reward transactions</div>
+              </div>
+            </div>
+          </div>
+
+          {/* ── Secondary stat boxes ───────────────────────────── */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <StatBox
               label="All-time P&L"
               value={fmtUsdc(stats.pnlUsdc, true)}
@@ -189,7 +217,7 @@ export function HistoryView(): React.JSX.Element {
             <StatBox
               label="Total Fills"
               value={stats.fillCount.toLocaleString()}
-              sub="buy orders filled all time"
+              sub="unique markets filled all time"
               positive={null}
               icon={Activity}
             />
@@ -199,7 +227,7 @@ export function HistoryView(): React.JSX.Element {
           <Card className="overflow-hidden">
             <div className="flex items-center justify-between px-4 py-3 border-b border-border">
               <p className="text-sm font-medium text-muted-foreground">
-                {data.activities.length.toString()} reward transaction{data.activities.length !== 1 ? "s" : ""}
+                Reward transactions
               </p>
               <button
                 onClick={() => void mutate()}

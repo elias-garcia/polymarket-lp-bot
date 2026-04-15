@@ -126,14 +126,14 @@ export function createDryRunClobAdapter({
     return responses;
   }
 
-  // eslint-disable-next-line @typescript-eslint/require-await
+   
   async function cancelOrder(orderId: OrderId): Promise<CancelOrderResponse> {
     const existed = pending.delete(orderId);
     log.info({ orderId, existed }, "[DRY-RUN] Would cancel order");
     return { orderId, cancelled: existed };
   }
 
-  // eslint-disable-next-line @typescript-eslint/require-await
+   
   async function cancelOrders(
     orderIds: ReadonlyArray<OrderId>,
   ): Promise<CancelBatchResponse> {
@@ -156,7 +156,7 @@ export function createDryRunClobAdapter({
     return { cancelled, failed };
   }
 
-  // eslint-disable-next-line @typescript-eslint/require-await
+   
   async function cancelMarketOrders(
     _marketId: MarketId,
     tokenId: TokenId,
@@ -178,7 +178,7 @@ export function createDryRunClobAdapter({
     return { cancelled, failed: [] };
   }
 
-  // eslint-disable-next-line @typescript-eslint/require-await
+   
   async function cancelAll(): Promise<CancelBatchResponse> {
     const cancelled = [...pending.keys()];
     pending.clear();

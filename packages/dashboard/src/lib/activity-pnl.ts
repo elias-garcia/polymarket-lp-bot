@@ -25,6 +25,20 @@ export type RawTradeActivity = Readonly<{
   conditionId: string;
 }>;
 
+/**
+ * A fully-typed activity item as returned by data-api `/activity`.
+ * Includes reward/rebate entries plus trades; used by the shared
+ * `fetchAllActivity` / `fetch24hActivity` helpers below.
+ */
+export type RawActivity = Readonly<{
+  type: string;
+  side: string;
+  usdcSize: number;
+  timestamp: number;
+  transactionHash: string;
+  conditionId: string;
+}>;
+
 export type CashflowPnlResult = Readonly<{
   /** Sum of per-market P&L. */
   totalPnl: number;
@@ -45,9 +59,22 @@ export function computeCashflowPnl(
 ): CashflowPnlResult {
   const perMarket: Record<string, number> = {};
 
+  // Only include markets that have at least one BUY in the window.
+  // A SELL with no corresponding BUY means the buy happened outside the
+  // window — counting it would produce phantom profit (we see the dump
+  // proceeds but not the original fill cost).
+  const marketsWithBuy = new Set<string>();
+  for (const t of trades) {
+    if (!Number.isFinite(t.usdcSize) || t.usdcSize === 0) continue;
+    if (t.side === "BUY") {
+      marketsWithBuy.add(t.conditionId !== "" ? t.conditionId : "unknown");
+    }
+  }
+
   for (const t of trades) {
     if (!Number.isFinite(t.usdcSize) || t.usdcSize === 0) continue;
     const key = t.conditionId !== "" ? t.conditionId : "unknown";
+    if (!marketsWithBuy.has(key)) continue;
     const signed = t.side === "SELL"
       ? t.usdcSize
       : t.side === "BUY"
@@ -61,4 +88,107 @@ export function computeCashflowPnl(
   for (const v of Object.values(perMarket)) totalPnl += v;
 
   return { totalPnl, perMarket };
+}
+
+// ─── Shared data-api `/activity` fetcher ────────────────────────────
+//
+// Both `/api/history` (all-time) and `/api/cockpit` (needs per-market
+// cashflow) call the same endpoint with the same shape. Keeping the
+// pagination loop here means the two routes can never drift on row
+// parsing or the cutoff semantics.
+
+const DATA_API = "https://data-api.polymarket.com";
+const PAGE_SIZE = 100;
+/** Hard ceiling on pages fetched — protects against an unbounded history. */
+const SAFETY_PAGES = 200;
+
+function parseActivityRow(raw: unknown): RawActivity {
+  const row = (raw ?? {}) as Record<string, unknown>;
+  return {
+    type: String(row["type"] ?? ""),
+    side: String(row["side"] ?? ""),
+    usdcSize: Number(row["usdcSize"] ?? 0),
+    timestamp: Number(row["timestamp"] ?? 0),
+    transactionHash: String(row["transactionHash"] ?? ""),
+    conditionId: String(row["conditionId"] ?? ""),
+  };
+}
+
+/**
+ * Fetch pages from the activity endpoint until exhausted OR — if
+ * `sinceSeconds` is provided — until a page contains an item older than
+ * the cutoff (the list is newest-first, so subsequent pages can only be
+ * older).
+ *
+ * Throws on non-ok HTTP. Callers that want to fail soft should catch.
+ */
+export async function fetchAllActivity(
+  address: string,
+  opts: { sinceSeconds?: number } = {},
+): Promise<RawActivity[]> {
+  const cutoff = opts.sinceSeconds;
+  const all: RawActivity[] = [];
+
+  for (let page = 0; page < SAFETY_PAGES; page++) {
+    const offset = page * PAGE_SIZE;
+    const url = `${DATA_API}/activity?user=${address}&limit=${PAGE_SIZE.toString()}&offset=${offset.toString()}`;
+    // `next.revalidate` is a Next.js-specific RequestInit extension. Cast
+    // via `RequestInit` + extra field so the helper still type-checks when
+    // imported from the bot package (which doesn't see Next's type augments).
+    const res = await fetch(url, { next: { revalidate: 0 } } as RequestInit & {
+      next?: { revalidate: number };
+    });
+    if (!res.ok) throw new Error(`Activity API returned ${res.status.toString()}`);
+
+    const body = (await res.json()) as unknown;
+    if (!Array.isArray(body) || body.length === 0) break;
+
+    let hitOldData = false;
+    for (const item of body) {
+      const parsed = parseActivityRow(item);
+      if (cutoff !== undefined && parsed.timestamp < cutoff) {
+        hitOldData = true;
+        continue;
+      }
+      all.push(parsed);
+    }
+
+    if (hitOldData || body.length < PAGE_SIZE) break;
+  }
+
+  return all;
+}
+
+/**
+ * Returns the Unix timestamp (seconds) of UTC midnight today.
+ * Using UTC keeps the cutoff timezone-agnostic and consistent with
+ * Polymarket's own timestamp convention.
+ */
+export function midnightUtcSeconds(): number {
+  const now = new Date();
+  return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1000;
+}
+
+/**
+ * Fetch activity since UTC midnight today.
+ * Returns `[]` (not throw) on error so callers can degrade gracefully.
+ */
+export async function fetchRecentActivity(address: string): Promise<RawActivity[]> {
+  try {
+    return await fetchAllActivity(address, { sinceSeconds: midnightUtcSeconds() });
+  } catch {
+    return [];
+  }
+}
+
+/** Extract just the TRADE rows from an activity list, shaped for `computeCashflowPnl`. */
+export function tradesFromActivity(
+  items: ReadonlyArray<RawActivity>,
+): RawTradeActivity[] {
+  const trades: RawTradeActivity[] = [];
+  for (const it of items) {
+    if (it.type !== "TRADE") continue;
+    trades.push({ side: it.side, usdcSize: it.usdcSize, conditionId: it.conditionId });
+  }
+  return trades;
 }

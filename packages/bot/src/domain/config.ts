@@ -127,38 +127,6 @@ export type RewardScannerConfig = {
    */
   skipMarketsStartingWithinHours?: number;
   /**
-   * Minimum acceptable max-incentive-spread, in price units (0–1, post-÷100).
-   * Markets with rewardsMaxSpread below this value are skipped because the
-   * book-anchored spread would be too narrow to quote reliably without constant
-   * order refresh churn.
-   * Example: 0.02 → skip markets with a max spread below 2%.
-   * When undefined, no viability check is applied.
-   */
-  minRewardsMaxSpread?: number;
-  /**
-   * Maximum expected s/v ratio for market viability under book-anchored pricing.
-   * At selection time, the expected s/v is estimated from the market's spread
-   * snapshot and tick size. Markets above this threshold are skipped because
-   * the reward score would be negligible: score = (1 - s/v)^2.
-   *
-   * Default: 0.80 (score = 0.04 ≈ zero).
-   * Set to 0.60 for more aggressive filtering (score < 0.16).
-   */
-  maxExpectedSvRatio?: number;
-  /**
-   * Minimum market_competitiveness value required to add a market.
-   * Competitiveness represents how much qualifying LP volume exists relative
-   * to what Polymarket expects. Values near the floor (0.01) mean essentially
-   * no other LPs are quoting — which signals thin books and high adverse
-   * selection risk (e.g. same-day sports markets), not opportunity.
-   *
-   * Example: 0.10 → skip markets where fewer than 10% of expected LP volume
-   * is present. Filters out zero-competition markets that inflate rewardScore
-   * via the floor clamp.
-   * When undefined, no minimum is enforced.
-   */
-  minCompetitiveness?: number;
-  /**
    * Number of consecutive scans a currently-active market must be absent from
    * the rewards API before it is removed. Protects against transient API blips
    * where a market temporarily disappears but reappears on the next poll.
@@ -179,17 +147,6 @@ export type RewardScannerConfig = {
    */
   maxMakerFeeBps?: number;
   /**
-   * Weight applied to recentFillRisk in the composite score denominator.
-   * Higher values make the scanner more sensitive to current market activity.
-   *
-   * recentFillRisk = p90(notional of last 50 trades) / shieldUsdc
-   * compositeScore = rewardScore / (1 + fillRisk + recentFillRiskWeight × recentFillRisk)
-   *
-   * A weight of 1.0 treats recent activity equally to historical fill risk.
-   * Suggested: 1.0–2.0. Set to 0 to disable the recent activity signal.
-   */
-  recentFillRiskWeight: number;
-  /**
    * How long (ms) an ACTIVE market can have zero resting orders before it is
    * force-evicted and replaced by the next-best candidate.
    *
@@ -206,17 +163,14 @@ export type RewardScannerConfig = {
 };
 
 // ─── Risk Config ─────────────────────────────────────────────────────
-// Global hard stops + anomaly cooldown.
-// Per-market soft breakers removed — dump & reset keeps the bot flat,
-// and pausing quoting forfeits reward-minutes unnecessarily.
+// Only per-market anomaly detection remains. Portfolio-level hard stops
+// (drawdown, daily loss, exposure cap) and per-market soft breakers
+// (max_fills, max_position, realized_loss) were removed — dump & reset
+// keeps the bot flat per-fill, the capital allocator caps exposure
+// per-market, and the portfolio PnL calc is unreliable while stranded
+// FILL_TRIPPED inventory is held pending settlement.
 
 export type RiskConfig = {
-  /** Hard floor: total P&L below this → shut everything down. */
-  maxPortfolioDrawdownPercent: number;
-  /** Hard: daily P&L loss exceeds this → shut everything down. */
-  maxDailyLossPercent: number;
-  /** Soft: total position value exceeds this → trip most-exposed markets. */
-  maxTotalExposurePercent: number;
   /** Cooldown (ms) before anomaly-tripped markets auto-resume. */
   anomalyCooldownMs: number;
   /** Max allowed single-tick midpoint move before the market is paused. */
@@ -270,8 +224,16 @@ type LpMarketConfigBase = {
    * LP reward markets typically have 0.
    */
   makerFeeRate: number;
-  /** 24-hour trading volume in USDC (from rewards API). */
+  /** 24-hour trading volume in USDC (from rewards API). Two-sided, diagnostic only. */
   volume24h: number;
+  /**
+   * 24-hour bid-consuming notional in USDC, derived from public trades:
+   *   Σ (yesPrice × size) over YES taker-SELL + NO taker-BUY (merged-book).
+   * This is the base used for the depth-shield threshold and the flow
+   * metric that actually threatens a resting BUY order. Falls back to
+   * `volume24h / 2` when the /trades fetch is unavailable.
+   */
+  bidVol24h: number;
   /**
    * USDC depth at the best bid level (sum of tokens × price for all orders at best bid).
    * Measures how much capital shields our BUY order from being filled.
@@ -283,16 +245,37 @@ type LpMarketConfigBase = {
    */
   depthAskUsdc: number;
   /**
-   * Structural fill risk: volume24h / (depthBidUsdc + 1).
-   * Historical/aggregate signal — penalises high-volume markets with thin books.
+   * USDC liquidity queued strictly ahead of our order at the shielded
+   * placement tick — the actual FIFO protection on our resting BUY.
+   *
+   *   queueAheadUsdc = Σ (size × price) from bestBid down to (and including)
+   *                    the first tick where cumulative in-zone depth ≥ shieldUsdc
+   *
+   * Used as the denominator of `fillRisk`. Computed after stripping the bot's
+   * own resting BUY (if any) so we never count ourselves as protection.
+   * Falls back to 0 when the live book is unavailable; in that case fillRisk
+   * is also 0 (the shield-unsatisfiable gate surfaces the market separately).
+   */
+  queueAheadUsdc: number;
+  /**
+   * Fill risk in queue-eats per hour, computed from the bid-consuming
+   * notional of paginated public trades over the last 24 h:
+   *
+   *   bidConsumingNotional = Σ (yesPrice × size)  for trades on YES-SELL
+   *                         + Σ (yesPrice × size) for trades on NO-BUY (merged-book)
+   *   fillRisk             = (bidConsumingNotional / effectiveWindowHours) / queueAheadUsdc
+   *
+   * Where `effectiveWindowHours` is the actual time span covered by the trade
+   * sample (clipped when pagination hits the 10k-trade cap inside the 24h window).
+   *
+   * 1 queue-eat/hour ≈ 1 fill/hour — once a queueAhead's worth of bid-consuming
+   * flow has passed through the book, every order in front of us is gone and
+   * we're next. Directly drives the expected dump-cost calculation in
+   * `compositeScore`.
+   *
+   * Falls back to 0 when trade data or book data is unavailable.
    */
   fillRisk: number;
-  /**
-   * Current-activity fill risk: p90(notional of last 50 public trades) / shieldUsdc.
-   * Spot signal — high when individual trades regularly approach or exceed the
-   * depth shield threshold, regardless of 24h aggregate volume.
-   */
-  recentFillRisk: number;
   /**
    * Estimated fraction of the reward pool our capital will capture, based on the
    * actual S(v,s) = ((v-s)/v)² × size scoring formula from the rewards spec.
@@ -309,8 +292,36 @@ type LpMarketConfigBase = {
    */
   marketShareFactor: number;
   /**
-   * Composite ranking score: rewardScore × marketShareFactor / (1 + fillRisk + recentFillRiskWeight × recentFillRisk).
-   * Balances reward efficiency, our actual share of the pool, and fill risk.
+   * Expected daily LP reward in USDC: ratePerDay × marketShareFactor.
+   * Dollar-denominated reward estimate before subtracting fill costs.
+   */
+  expectedDailyReward: number;
+  /**
+   * Expected number of fills per day: 24 × fillRisk (shield-fulls per hour).
+   * Conservative upper bound — actual fills ≤ this when other LPs refill the
+   * queue between fills.
+   */
+  expectedFillsPerDay: number;
+  /**
+   * Expected daily USD cost of dump-slippage losses on fills:
+   * expectedFillsPerDay × capitalPerMarket × maxDumpSlippage.
+   * Conservative upper bound (uses the abort threshold rather than the
+   * average realised slippage).
+   */
+  dumpCostPerDay: number;
+  /**
+   * Expected daily USD cost of maker fees on fills:
+   * expectedFillsPerDay × capitalPerMarket × (makerFeeRate / 10_000).
+   * Zero for the typical 0-bps reward markets.
+   */
+  feeCostPerDay: number;
+  /**
+   * Net composite ranking score in USDC/day:
+   *   compositeScore = expectedDailyReward − dumpCostPerDay − feeCostPerDay
+   *
+   * Dollar-denominated risk-adjusted EV — scanner sorts markets by this DESC
+   * and enters the top N. Can be negative for negative-EV markets (expected
+   * costs exceed expected rewards).
    */
   compositeScore: number;
   /**

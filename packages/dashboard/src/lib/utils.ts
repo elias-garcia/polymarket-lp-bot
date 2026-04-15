@@ -29,6 +29,18 @@ export function fmtRelTime(isoString: string): string {
   return `${Math.floor(hours / 24).toString()}d ago`;
 }
 
+/**
+ * Format a token/share size with K suffix for 4-digit+ numbers.
+ * e.g. 1245.6 → "1.2k", 980.5 → "981", 42 → "42"
+ */
+export function fmtTokenSize(n: number): string {
+  if (n >= 1_000) {
+    const k = n / 1_000;
+    return `${k % 1 === 0 ? k.toFixed(0) : k.toFixed(1)}k`;
+  }
+  return n.toFixed(0);
+}
+
 export function fmtCountdown(isoString: string): string {
   const diff = new Date(isoString).getTime() - Date.now();
   if (diff <= 0) return "started";

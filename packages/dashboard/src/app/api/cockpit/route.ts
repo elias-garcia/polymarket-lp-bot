@@ -6,15 +6,19 @@ import { getPolyCredentials, type PolyCredentials } from "@/lib/env";
 import {
   marketConfigs,
   marketRuntimeState,
-  dailyResets,
   lpSpreadEvents,
-  circuitTrippedEvents,
   fillEvents,
   lpDumpCompletedEvents,
   scannerCandidates,
 } from "@polymarket/shared/schema";
 import { and, desc, eq, not, gte, sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
+import {
+  computeCashflowPnl,
+  fetchAllActivity,
+  tradesFromActivity,
+  midnightUtcSeconds,
+} from "@/lib/activity-pnl";
 
 /**
  * GET /api/cockpit
@@ -605,16 +609,14 @@ export async function GET(): Promise<Response> {
     const db = getDb();
     const creds = await getPolyCredentials();
     const clobUrl = creds?.clobUrl ?? "https://clob.polymarket.com";
-    const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1_000);
+    const twentyFourHoursAgo = new Date(midnightUtcSeconds() * 1000);
 
     // ── DB queries ────────────────────────────────────────────────
     const [
       configs,
       recentFillTrippedRows,
       states,
-      latestResets,
       recentSpreads,
-      recentTrips,
       fillCountRows,
       dumpCostRows,
       totalFillRow,
@@ -644,7 +646,7 @@ export async function GET(): Promise<Response> {
         .where(
           and(
             eq(marketConfigs.status, "FILL_TRIPPED"),
-            gte(marketConfigs.updatedAt, new Date(Date.now() - 24 * 60 * 60 * 1000)),
+            gte(marketConfigs.updatedAt, new Date(midnightUtcSeconds() * 1000)),
           ),
         )
         .orderBy(desc(marketConfigs.updatedAt)),
@@ -653,22 +655,9 @@ export async function GET(): Promise<Response> {
 
       db
         .select()
-        .from(dailyResets)
-        .orderBy(desc(dailyResets.timestamp))
-        .limit(1),
-
-      db
-        .select()
         .from(lpSpreadEvents)
         .where(gte(lpSpreadEvents.timestamp, twentyFourHoursAgo))
         .orderBy(lpSpreadEvents.timestamp),
-
-      db
-        .select()
-        .from(circuitTrippedEvents)
-        .where(gte(circuitTrippedEvents.timestamp, twentyFourHoursAgo))
-        .orderBy(desc(circuitTrippedEvents.timestamp))
-        .limit(20),
 
       db.execute<{ market_id: string; fill_count: string }>(sql`
         SELECT market_id, COUNT(*)::int AS fill_count
@@ -692,18 +681,45 @@ export async function GET(): Promise<Response> {
         SELECT COALESCE(SUM(spread_cost::numeric), 0) AS total FROM lp_dump_completed_events
       `),
 
-      // Latest volume24h, fillRisk, recentFillRisk, marketShareFactor, and shieldUsdc per market (most recent scan wins).
-      db.execute<{ market_id: string; volume_24h: string; fill_risk: string; recent_fill_risk: string; market_share_factor: string; shield_usdc: string }>(sql`
-        SELECT DISTINCT ON (market_id) market_id, volume_24h, fill_risk, recent_fill_risk,
+      // Latest scanner-derived metrics per market (most recent scan wins).
+      db.execute<{
+        market_id: string;
+        volume_24h: string;
+        bid_vol_24h: string;
+        fill_risk: string;
+        market_share_factor: string;
+        expected_daily_reward: string;
+        expected_fills_per_day: string;
+        dump_cost_per_day: string;
+        fee_cost_per_day: string;
+        composite_score: string;
+        shield_usdc: string;
+        queue_ahead_usdc: string;
+      }>(sql`
+        SELECT DISTINCT ON (market_id) market_id, volume_24h,
+               COALESCE(bid_vol_24h, 0) AS bid_vol_24h,
+               fill_risk,
                COALESCE(market_share_factor, 0) AS market_share_factor,
-               COALESCE(shield_usdc, 0) AS shield_usdc
+               COALESCE(expected_daily_reward, 0) AS expected_daily_reward,
+               COALESCE(expected_fills_per_day, 0) AS expected_fills_per_day,
+               COALESCE(dump_cost_per_day, 0) AS dump_cost_per_day,
+               COALESCE(fee_cost_per_day, 0) AS fee_cost_per_day,
+               COALESCE(composite_score, 0) AS composite_score,
+               COALESCE(shield_usdc, 0) AS shield_usdc,
+               COALESCE(queue_ahead_usdc, 0) AS queue_ahead_usdc
         FROM scanner_candidates
         ORDER BY market_id, scanned_at DESC
       `),
     ]);
 
     // ── Live Polymarket calls — all fired in one parallel batch ───
-    const [ordersResult, earningsResult, totalEarningsResult, liveBooks, marketTradesResults] = await Promise.all([
+    //
+    // `activityResult` is used as the single source of truth for P&L —
+    // both the per-market cards and the hero "24h PnL" tile derive from
+    // this same activity feed via `computeCashflowPnl`. It degrades to
+    // `[]` on error so a flaky data-api doesn't break the page.
+    const botAddress = creds ? (creds.proxyAddress ?? creds.address) : null;
+    const [ordersResult, earningsResult, totalEarningsResult, liveBooks, marketTradesResults, activityResult] = await Promise.all([
       creds ? fetchOpenOrders(clobUrl, creds) : Promise.resolve({ orders: [], error: null }),
       creds ? fetchWalletEarnings(clobUrl, creds) : Promise.resolve({ earnings: [], error: null }),
       creds ? fetchTotalEarnings(creds) : Promise.resolve({ total: 0, error: null }),
@@ -717,7 +733,24 @@ export async function GET(): Promise<Response> {
           fetchMarketTrades(c.marketId).then((trades) => ({ marketId: c.marketId, trades })),
         ),
       ),
+      botAddress !== null
+        ? fetchAllActivity(botAddress).catch((err: unknown) => {
+            const message = err instanceof Error ? err.message : String(err);
+            return { _error: message } as const;
+          })
+        : Promise.resolve([] as const),
     ]);
+
+    // Normalize activity into { items, error } so the rest of the handler
+    // always sees a trade list.
+    const activityItems = Array.isArray(activityResult) ? activityResult : [];
+    const activityError =
+      !Array.isArray(activityResult) && "_error" in activityResult
+        ? activityResult._error
+        : null;
+    const { totalPnl: activityTotalPnl, perMarket: pnlByMarket } = computeCashflowPnl(
+      tradesFromActivity(activityItems),
+    );
 
     const openOrders = ordersResult.orders;
     const walletEarnings = earningsResult.earnings;
@@ -725,6 +758,7 @@ export async function GET(): Promise<Response> {
       ...(ordersResult.error ? [`orders: ${ordersResult.error}`] : []),
       ...(earningsResult.error ? [`earnings: ${earningsResult.error}`] : []),
       ...(totalEarningsResult.error ? [`totalEarnings: ${totalEarningsResult.error}`] : []),
+      ...(activityError !== null ? [`activity: ${activityError}`] : []),
     ];
     const liveBooksMap = new Map(liveBooks.map((r) => [r.marketId, r.book]));
     const marketTradesMap = new Map(marketTradesResults.map((r) => [r.marketId, r.trades]));
@@ -734,12 +768,18 @@ export async function GET(): Promise<Response> {
 
     // Latest scanner metrics per market, sourced from scanner_candidates.
     const volumeMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.volume_24h)]));
+    const bidVol24hMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.bid_vol_24h)]));
     const fillRiskMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.fill_risk)]));
-    const recentFillRiskMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.recent_fill_risk)]));
     const marketShareFactorMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.market_share_factor)]));
+    const expectedDailyRewardMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.expected_daily_reward)]));
+    const expectedFillsPerDayMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.expected_fills_per_day)]));
+    const dumpCostPerDayMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.dump_cost_per_day)]));
+    const feeCostPerDayMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.fee_cost_per_day)]));
+    const compositeScoreMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.composite_score)]));
     // shieldUsdc is written by the bot using its actual depthShieldMultiplier/depthShieldMinUsdc config.
     // Reading it from DB avoids the dashboard having to replicate the formula with potentially wrong defaults.
     const shieldUsdcMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.shield_usdc)]));
+    const queueAheadUsdcMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.queue_ahead_usdc)]));
 
     const walletEarningsMap = new Map(walletEarnings.map((e) => [e.conditionId, e]));
 
@@ -815,10 +855,16 @@ export async function GET(): Promise<Response> {
       const liveBestAsk = liveBook?.asks[0]?.price ?? null;
 
       const volume24h = volumeMap.get(c.marketId) ?? 0;
+      const bidVol24h = bidVol24hMap.get(c.marketId) ?? 0;
       const fillRisk = fillRiskMap.get(c.marketId) ?? 0;
-      const recentFillRisk = recentFillRiskMap.get(c.marketId) ?? 0;
       const scannerShareFactor = marketShareFactorMap.get(c.marketId) ?? 0;
       const shieldUsdc = shieldUsdcMap.get(c.marketId) ?? 0;
+      const queueAheadUsdc = queueAheadUsdcMap.get(c.marketId) ?? 0;
+      const expectedDailyReward = expectedDailyRewardMap.get(c.marketId) ?? 0;
+      const expectedFillsPerDay = expectedFillsPerDayMap.get(c.marketId) ?? 0;
+      const dumpCostPerDay = dumpCostPerDayMap.get(c.marketId) ?? 0;
+      const feeCostPerDay = feeCostPerDayMap.get(c.marketId) ?? 0;
+      const compositeScore = compositeScoreMap.get(c.marketId) ?? 0;
 
       // Real-time share: uses actual open orders + live book (both sides).
       // More accurate than the scanner estimate because it knows our exact
@@ -857,6 +903,7 @@ export async function GET(): Promise<Response> {
           yesTokenId: c.yesTokenId,
           noTokenId: c.noTokenId,
           volume24h,
+          bidVol24h,
           /** Real-time share from actual orders + live book. Falls back to scanner estimate. */
           marketShareFactor,
           /** Raw scanner estimate (stale, bid-side only). Kept for debug context. */
@@ -869,10 +916,13 @@ export async function GET(): Promise<Response> {
               noBalance,
               netExposure,
               positionUtilPct,
-              realizedPnl: Number(s.realizedPnl),
-              unrealizedPnl: Number(s.unrealizedPnl),
+              // P&L is the cashflow (SELLs − BUYs) for this market from the
+              // wallet's activity feed — the single source of truth for P&L.
+              // The DB's realizedPnl/unrealizedPnl fields were derived only
+              // from dump spread cost and missed the BUY cost basis, which
+              // produced the +$3k / −$2k dashboard drift.
+              pnl: pnlByMarket[c.marketId] ?? 0,
               tripped: s.tripped,
-              hardTripped: s.hardTripped,
               reason: s.reason,
               updatedAt: s.updatedAt.toISOString(),
             }
@@ -894,8 +944,13 @@ export async function GET(): Promise<Response> {
         totalDumpCost: dump.totalDumpCost,
         recentTrades,
         shieldUsdc,
+        queueAheadUsdc,
         fillRisk,
-        recentFillRisk,
+        expectedDailyReward,
+        expectedFillsPerDay,
+        dumpCostPerDay,
+        feeCostPerDay,
+        compositeScore,
         // Legacy best bid/ask derived from live book or spread event
         book:
           liveBestBid !== null && liveBestAsk !== null
@@ -912,10 +967,9 @@ export async function GET(): Promise<Response> {
     });
 
     // ── Totals ────────────────────────────────────────────────────
-    const totalRealized = states.reduce((sum, s) => sum + Number(s.realizedPnl), 0);
-    const totalUnrealized = states.reduce((sum, s) => sum + Number(s.unrealizedPnl), 0);
-    const dailyStartingPnl =
-      latestResets[0] !== undefined ? Number(latestResets[0].newStartingPnl) : 0;
+    // Hero P&L tile is pure cashflow across all activity — same definition
+    // as the per-market cards, so totals equal the sum of the cards.
+    const totalPnl = activityTotalPnl;
     // Use the dedicated totalEarnings endpoint for the hero banner —
     // it covers ALL markets today, not just ones with current open orders.
     // Fall back to summing per-market if the total endpoint failed.
@@ -923,13 +977,6 @@ export async function GET(): Promise<Response> {
     const totalEpochRewards = totalEarningsResult.total > 0 ? totalEarningsResult.total : perMarketSum;
     const totalFills = Number(totalFillRow[0]?.total ?? 0);
     const totalSpreadCost = Number(totalSpreadCostRow[0]?.total ?? 0);
-
-    const circuitTrips = recentTrips.map((t) => ({
-      marketId: t.marketId,
-      reason: t.reason,
-      details: t.details,
-      timestamp: t.timestamp.toISOString(),
-    }));
 
     const recentFillTrips = recentFillTrippedRows.map((r) => ({
       marketId: r.marketId,
@@ -945,16 +992,14 @@ export async function GET(): Promise<Response> {
       liveApiErrors,
       markets,
       totals: {
-        totalRealized,
-        totalUnrealized,
-        totalPnl: totalRealized + totalUnrealized,
-        dailyPnl: totalRealized - dailyStartingPnl,
+        totalPnl,
+        // Daily P&L uses the same cashflow basis as totalPnl.
+        dailyPnl: totalPnl,
         totalEpochRewards,
         totalFills,
         totalSpreadCost,
         activeMarkets: configs.length,
       },
-      circuitTrips,
       recentFillTrips,
     });
   } catch (err: unknown) {

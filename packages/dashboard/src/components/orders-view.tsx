@@ -3,7 +3,7 @@
 import useSWR from "swr";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
-import { cn } from "@/lib/utils";
+import { cn, fmtTokenSize } from "@/lib/utils";
 
 type PlacedOrder = {
   id: number;
@@ -23,6 +23,7 @@ type CancelReason =
   | "circuit_breaker"
   | "market_disabled"
   | "drift"
+  | "depth_change"
   | "fill_tripped"
   | "exchange";
 
@@ -51,6 +52,7 @@ type OrdersData = {
 const CANCEL_REASON_STYLES: Record<CancelReason, { label: string; className: string }> = {
   stale:           { label: "Stale",           className: "bg-secondary text-muted-foreground" },
   drift:           { label: "Drift",            className: "bg-amber-500/15 text-amber-500" },
+  depth_change:    { label: "Depth Change",     className: "bg-cyan-500/15 text-cyan-500" },
   circuit_breaker: { label: "Circuit Breaker",  className: "bg-rose-500/15 text-rose-500" },
   fill_tripped:    { label: "Fill Tripped",     className: "bg-rose-500/15 text-rose-500" },
   market_disabled: { label: "Market Disabled",  className: "bg-orange-500/15 text-orange-500" },
@@ -91,7 +93,7 @@ export function OrdersView(): React.JSX.Element {
       <div className="flex items-center justify-between">
         <div>
           <h1 className="text-xl font-semibold">Orders</h1>
-          <p className="text-base text-muted-foreground">Last 24h order activity</p>
+          <p className="text-base text-muted-foreground">Today's order activity</p>
         </div>
         {stats !== undefined && (
           <div className="flex gap-2">
@@ -142,7 +144,7 @@ export function OrdersView(): React.JSX.Element {
                           {(Number(order.price) * 100).toFixed(1)}¢
                         </td>
                         <td className="px-4 py-2 text-right tabular-nums text-sm font-mono">
-                          {Number(order.size).toFixed(1)}
+                          {fmtTokenSize(Number(order.size))}
                         </td>
                       </tr>
                     );

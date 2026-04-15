@@ -45,12 +45,17 @@ const MARKET_CONFIG = {
   maxPosition: 10_000,
   eventStartTime: null,
   volume24h: 10_000,
+  bidVol24h: 5_000,
   depthBidUsdc: 5_000,
   depthAskUsdc: 5_000,
+  queueAheadUsdc: 0,
   fillRisk: 0.1,
   shieldUsdc: 1_000,
-  recentFillRisk: 0,
   marketShareFactor: 1,
+  expectedDailyReward: 100,
+  expectedFillsPerDay: 2.4,
+  dumpCostPerDay: 0,
+  feeCostPerDay: 0,
   compositeScore: 100,
   makerFeeRate: 0,
 } as const;
@@ -121,7 +126,6 @@ function makeBotState(marketState: MarketState): BotState {
   return {
     markets: { [MARKET_ID]: marketState },
     marketConfigs: { [MARKET_ID]: MARKET_CONFIG },
-    dailyStartingPnl: 0,
   };
 }
 

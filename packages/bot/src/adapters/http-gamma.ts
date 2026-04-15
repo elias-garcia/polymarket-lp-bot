@@ -209,64 +209,110 @@ export function createHttpGammaAdapter({
     async fetchVolume(conditionIds: string[]): Promise<Map<string, number>> {
       if (conditionIds.length === 0) return new Map();
 
-      // Gamma supports repeated `conditionId` params for batch lookup.
-      // URLSearchParams.append handles the repeated-key encoding for us.
-      const params = new URLSearchParams();
-      for (const id of conditionIds) params.append("conditionId", id);
-
-      const url = `${gammaUrl}/markets?${params.toString()}`;
-      const res = await fetch(url);
-      if (!res.ok) return new Map(); // non-fatal — missing volume is fine
-
-      const json: unknown = await res.json();
-      if (!Array.isArray(json)) return new Map();
-
+      // Migrated to /markets/keyset (April 10 2026 deprecation notice).
+      // Differences vs the legacy /markets endpoint:
+      //   - parameter renamed `conditionId` → `condition_ids` (snake plural)
+      //   - response is wrapped: `{ markets: [...], next_cursor? }` not a bare array
+      //   - `offset` is rejected; pagination uses `after_cursor` / `next_cursor`
+      // We typically pass a handful of IDs so a single page suffices, but we
+      // paginate defensively in case a caller passes >limit IDs.
       const result = new Map<string, number>();
-      for (const raw of json) {
-        const parsed = gammaRawSchema.safeParse(raw);
-        if (!parsed.success) continue;
-        result.set(parsed.data.conditionId, parsed.data.volume24hr ?? 0);
+      let cursor: string | undefined;
+      const SAFETY_PAGES = 10;
+      for (let i = 0; i < SAFETY_PAGES; i++) {
+        const params = new URLSearchParams();
+        for (const id of conditionIds) params.append("condition_ids", id);
+        params.set("limit", String(FETCH_LIMIT));
+        if (cursor !== undefined) params.set("after_cursor", cursor);
+
+        const res = await fetch(`${gammaUrl}/markets/keyset?${params.toString()}`);
+        if (!res.ok) return result; // non-fatal — missing volume is fine
+
+        const page = parseKeysetPage(await res.json());
+        for (const raw of page.items) {
+          const parsed = gammaRawSchema.safeParse(raw);
+          if (!parsed.success) continue;
+          result.set(parsed.data.conditionId, parsed.data.volume24hr ?? 0);
+        }
+        if (page.nextCursor === undefined) break;
+        cursor = page.nextCursor;
       }
       return result;
     },
 
     async fetchMarkets(): Promise<HttpGammaFetchResult> {
-      const params = new URLSearchParams({
-        active: "true",
-        closed: "false",
-        order: "volume24hr",
-        ascending: "false",
-        limit: String(FETCH_LIMIT),
-      });
-
-      const url = `${gammaUrl}/markets?${params.toString()}`;
-      const res = await fetch(url);
-      if (!res.ok) {
-        throw new Error(`Gamma API error: ${String(res.status)} ${res.statusText}`);
-      }
-
-      const json: unknown = await res.json();
-      if (!Array.isArray(json)) {
-        throw new Error("Expected array response from /markets");
-      }
-
+      // Migrated to /markets/keyset. The keyset endpoint does NOT document an
+      // `active` filter (only `closed`), so we apply the active=true filter
+      // in code by checking parsed.data.active. This preserves prior behaviour.
       const markets: GammaMarket[] = [];
       let parseErrors = 0;
-      for (const raw of json) {
-        const parsed = gammaRawSchema.safeParse(raw);
-        if (!parsed.success) {
-          parseErrors++;
-          continue;
+      let cursor: string | undefined;
+      const SAFETY_PAGES = 20;   // 20 × 500 = 10k markets — well above active set
+
+      for (let i = 0; i < SAFETY_PAGES; i++) {
+        const params = new URLSearchParams({
+          closed: "false",
+          order: "volume24hr",
+          ascending: "false",
+          limit: String(FETCH_LIMIT),
+        });
+        if (cursor !== undefined) params.set("after_cursor", cursor);
+
+        const url = `${gammaUrl}/markets/keyset?${params.toString()}`;
+        const res = await fetch(url);
+        if (!res.ok) {
+          throw new Error(`Gamma API error: ${String(res.status)} ${res.statusText}`);
         }
-        const enriched = enrichMarket(parsed.data);
-        if (enriched === null) {
-          parseErrors++;
-          continue;
+
+        const page = parseKeysetPage(await res.json());
+        for (const raw of page.items) {
+          const parsed = gammaRawSchema.safeParse(raw);
+          if (!parsed.success) {
+            parseErrors++;
+            continue;
+          }
+          // Apply the active=true filter that we used to push into the query
+          // string. The keyset endpoint doesn't accept it as a query param.
+          if (parsed.data.active !== true) continue;
+          const enriched = enrichMarket(parsed.data);
+          if (enriched === null) {
+            parseErrors++;
+            continue;
+          }
+          markets.push(enriched);
         }
-        markets.push(enriched);
+        if (page.nextCursor === undefined) break;
+        cursor = page.nextCursor;
       }
 
       return { markets, parseErrors };
     },
   };
+}
+
+/**
+ * Parse a `/markets/keyset` response into items + optional next cursor.
+ *
+ * Spec (https://docs.polymarket.com/api-reference/markets/list-markets-keyset-pagination):
+ *   { "markets": [...], "next_cursor": "..." }
+ *   `next_cursor` is "Present only when the number of returned markets equals
+ *   the effective limit. Omitted on the last page."
+ *
+ * We tolerate a bare-array response too as a defensive fallback in case the
+ * legacy shape leaks through during the deprecation window.
+ */
+function parseKeysetPage(json: unknown): { items: unknown[]; nextCursor: string | undefined } {
+  if (Array.isArray(json)) {
+    return { items: json, nextCursor: undefined };
+  }
+  if (json !== null && typeof json === "object") {
+    const obj = json as Record<string, unknown>;
+    const items = Array.isArray(obj["markets"]) ? obj["markets"] : [];
+    const cursor = obj["next_cursor"];
+    return {
+      items,
+      nextCursor: typeof cursor === "string" && cursor !== "" ? cursor : undefined,
+    };
+  }
+  return { items: [], nextCursor: undefined };
 }

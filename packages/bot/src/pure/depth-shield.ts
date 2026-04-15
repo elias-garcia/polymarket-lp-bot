@@ -239,6 +239,42 @@ export function shieldedAskPrice(
 }
 
 /**
+ * USDC liquidity queued **strictly ahead of our resting BUY order** in the
+ * rewards zone.
+ *
+ *   queueAhead = Σ (size × price) over every bid level from bestBid down to
+ *                (and including) our placement tick.
+ *
+ * Our placement tick is determined by the depth-shield walk: we sit at the
+ * first tick where cumulative in-zone depth reaches `shieldUsdc`. Everything
+ * at or above that tick arrived before us in FIFO order, so it is what
+ * actually protects us from fills.
+ *
+ * Returns the cumulative USDC depth at the placement tick when the shield is
+ * satisfied; otherwise returns the full in-zone cumulative (the deepest
+ * reachable protection within the zone). Returns 0 when the book is empty or
+ * the rewards zone has no room and no depth sits at bestBid.
+ *
+ * Distinct from `computeZoneBidDepthUsdc` (which sums the *entire* in-zone
+ * bid depth, including levels beneath our order) — `queueAheadUsdc` is the
+ * tighter, FIFO-correct protection metric suitable for use as the denominator
+ * of fill-risk calculations.
+ */
+export function computeQueueAheadUsdc(
+  bestBid: number,
+  bestAsk: number,
+  tickSize: number,
+  rewardsMaxSpread: number,
+  shieldUsdc: number,
+  lookup: DepthLookup,
+): number {
+  const result = walkBidsForShield(
+    bestBid, bestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup,
+  );
+  return result.cumulativeUsdc;
+}
+
+/**
  * Scanner pre-filter: can the BUY-side depth shield be satisfied within
  * the rewards zone? Thin wrapper around `walkBidsForShield` that returns
  * a boolean.

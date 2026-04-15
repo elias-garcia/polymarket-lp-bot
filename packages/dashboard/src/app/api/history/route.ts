@@ -2,6 +2,11 @@ export const dynamic = "force-dynamic";
 
 import { NextResponse } from "next/server";
 import { getPolyCredentials } from "@/lib/env";
+import {
+  computeCashflowPnl,
+  fetchAllActivity,
+  tradesFromActivity,
+} from "@/lib/activity-pnl";
 
 // ─── Types ─────────────────────────────────────────────────────────
 
@@ -16,8 +21,15 @@ export type RewardActivity = {
 export type HistoryStats = {
   rewardsUsdc: number;
   makerRebateUsdc: number;
+  /**
+   * Cashflow P&L: Σ SELL.usdcSize − Σ BUY.usdcSize across ALL time.
+   * Matches the definition used by `/api/activity-stats` and the cockpit
+   * per-market cards — there is one source of truth for P&L.
+   */
   pnlUsdc: number;
-  /** Number of BUY trades — each BUY = one fill event (subsequent sells are the dump/exit) */
+  /** Per-market cashflow P&L keyed by conditionId — for drill-down/audit. */
+  pnlByMarket: Record<string, number>;
+  /** Number of unique markets filled all-time (conditionIds with at least one BUY trade). */
   fillCount: number;
 };
 
@@ -26,51 +38,6 @@ export type HistoryResponse = {
   stats: HistoryStats;
   activities: RewardActivity[];
 };
-
-// ─── Fetch all pages from Polymarket data API ──────────────────────
-
-const DATA_API = "https://data-api.polymarket.com";
-const PAGE_SIZE = 100;
-
-type RawActivity = {
-  type: string;
-  side: string;
-  usdcSize: number;
-  timestamp: number;
-  transactionHash: string;
-  conditionId: string;
-};
-
-async function fetchAllActivity(address: string): Promise<RawActivity[]> {
-  const all: RawActivity[] = [];
-  let offset = 0;
-
-  while (true) {
-    const url = `${DATA_API}/activity?user=${address}&limit=${PAGE_SIZE.toString()}&offset=${offset.toString()}`;
-    const res = await fetch(url, { next: { revalidate: 0 } });
-    if (!res.ok) throw new Error(`Activity API returned ${res.status.toString()}`);
-
-    const page = await res.json() as unknown[];
-    if (!Array.isArray(page) || page.length === 0) break;
-
-    for (const item of page) {
-      const row = item as Record<string, unknown>;
-      all.push({
-        type: String(row["type"] ?? ""),
-        side: String(row["side"] ?? ""),
-        usdcSize: Number(row["usdcSize"] ?? 0),
-        timestamp: Number(row["timestamp"] ?? 0),
-        transactionHash: String(row["transactionHash"] ?? ""),
-        conditionId: String(row["conditionId"] ?? ""),
-      });
-    }
-
-    if (page.length < PAGE_SIZE) break;
-    offset += PAGE_SIZE;
-  }
-
-  return all;
-}
 
 // ─── GET /api/history ──────────────────────────────────────────────
 
@@ -84,14 +51,15 @@ export async function GET(): Promise<NextResponse> {
     const address = creds.proxyAddress ?? creds.address;
     const all = await fetchAllActivity(address);
 
-    // Separate reward/rebate entries (for the table) from trades (for P&L)
+    // Reward + rebate entries (for the table)
     const activities: RewardActivity[] = [];
     let rewardsUsdc = 0;
     let makerRebateUsdc = 0;
-    let sellProceeds = 0;
-    let buyCosts = 0;
-    // A fill = one BUY event. The N subsequent sells are dumps/exits, not fills.
-    let fillCount = 0;
+    // Count fills as unique markets (conditionIds) with at least one BUY trade.
+    // A single LP order fill can produce multiple BUY activity entries (one
+    // per partial match), but they all share the same conditionId — deduplicating
+    // by conditionId gives one fill per market fill event.
+    const filledMarkets = new Set<string>();
 
     for (const item of all) {
       if (item.type === "REWARD") {
@@ -100,11 +68,13 @@ export async function GET(): Promise<NextResponse> {
       } else if (item.type === "MAKER_REBATE") {
         makerRebateUsdc += item.usdcSize;
         activities.push({ timestamp: item.timestamp, type: "MAKER_REBATE", usdcSize: item.usdcSize, transactionHash: item.transactionHash, conditionId: item.conditionId });
-      } else if (item.type === "TRADE") {
-        if (item.side === "SELL") sellProceeds += item.usdcSize;
-        else if (item.side === "BUY") { buyCosts += item.usdcSize; fillCount++; }
+      } else if (item.type === "TRADE" && item.side === "BUY") {
+        filledMarkets.add(item.conditionId);
       }
     }
+    const fillCount = filledMarkets.size;
+
+    const { totalPnl, perMarket } = computeCashflowPnl(tradesFromActivity(all));
 
     // Sort newest first
     activities.sort((a, b) => b.timestamp - a.timestamp);
@@ -114,7 +84,8 @@ export async function GET(): Promise<NextResponse> {
       stats: {
         rewardsUsdc,
         makerRebateUsdc,
-        pnlUsdc: sellProceeds - buyCosts,
+        pnlUsdc: totalPnl,
+        pnlByMarket: perMarket,
         fillCount,
       },
       activities,

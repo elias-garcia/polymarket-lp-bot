@@ -9,7 +9,6 @@ export {
   orderCancelledEvents,
   circuitTrippedEvents,
   circuitResetEvents,
-  dailyResets,
   marketConfigs,
   marketRuntimeState,
   tickSpreadEvents,

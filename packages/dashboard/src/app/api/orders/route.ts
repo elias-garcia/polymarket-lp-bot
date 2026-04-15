@@ -4,6 +4,7 @@ import { getDb } from "@/lib/db";
 import { orderPlacedEvents, orderCancelledEvents, marketConfigs } from "@polymarket/shared/schema";
 import { desc, gte } from "drizzle-orm";
 import { NextResponse } from "next/server";
+import { midnightUtcSeconds } from "@/lib/activity-pnl";
 
 /**
  * GET /api/orders?limit=100
@@ -16,7 +17,7 @@ export async function GET(req: Request): Promise<Response> {
   const { searchParams } = new URL(req.url);
   const limit = Math.min(Number(searchParams.get("limit") ?? "100"), 500);
 
-  const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1_000);
+  const twentyFourHoursAgo = new Date(midnightUtcSeconds() * 1000);
 
   const [placed, cancelled, configs] = await Promise.all([
     db

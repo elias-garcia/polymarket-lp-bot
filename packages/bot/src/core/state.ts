@@ -18,7 +18,6 @@ export function createInitialState(): BotState {
   return {
     markets: {},
     marketConfigs: {},
-    dailyStartingPnl: 0,
   };
 }
 
@@ -186,7 +185,6 @@ export const reduceCircuitTripped: Reducer<"circuit:tripped"> = (state, payload)
     ...market,
     circuitBreaker: {
       tripped: true,
-      hardTripped: payload.hard || market.circuitBreaker.hardTripped,
       reason: payload.reason,
       trippedAt: payload.timestamp,
     },
@@ -199,7 +197,6 @@ export const reduceCircuitReset: Reducer<"circuit:reset"> = (state, payload) => 
     ...market,
     circuitBreaker: {
       tripped: false,
-      hardTripped: false,
       reason: undefined,
       trippedAt: undefined,
     },
@@ -385,36 +382,6 @@ export const reduceLpDumpCompleted: Reducer<"lp:dump-completed"> = (state, paylo
   });
 };
 
-/**
- * Sum (realizedPnl + unrealizedPnl) across all markets.
- */
-export function sumMarketPnl(state: BotState): number {
-  let total = 0;
-  for (const market of Object.values(state.markets)) {
-    total += market.realizedPnl + market.unrealizedPnl;
-  }
-  return total;
-}
-
-export const reduceDailyReset: Reducer<"daily:reset"> = (state) => {
-  // Reset daily fill counts for all markets
-  const markets: Record<MarketId, MarketState> = {};
-  for (const [marketId, market] of Object.entries(state.markets)) {
-    markets[marketId] = {
-      ...market,
-      fillMetrics: {
-        ...market.fillMetrics,
-        dailyFillCount: 0,
-      },
-    };
-  }
-  return {
-    ...state,
-    markets,
-    dailyStartingPnl: sumMarketPnl(state),
-  };
-};
-
 // ─── State Store ─────────────────────────────────────────────────
 
 export type StateStore = {
@@ -491,7 +458,6 @@ export function createStateStore(
   wire("market:fill-tripped", reduceMarketFillTripped);
   wire("circuit:tripped", reduceCircuitTripped);
   wire("circuit:reset", reduceCircuitReset);
-  wire("daily:reset", reduceDailyReset);
   wire("markets:refreshed", reduceMarketsRefreshed);
 
   return {

@@ -71,9 +71,6 @@ export function createEventLogger({
     "reward:scan-run": (e: BotEvents["reward:scan-run"][0]) => {
       db.insertScannerRunEvent(e).catch(err("reward:scan-run"));
     },
-    "daily:reset": (e: BotEvents["daily:reset"][0]) => {
-      db.insertDailyReset(e).catch(err("daily:reset"));
-    },
     "tick:spread": (e: BotEvents["tick:spread"][0]) => {
       db.insertTickSpreadEvent(e).catch(err("tick:spread"));
     },
@@ -98,7 +95,6 @@ export function createEventLogger({
   bus.on("market:removed", handlers["market:removed"]);
   bus.on("market:fill-tripped", handlers["market:fill-tripped"]);
   bus.on("reward:scan-run", handlers["reward:scan-run"]);
-  bus.on("daily:reset", handlers["daily:reset"]);
   bus.on("tick:spread", handlers["tick:spread"]);
   bus.on("tick:risk", handlers["tick:risk"]);
   bus.on("reward:earnings-fetched", handlers["reward:earnings-fetched"]);
@@ -118,7 +114,6 @@ export function createEventLogger({
       bus.off("market:removed", handlers["market:removed"]);
       bus.off("market:fill-tripped", handlers["market:fill-tripped"]);
       bus.off("reward:scan-run", handlers["reward:scan-run"]);
-      bus.off("daily:reset", handlers["daily:reset"]);
       bus.off("tick:spread", handlers["tick:spread"]);
       bus.off("tick:risk", handlers["tick:risk"]);
       bus.off("reward:earnings-fetched", handlers["reward:earnings-fetched"]);

@@ -34,7 +34,6 @@ export type {
   MarketFillTrippedEvent,
   CircuitTrippedEvent,
   CircuitResetEvent,
-  DailyResetEvent,
   TickSpreadEvent,
   TickRiskEvent,
 } from "./events";

@@ -11,6 +11,8 @@ import { createDbAdapter } from "../adapters/db";
 import type { PersistedMarketConfig } from "../adapters/db";
 import { createHttpRewardsAdapter } from "../adapters/http-rewards";
 import { createEventLogger } from "../core/event-logger";
+import { createEventNotifier } from "../core/event-notifier";
+import { createNotifierFromEnv } from "../adapters/notifier";
 import {
   createTickEngine,
   createDataFeedEngine,
@@ -111,6 +113,16 @@ async function main(): Promise<void> {
   // 6. Wire state store
   const store = createStateStore(bus, config, reconciledState);
 
+  // 6b. Event notifier (Telegram, optional)
+  const notifier = createNotifierFromEnv(log.child("notifier"));
+  const eventNotifier = createEventNotifier({
+    bus,
+    store,
+    notifier,
+    log: log.child("event-notifier"),
+  });
+  void notifier.notify("🚀 <b>Polymarket LP bot</b> started (paper)");
+
   // 7. Rewards adapter (real — needed to discover markets)
   const rewardsAdapter = createHttpRewardsAdapter({
     apiConfig: config.api,
@@ -122,14 +134,10 @@ async function main(): Promise<void> {
       config.rewardScanner.skipMarketsStartingWithinHours !== undefined
         ? config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000
         : undefined,
-    minRewardsMaxSpread: config.rewardScanner.minRewardsMaxSpread,
-    maxExpectedSvRatio: config.rewardScanner.maxExpectedSvRatio,
-    minCompetitiveness: config.rewardScanner.minCompetitiveness,
     bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
     depthShieldMultiplier: config.lp.depthShieldMultiplier,
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
     maxMakerFeeBps: config.rewardScanner.maxMakerFeeBps,
-    recentFillRiskWeight: config.rewardScanner.recentFillRiskWeight,
     log: log.child("rewards"),
   });
 
@@ -245,6 +253,7 @@ async function main(): Promise<void> {
       await engine.stop();
     }
 
+    eventNotifier.destroy();
     eventLogger.destroy();
     store.destroy();
     await db.close();

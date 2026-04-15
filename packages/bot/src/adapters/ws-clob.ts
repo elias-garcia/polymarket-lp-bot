@@ -449,18 +449,35 @@ export function createWsClobUserAdapter({
 
       // Polymarket user WS does NOT support incremental subscriptions.
       // Close and reconnect with the full market set in a single auth message.
-      // IDs are only committed to subscribedMarkets AFTER the reconnect succeeds
-      // so that a failed reconnect doesn't orphan them (preventing future retries).
+      //
+      // IMPORTANT: the new IDs MUST be committed to `subscribedMarkets` BEFORE
+      // `openConnection()`, because `openConnection()` calls `sendAuth()` which
+      // reads from `subscribedMarkets`. Committing after the reconnect meant
+      // the auth payload shipped the OLD market list, so fills on newly added
+      // markets were never delivered to the user WS — observed in the wild as
+      // a BUY fill with no corresponding dump/SELL (fill-handler never fired).
+      //
+      // If the reconnect throws, we roll the IDs back so the next addMarkets()
+      // call will retry them instead of silently skipping them as already-known.
       log.info(
-        { newMarkets: newIds, totalSubscribed: subscribedMarkets.size },
+        { newMarkets: newIds, totalSubscribed: subscribedMarkets.size + newIds.length },
         "User WS: reconnecting to add new markets",
       );
       if (conn !== null) {
         conn.close();
         conn = null;
       }
-      await openConnection(savedOnMessage);
       for (const id of newIds) subscribedMarkets.add(id);
+      try {
+        await openConnection(savedOnMessage);
+      } catch (err: unknown) {
+        for (const id of newIds) subscribedMarkets.delete(id);
+        log.error(
+          { err, newMarkets: newIds },
+          "User WS: reconnect failed — rolling back newly added markets",
+        );
+        throw err;
+      }
       log.info(
         { allMarkets: [...subscribedMarkets], totalSubscribed: subscribedMarkets.size },
         "User WS: reconnected with full market set",
