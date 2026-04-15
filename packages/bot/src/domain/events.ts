@@ -76,7 +76,7 @@ export type LpSpreadCalculatedEvent = Readonly<{
   /** Current s/v ratio at time of calculation. */
   spreadRatio: number;
   /** Trigger reason — for logging and debugging. */
-  trigger: "drift" | "initial";
+  trigger: "drift" | "depth_change" | "initial";
   timestamp: Date;
 }>;
 

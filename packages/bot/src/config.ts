@@ -12,7 +12,7 @@ export const config: Config = {
     depthShieldMultiplier: 0.75,
     
     // Floor for quiet markets with near-zero volume.
-    depthShieldMinUsdc: 2000,
+    depthShieldMinUsdc: 3000,
     
     // Maximum slippage tolerated when dumping a filled position.
     // If the best bid is more than 2.5% below the fill price, the dump is aborted

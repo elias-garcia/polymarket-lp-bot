@@ -268,7 +268,7 @@ export const lpSpreadEvents = pgTable(
     askPrice: numeric("ask_price").notNull(),
     totalSpread: numeric("total_spread").notNull(),
     spreadRatio: numeric("spread_ratio").notNull(),
-    trigger: text("trigger").notNull(), // "drift" | "initial"
+    trigger: text("trigger").notNull(), // "drift" | "depth_change" | "initial"
     timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index("idx_lp_spread_events_market").on(table.marketId)],

@@ -3,6 +3,7 @@ import type {
   BotEvents,
   MidpointUpdatedEvent,
   LpSpreadCalculatedEvent,
+  OrderCancelledEvent,
   MarketPhaseChangedEvent,
   MarketsRefreshedEvent,
 } from "../domain/events";
@@ -76,7 +77,7 @@ export function createLpSpreadEngine({
 
   function calculateForMarket(
     marketId: MarketId,
-    forceTrigger: "drift" | "initial" | null,
+    forceTrigger: "drift" | "depth_change" | "initial" | null,
   ): void {
     const state = store.getState();
     const market = state.markets[marketId];
@@ -249,6 +250,16 @@ export function createLpSpreadEngine({
     calculateForMarket(event.marketId, null);
   }
 
+  function onOrderCancelled(event: OrderCancelledEvent): void {
+    // When the order manager cancels an order because depth at our tick eroded
+    // (shield walk stepped back), immediately re-post at the new depth-safe price.
+    // Other cancel reasons (drift, stale, circuit_breaker, etc.) are handled either
+    // by the next midpoint:updated (drift) or don't need a re-post at all.
+    if (event.reason === "depth_change") {
+      calculateForMarket(event.marketId, "depth_change");
+    }
+  }
+
   /**
    * When a market transitions to ACTIVE, immediately calculate the spread.
    *
@@ -303,6 +314,7 @@ export function createLpSpreadEngine({
   return {
     start(): Promise<void> {
       bus.on("midpoint:updated", onMidpointUpdated);
+      bus.on("order:cancelled", onOrderCancelled);
       bus.on("market:phase-changed", onPhaseChanged);
       bus.on("markets:refreshed", onMarketsRefreshed);
       log.info({}, "LP Spread engine started (book-anchored mode) — gated until first reward scan");
@@ -328,6 +340,7 @@ export function createLpSpreadEngine({
 
     stop(): Promise<void> {
       bus.removeListener("midpoint:updated", onMidpointUpdated);
+      bus.removeListener("order:cancelled", onOrderCancelled);
       bus.removeListener("market:phase-changed", onPhaseChanged);
       bus.removeListener("markets:refreshed", onMarketsRefreshed);
       lastEmitted.clear();

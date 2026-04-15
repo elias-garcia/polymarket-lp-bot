@@ -701,7 +701,6 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
 
   const isTripped = state?.tripped ?? false;
   const isInitializing = state === null && liveBook === null;
-  const totalPnl = state?.pnl ?? 0;
   const epochEarnings = earnings ? Number(earnings.rewardsUsdc) : 0;
 
   // The server already picked the best available share factor with priority:
@@ -740,6 +739,12 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
         <div className="flex items-start justify-between gap-2">
           <CardTitle className="text-base leading-tight">{config.title}</CardTitle>
           <div className="flex items-center gap-1.5 shrink-0">
+            {config.eventStartTime !== null && (
+              <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400">
+                <Clock className="h-3 w-3 shrink-0" />
+                {fmtCountdown(config.eventStartTime)}
+              </span>
+            )}
             <MarketStatusBadge config={config} state={state} />
           </div>
         </div>
@@ -789,28 +794,9 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
               </span>
             </div>
 
-            {/* Bot P&L */}
-            <div className="rounded-md bg-secondary/50 px-3 py-2">
-              <div className="flex items-center justify-between text-sm">
-                <span className="text-muted-foreground">Total P&L</span>
-                <span className={cn(
-                  "font-semibold font-mono tabular-nums",
-                  totalPnl >= 0 ? "text-emerald-600" : "text-rose-600",
-                )}>
-                  {fmtUsdc(totalPnl, true)}
-                </span>
-              </div>
-            </div>
 
             {/* Rewards — pool share + epoch earnings */}
-            <div className="relative overflow-hidden rounded-md bg-gradient-to-br from-slate-900 via-indigo-950/40 to-slate-900 border border-indigo-900/40 px-3 py-2.5 space-y-2">
-              {/* Decorative rings — no icon */}
-              <div className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 opacity-10">
-                <div className="w-16 h-16 rounded-full border border-indigo-400 flex items-center justify-center">
-                  <div className="w-10 h-10 rounded-full border border-indigo-400" />
-                </div>
-              </div>
-
+            <div className="rounded-md bg-gradient-to-br from-slate-900 via-indigo-950/40 to-slate-900 border border-indigo-900/40 px-3 py-2.5 space-y-2">
               {/* Header: label + source badge */}
               <div className="relative z-10 flex items-center justify-between">
                 <div className="flex items-center gap-1.5">
@@ -884,12 +870,6 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
               </div>
             </div>
 
-            {config.eventStartTime !== null && (
-              <div className="flex items-center gap-2 rounded-md bg-amber-50 dark:bg-amber-950/30 px-2 py-1.5 text-xs text-amber-700 dark:text-amber-400">
-                <Clock className="h-3 w-3 shrink-0" />
-                <span>Starts in <strong>{fmtCountdown(config.eventStartTime)}</strong></span>
-              </div>
-            )}
           </div>
 
           {/* ── RIGHT: market activity feed ───────────────────── */}
@@ -1066,7 +1046,7 @@ export function CockpitView(): React.JSX.Element {
         <p className="text-base text-muted-foreground">Loading markets…</p>
       )}
 
-      <div className="space-y-6">
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         {markets.map((row) => (
           <MarketCard key={row.config.marketId} row={row} />
         ))}
