@@ -3,7 +3,7 @@
 import useSWR from "swr";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
-import { cn, fmtTokenSize } from "@/lib/utils";
+import { cn, fmtTokenSize, fmtUsdc } from "@/lib/utils";
 
 type PlacedOrder = {
   id: number;
@@ -37,15 +37,44 @@ type CancelledOrder = {
   type: "cancelled";
 };
 
-type AnyOrder = PlacedOrder | CancelledOrder;
+type FilledOrder = {
+  id: number;
+  orderId: string;
+  marketId: string;
+  title: string | null;
+  tokenId: string;
+  side: string;
+  price: string;
+  size: string;
+  timestamp: string;
+  type: "filled";
+};
+
+type DumpedOrder = {
+  id: number;
+  marketId: string;
+  title: string | null;
+  tokenId: string;
+  dumpPrice: string;
+  size: string;
+  spreadCost: string;
+  timestamp: string;
+  type: "dumped";
+};
+
+type AnyOrder = PlacedOrder | CancelledOrder | FilledOrder | DumpedOrder;
 
 type OrdersData = {
   placed: PlacedOrder[];
   cancelled: CancelledOrder[];
+  filled: FilledOrder[];
+  dumped: DumpedOrder[];
   all: AnyOrder[];
   stats: {
     placedCount: number;
     cancelledCount: number;
+    filledCount: number;
+    dumpedCount: number;
   };
 };
 
@@ -68,7 +97,6 @@ function CancelReasonBadge({ reason }: { reason: string }): React.JSX.Element {
       </span>
     );
   }
-  // Unknown reason — fallback
   return (
     <span className="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium bg-secondary text-muted-foreground" title={reason}>
       {reason.slice(0, 20)}{reason.length > 20 ? "…" : ""}
@@ -81,7 +109,7 @@ function fetcher<T>(url: string): Promise<T> {
 }
 
 export function OrdersView(): React.JSX.Element {
-  const { data, isLoading } = useSWR<OrdersData>("/api/orders?limit=100", fetcher, {
+  const { data, isLoading } = useSWR<OrdersData>("/api/orders?limit=200", fetcher, {
     refreshInterval: 10_000,
   });
 
@@ -99,6 +127,12 @@ export function OrdersView(): React.JSX.Element {
           <div className="flex gap-2">
             <Badge variant="success">{stats.placedCount.toString()} placed</Badge>
             <Badge variant="secondary">{stats.cancelledCount.toString()} cancelled</Badge>
+            <Badge variant="default" className="bg-emerald-500/15 text-emerald-500">
+              {stats.filledCount.toString()} filled
+            </Badge>
+            <Badge variant="default" className="bg-rose-500/15 text-rose-500">
+              {stats.dumpedCount.toString()} dumped
+            </Badge>
           </div>
         )}
       </div>
@@ -116,24 +150,31 @@ export function OrdersView(): React.JSX.Element {
                   <th className="px-4 py-2 text-left text-sm font-medium text-muted-foreground">Type</th>
                   <th className="px-4 py-2 text-left text-sm font-medium text-muted-foreground">Side</th>
                   <th className="px-4 py-2 text-right text-sm font-medium text-muted-foreground">Price</th>
-                  <th className="px-4 py-2 text-right text-sm font-medium text-muted-foreground">Size / Reason</th>
+                  <th className="px-4 py-2 text-right text-sm font-medium text-muted-foreground">Size / Detail</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/50">
                 {all.map((order) => {
+                  const timeCell = (
+                    <td className="px-4 py-2 text-sm text-muted-foreground whitespace-nowrap">
+                      {new Date(order.timestamp).toLocaleTimeString()}
+                    </td>
+                  );
+                  const marketCell = (
+                    <td
+                      className="px-4 py-2 max-w-[180px] truncate text-sm"
+                      title={order.title ?? order.marketId}
+                    >
+                      {order.title?.slice(0, 35) ?? order.marketId.slice(0, 14) + "…"}
+                    </td>
+                  );
+
                   if (order.type === "placed") {
                     const isBuy = order.side === "BUY";
                     return (
                       <tr key={`placed-${order.id.toString()}`} className="hover:bg-muted/30 transition-colors">
-                        <td className="px-4 py-2 text-sm text-muted-foreground whitespace-nowrap">
-                          {new Date(order.timestamp).toLocaleTimeString()}
-                        </td>
-                        <td
-                          className="px-4 py-2 max-w-[180px] truncate text-sm"
-                          title={order.title ?? order.marketId}
-                        >
-                          {order.title?.slice(0, 35) ?? order.marketId.slice(0, 14) + "…"}
-                        </td>
+                        {timeCell}
+                        {marketCell}
                         <td className="px-4 py-2">
                           <Badge variant="default">Placed</Badge>
                         </td>
@@ -148,18 +189,13 @@ export function OrdersView(): React.JSX.Element {
                         </td>
                       </tr>
                     );
-                  } else {
+                  }
+
+                  if (order.type === "cancelled") {
                     return (
                       <tr key={`cancelled-${order.id.toString()}`} className="opacity-50 hover:opacity-75 hover:bg-muted/30 transition-colors">
-                        <td className="px-4 py-2 text-sm text-muted-foreground whitespace-nowrap">
-                          {new Date(order.timestamp).toLocaleTimeString()}
-                        </td>
-                        <td
-                          className="px-4 py-2 max-w-[180px] truncate text-sm"
-                          title={order.title ?? order.marketId}
-                        >
-                          {order.title?.slice(0, 35) ?? order.marketId.slice(0, 14) + "…"}
-                        </td>
+                        {timeCell}
+                        {marketCell}
                         <td className="px-4 py-2">
                           <Badge variant="secondary">Cancelled</Badge>
                         </td>
@@ -171,6 +207,64 @@ export function OrdersView(): React.JSX.Element {
                       </tr>
                     );
                   }
+
+                  if (order.type === "filled") {
+                    const isBuy = order.side === "BUY";
+                    return (
+                      <tr
+                        key={`filled-${order.id.toString()}`}
+                        className="bg-emerald-500/5 hover:bg-emerald-500/10 transition-colors"
+                      >
+                        {timeCell}
+                        {marketCell}
+                        <td className="px-4 py-2">
+                          <Badge variant="default" className="bg-emerald-500/15 text-emerald-500">
+                            Filled
+                          </Badge>
+                        </td>
+                        <td className="px-4 py-2">
+                          <Badge variant={isBuy ? "success" : "danger"}>{order.side}</Badge>
+                        </td>
+                        <td className="px-4 py-2 text-right tabular-nums text-sm font-mono">
+                          {(Number(order.price) * 100).toFixed(1)}¢
+                        </td>
+                        <td className="px-4 py-2 text-right tabular-nums text-sm font-mono">
+                          {fmtTokenSize(Number(order.size))}
+                        </td>
+                      </tr>
+                    );
+                  }
+
+                  // dumped
+                  return (
+                    <tr
+                      key={`dumped-${order.id.toString()}`}
+                      className="bg-rose-500/5 hover:bg-rose-500/10 transition-colors"
+                    >
+                      {timeCell}
+                      {marketCell}
+                      <td className="px-4 py-2">
+                        <Badge variant="default" className="bg-rose-500/15 text-rose-500">
+                          Dumped
+                        </Badge>
+                      </td>
+                      <td className="px-4 py-2">
+                        <Badge variant="danger">SELL</Badge>
+                      </td>
+                      <td className="px-4 py-2 text-right tabular-nums text-sm font-mono">
+                        {(Number(order.dumpPrice) * 100).toFixed(1)}¢
+                      </td>
+                      <td
+                        className="px-4 py-2 text-right tabular-nums text-sm font-mono"
+                        title={`Spread cost: ${fmtUsdc(Number(order.spreadCost))}`}
+                      >
+                        {fmtTokenSize(Number(order.size))}
+                        <span className="ml-2 text-xs text-muted-foreground">
+                          cost {fmtUsdc(Number(order.spreadCost))}
+                        </span>
+                      </td>
+                    </tr>
+                  );
                 })}
               </tbody>
             </table>

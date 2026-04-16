@@ -4,12 +4,15 @@
  * data-api.polymarket.com/trades has no time filter, sorts newest-first, and
  * caps `offset` at 10_000. The adapter walks the endpoint in 1000-sized pages
  * and must stop as soon as any of:
- *   1. the oldest trade in a page falls outside the 24h window, OR
- *   2. a page returns fewer than `TRADES_PAGE_SIZE` records (end of history), OR
- *   3. we'd advance `offset` past 10_000.
+ *   1. the oldest trade in a page falls outside the 24h window (→ complete), OR
+ *   2. a page returns fewer than `TRADES_PAGE_SIZE` records (→ complete,
+ *      end-of-history), OR
+ *   3. we'd advance `offset` past 10_000 (→ INCOMPLETE — caller must reject).
  *
  * First-page failures return `undefined` (data unavailable); later-page
- * failures return whatever was collected (partial coverage).
+ * failures return `{ trades: partial, complete: false }` so the caller
+ * treats the market as unverifiable rather than silently trusting a
+ * partial window.
  */
 
 import { describe, it, expect, vi } from "vitest";
@@ -74,7 +77,7 @@ function buildFetchMock(pages: Array<Response | Error>) {
 }
 
 describe("fetchTrades24h — pagination state machine", () => {
-  it("returns a single page and stops when the batch is short (< PAGE_SIZE)", async () => {
+  it("returns complete=true and stops when the batch is short (< PAGE_SIZE)", async () => {
     const trades = [
       makeTrade(NOW_SEC - 3600),   // 1h ago
       makeTrade(NOW_SEC - 7200),   // 2h ago
@@ -84,13 +87,15 @@ describe("fetchTrades24h — pagination state machine", () => {
 
     const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
 
-    expect(out).toHaveLength(3);
+    expect(out).toBeDefined();
+    expect(out!.trades).toHaveLength(3);
+    expect(out!.complete).toBe(true);
     expect(calls).toHaveLength(1);
     expect(calls[0]).toContain("offset=0");
     expect(calls[0]).toContain("limit=1000");
   });
 
-  it("stops early when the oldest trade in a page falls outside the 24h window", async () => {
+  it("stops early and reports complete=true when the oldest trade in a page falls outside the 24h window", async () => {
     // First page: 1000 trades, oldest one JUST outside the window.
     const fullPage = Array.from({ length: PAGE_SIZE }, (_, i) =>
       makeTrade(NOW_SEC - i * 90), // 90s apart → oldest ~25h back
@@ -99,14 +104,16 @@ describe("fetchTrades24h — pagination state machine", () => {
 
     const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
 
+    expect(out).toBeDefined();
     // Only trades inside the 24h window are kept; the pre-cutoff tail is dropped.
-    expect(out!.every((t) => t.timestampSec >= NOW_SEC - WINDOW_SEC)).toBe(true);
-    expect(out!.length).toBeLessThan(PAGE_SIZE);
+    expect(out!.trades.every((t) => t.timestampSec >= NOW_SEC - WINDOW_SEC)).toBe(true);
+    expect(out!.trades.length).toBeLessThan(PAGE_SIZE);
+    expect(out!.complete).toBe(true);
     // Only one fetch — the oldest-in-batch < cutoff branch triggered the early stop.
     expect(calls).toHaveLength(1);
   });
 
-  it("walks multiple full pages when all trades remain inside the window", async () => {
+  it("walks multiple full pages and reports complete=true when history ends", async () => {
     // Two full pages of 1000, all recent; third page short → end-of-history stop.
     const page1 = Array.from({ length: PAGE_SIZE }, (_, i) => makeTrade(NOW_SEC - i * 10));
     const page2 = Array.from({ length: PAGE_SIZE }, (_, i) =>
@@ -117,15 +124,19 @@ describe("fetchTrades24h — pagination state machine", () => {
 
     const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
 
-    expect(out).toHaveLength(PAGE_SIZE + PAGE_SIZE + 1);
+    expect(out).toBeDefined();
+    expect(out!.trades).toHaveLength(PAGE_SIZE + PAGE_SIZE + 1);
+    expect(out!.complete).toBe(true);
     expect(calls).toHaveLength(3);
     expect(calls[0]).toContain("offset=0");
     expect(calls[1]).toContain("offset=1000");
     expect(calls[2]).toContain("offset=2000");
   });
 
-  it("stops at the 10_000 offset cap even when pages are still full and fresh", async () => {
+  it("returns complete=false when the 10_000 offset cap is hit with the window still unwalked", async () => {
     // Every page: 1000 very-recent trades. Would keep going forever if uncapped.
+    // Because the oldest trade never crosses the cutoff, the loop exits via the
+    // offset cap — which is our signal that coverage is NOT complete.
     const makeFreshPage = () =>
       Array.from({ length: PAGE_SIZE }, () => makeTrade(NOW_SEC - 60));
     const pages = Array.from({ length: 20 }, () => okJson(makeFreshPage()));
@@ -133,10 +144,12 @@ describe("fetchTrades24h — pagination state machine", () => {
 
     const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
 
+    expect(out).toBeDefined();
+    expect(out!.complete).toBe(false);
     // Exactly 10 pages fetched (offsets 0, 1000, …, 9000), then stops.
     expect(calls).toHaveLength(10);
     expect(calls[calls.length - 1]).toContain("offset=9000");
-    expect(out).toHaveLength(10 * PAGE_SIZE);
+    expect(out!.trades).toHaveLength(10 * PAGE_SIZE);
   });
 
   it("returns undefined when the FIRST page fails with non-OK status", async () => {
@@ -157,13 +170,15 @@ describe("fetchTrades24h — pagination state machine", () => {
     expect(out).toBeUndefined();
   });
 
-  it("returns the already-collected partial when a LATER page fails (degraded coverage)", async () => {
+  it("returns complete=false when a LATER page fails (partial → unverifiable)", async () => {
     const page1 = Array.from({ length: PAGE_SIZE }, (_, i) => makeTrade(NOW_SEC - i * 10));
     const { impl, calls } = buildFetchMock([okJson(page1), err(500)]);
 
     const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
 
-    expect(out).toHaveLength(PAGE_SIZE);
+    expect(out).toBeDefined();
+    expect(out!.trades).toHaveLength(PAGE_SIZE);
+    expect(out!.complete).toBe(false);
     expect(calls).toHaveLength(2);
   });
 
@@ -178,8 +193,10 @@ describe("fetchTrades24h — pagination state machine", () => {
     const { impl } = buildFetchMock([okJson(mixed)]);
     const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
 
-    expect(out).toHaveLength(2);
-    expect(out!.map((t) => t.timestampSec).sort()).toEqual([NOW_SEC - 120, NOW_SEC - 60]);
+    expect(out).toBeDefined();
+    expect(out!.trades).toHaveLength(2);
+    expect(out!.complete).toBe(true);
+    expect(out!.trades.map((t) => t.timestampSec).sort()).toEqual([NOW_SEC - 120, NOW_SEC - 60]);
   });
 
   it("url-encodes the conditionId", async () => {

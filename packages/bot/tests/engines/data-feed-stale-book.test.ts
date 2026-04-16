@@ -69,6 +69,7 @@ function buildTestHarness(initialMarketSt: MarketState) {
           marketId: MARKET_ID,
           title: "Test Market",
           minOrderSize: 5,
+          clobMinOrderSize: 5,
           rewardsMaxSpread: 0.05,
           ratePerDay: 100,
           competitiveness: 1.0,

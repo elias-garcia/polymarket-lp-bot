@@ -9,6 +9,7 @@ import type {
   OpenOrder,
 } from "../../adapters/http-clob";
 import type { LogAdapter } from "../../domain/log";
+import type { DryRunChainAdapter } from "./dry-run-chain";
 
 // ─── Internal Types ──────────────────────────────────────────────
 
@@ -33,6 +34,11 @@ export type SimulatedOrder = {
 
 export type DryRunClobAdapterDeps = {
   real: HttpClobAdapter;
+  /**
+   * Dry-run chain — used to adjust virtual balances when a FAK order
+   * simulates an immediate on-chain settlement (dump flow).
+   */
+  dryRunChain: DryRunChainAdapter;
   log: LogAdapter;
 };
 
@@ -56,13 +62,147 @@ export type DryRunClobAdapter = HttpClobAdapter & {
 
 export function createDryRunClobAdapter({
   real,
+  dryRunChain,
   log,
 }: DryRunClobAdapterDeps): DryRunClobAdapter {
   const pending = new Map<OrderId, SimulatedOrder>();
 
   // ─── Mutation methods (intercepted) ──────────────────────────
 
+  /**
+   * Simulate a taker-style FAK/FOK order by walking live orderbook depth.
+   *
+   * LP bot currently only submits FAK SELLs (unwind-engine dumps). We still
+   * support FAK BUY (walks asks) for completeness. FOK would require
+   * full-or-nothing semantics — returned as unmatched if depth insufficient.
+   *
+   * Returns a response shaped exactly like the production CLOB: non-empty
+   * `transactionsHashes` signals a real on-chain settlement, which is what
+   * the unwind-engine requires before decrementing state.openPositions.
+   */
+  async function simulateImmediateOrder(
+    request: PlaceOrderRequest,
+    orderType: "FAK" | "FOK",
+  ): Promise<PlaceOrderResponse> {
+    const orderId = crypto.randomUUID();
+
+    let bidsOrAsks: ReadonlyArray<{ price: number; size: number }>;
+    try {
+      const book = await real.getOrderbook(request.tokenId);
+      // SELL consumes bids (highest first). BUY consumes asks (lowest first).
+      bidsOrAsks = request.side === "SELL" ? book.bids : book.asks;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.warn(
+        { tokenId: request.tokenId, side: request.side, err: msg },
+        "[DRY-RUN] Could not fetch orderbook for immediate order — treating as unmatched",
+      );
+      return {
+        orderId,
+        status: "unmatched",
+        makingAmount: 0,
+        takingAmount: 0,
+        transactionsHashes: [],
+      };
+    }
+
+    // Walk levels crossing our limit, accumulate matched size / notional.
+    let remaining = request.size;
+    let matchedSize = 0;
+    let takingAmount = 0;
+
+    for (const level of bidsOrAsks) {
+      if (remaining <= 0) break;
+      const crosses =
+        request.side === "SELL"
+          ? level.price >= request.price
+          : level.price <= request.price;
+      if (!crosses) break;
+
+      const take = Math.min(level.size, remaining);
+      matchedSize += take;
+      takingAmount += take * level.price;
+      remaining -= take;
+    }
+
+    if (orderType === "FOK" && matchedSize < request.size) {
+      // FOK is all-or-nothing — abort as unmatched if book was thin.
+      log.info(
+        {
+          orderId,
+          tokenId: request.tokenId,
+          requestedSize: request.size,
+          availableSize: matchedSize,
+        },
+        "[DRY-RUN] FOK insufficient depth — returning unmatched",
+      );
+      return {
+        orderId,
+        status: "unmatched",
+        makingAmount: 0,
+        takingAmount: 0,
+        transactionsHashes: [],
+      };
+    }
+
+    if (matchedSize <= 0) {
+      log.info(
+        { orderId, tokenId: request.tokenId, side: request.side, price: request.price },
+        "[DRY-RUN] Immediate order did not cross — no fill",
+      );
+      return {
+        orderId,
+        status: "unmatched",
+        makingAmount: 0,
+        takingAmount: 0,
+        transactionsHashes: [],
+      };
+    }
+
+    // ── Adjust virtual balances for the simulated settlement ──
+    // SELL: release tokens, receive USDC.
+    // BUY:  acquire tokens, spend USDC.
+    if (request.side === "SELL") {
+      dryRunChain.adjustTokenBalance(request.tokenId, -matchedSize);
+      dryRunChain.adjustBalance(takingAmount);
+    } else {
+      dryRunChain.adjustTokenBalance(request.tokenId, matchedSize);
+      dryRunChain.adjustBalance(-takingAmount);
+    }
+
+    // Synthetic tx hash — the unwind-engine requires a non-empty list to
+    // treat the response as an on-chain settlement. Deterministic-ish hash
+    // so log lines are easy to trace back to an order.
+    const hash = `0xdryrun${orderId.replace(/-/g, "").slice(0, 56)}`;
+
+    log.info(
+      {
+        orderId,
+        tokenId: request.tokenId,
+        side: request.side,
+        orderType,
+        requestedSize: request.size,
+        matchedSize,
+        avgFillPrice: (takingAmount / matchedSize).toFixed(4),
+      },
+      "[DRY-RUN] Immediate order simulated — on-chain settlement synthesized",
+    );
+
+    return {
+      orderId,
+      status: "matched",
+      makingAmount: matchedSize,
+      takingAmount,
+      transactionsHashes: [hash],
+    };
+  }
+
   async function postOrder(request: PlaceOrderRequest): Promise<PlaceOrderResponse> {
+    // FAK / FOK are taker-only immediate orders — don't rest, fill now.
+    if (request.orderType === "FAK" || request.orderType === "FOK") {
+      return simulateImmediateOrder(request, request.orderType);
+    }
+
     const orderId = crypto.randomUUID();
 
     // Fetch current orderbook to estimate resting depth ahead of us.
@@ -113,7 +253,13 @@ export function createDryRunClobAdapter({
       "[DRY-RUN] Would place order",
     );
 
-    return { orderId, status: "LIVE" };
+    return {
+      orderId,
+      status: "LIVE",
+      makingAmount: 0,
+      takingAmount: 0,
+      transactionsHashes: [],
+    };
   }
 
   async function postOrders(

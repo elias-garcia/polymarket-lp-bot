@@ -80,7 +80,11 @@ export function createTickEngine({
       }
 
       const state = store.getState();
-      const marketIds: ReadonlyArray<MarketId> = Object.keys(state.marketConfigs);
+      // Skip FILL_TRIPPED markets — they keep their config for tokenId routing
+      // (partial-fill dump, late events) but should not receive further ticks.
+      const marketIds: ReadonlyArray<MarketId> = Object.keys(state.marketConfigs).filter(
+        (id): id is MarketId => state.markets[id]?.phase !== "FILL_TRIPPED",
+      );
 
       if (marketIds.length === 0) {
         log.debug({}, "No active LP markets — waiting for reward scanner");

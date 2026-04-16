@@ -736,14 +736,98 @@ describe("computeMarketShareFactor", () => {
     expect(share).toBeCloseTo(1_500 / (1_000 + 1_500), 5);
   });
 
-  it("active market (orderAlreadyInBook=true): denominator = max(bid_Q, ask_Q) — no double-count", () => {
-    // Same setup, but our order is already in the book.
-    // For active markets: denominator = max(bid_Q, ask_Q) = bid_Q (since ask_Q = 0).
-    // share = ourQ / bid_Q = (500/0.70) / (1000/0.70) = 500 / 1000 = 0.50
-    // Q_min penalty cancels between ourQ_min and pool_Q for the one-sided case.
-    const bids = [{ price: 0.70, size: 1000 / 0.70 }];
-    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, 0, 500, true);
-    expect(share).toBeCloseTo(500 / 1000, 5);
+  it("active market (orderAlreadyInBook=true): same share as FRESH after subtracting ourQ from bid side", () => {
+    // Same setup as the FRESH test above, but our $500 of capital is already
+    // sitting in the 1000-USDC bid level. The book snapshot therefore shows
+    // $1000 bid depth of which $500 is ours.
+    //
+    // After the fix, the ACTIVE branch subtracts ourQ from bidExistingQ,
+    // applies the same Q_min penalty, and adds ourQ back — so it must return
+    // the same value as FRESH (modulo snapshot noise).
+    //
+    // bid_Q_total (snapshot) = 0.64 × (1000/0.70) ≈ 914.29
+    // bid_Q_other            = bid_Q_total − ourQ ≈ 914.29 − 457.14 ≈ 457.14
+    // ask_Q = 0 → pool_Q_other = bid_Q_other / 3 ≈ 152.38
+    // share = 457.14 / (152.38 + 457.14) = 0.75
+    //
+    // Wait — FRESH above shows the book as having 1000 USDC of OTHER LPs
+    // (we haven't placed yet), so FRESH pool_Q_other is based on 1000 USDC.
+    // ACTIVE sees the SAME book with 1000 USDC total, but 500 of that is ours,
+    // so pool_Q_other is based on 500 USDC. That's the correct semantic: both
+    // modes describe a world with $500 of *other* LP capital competing.
+    //
+    // To prove FRESH ≡ ACTIVE for identical competitor state we need a
+    // fresh book of 500 USDC vs. an active book of 1000 USDC (500 ours).
+    const freshBids  = [{ price: 0.70, size: 500  / 0.70 }]; // $500 of others
+    const activeBids = [{ price: 0.70, size: 1000 / 0.70 }]; // $500 others + $500 ours
+    const fresh  = computeMarketShareFactor(freshBids,  noAsks, 0.70, 0.71, tick, v, 0, 500, false);
+    const active = computeMarketShareFactor(activeBids, noAsks, 0.70, 0.71, tick, v, 0, 500, true);
+    expect(active).toBeCloseTo(fresh, 10);
+  });
+
+  // ── Regression: activation flip-flop on one-sided books ───────────────
+  //
+  // Bug (live, April 2026): the scanner picks a market under the FRESH
+  // branch (high share → high composite), activates it, then on the *very
+  // next scan* evaluates it under the ACTIVE branch which used a different
+  // denominator (max(bid_Q, ask_Q) with no Q_min penalty). On one-sided
+  // books this made the ACTIVE denominator ~3× larger than FRESH, the
+  // composite collapsed ~65–70%, the market dropped out of the top-N, and
+  // the order was cancelled. On the following scan the market re-qualified
+  // under FRESH and the cycle repeated every few minutes (observed as the
+  // 10→6→10 active-slot flapping pattern).
+  //
+  // The fix unifies both branches on `ourQ / (pool_Q_other + ourQ)`, so
+  // FRESH and ACTIVE agree (same competitor state → same share) and
+  // activation can no longer crash the score.
+  it("regression: FRESH and ACTIVE agree on a one-sided book (no activation score crash)", () => {
+    // One-sided book: heavy bid depth, tiny ask depth. Typical of the
+    // sports/politics markets where the flapping was observed.
+    //   bestBid=0.71, bestAsk=0.73, mid=0.72, v=0.025
+    const capital = 500;
+
+    // FRESH: competitors' book only — our capital is NOT in the bids yet.
+    const competitorBidsFresh = [
+      { price: 0.71, size: 4117 },
+      { price: 0.70, size: 3000 },
+    ];
+    const competitorAsks = [
+      { price: 0.73, size: 5 },
+      { price: 0.74, size: 1030 },
+    ];
+
+    // ACTIVE: same competitor book, plus our own order added at 0.71. The
+    // scanner reads the public book which includes our liquidity.
+    const activeBids = [
+      { price: 0.71, size: 4117 + capital / 0.71 }, // competitors + us
+      { price: 0.70, size: 3000 },
+    ];
+
+    const fresh = computeMarketShareFactor(
+      competitorBidsFresh, competitorAsks, 0.71, 0.73, tick, v, 0, capital, false,
+    );
+    const active = computeMarketShareFactor(
+      activeBids, competitorAsks, 0.71, 0.73, tick, v, 0, capital, true,
+    );
+
+    // The two branches must produce the same share for identical competitor
+    // state. Prior to the fix, `active` was ~3× smaller than `fresh` on this
+    // one-sided configuration — the proximate cause of the flip-flop.
+    expect(active).toBeCloseTo(fresh, 10);
+
+    // Guard against silent regression to the prior behaviour: the ACTIVE
+    // denominator must NOT equal `max(bidExistingQ, askExistingQ)` on a
+    // one-sided book — that formula skipped the Q_min penalty.
+    const mid = 0.72;
+    const bidExistingQActive = rewardScoreWeight(v, mid - 0.71) * (4117 + capital / 0.71)
+                             + rewardScoreWeight(v, mid - 0.70) * 3000;
+    const askExistingQ = rewardScoreWeight(v, 0.73 - mid) * 5
+                       + rewardScoreWeight(v, 0.74 - mid) * 1030;
+    const ourQ = rewardScoreWeight(v, mid - 0.71) * (capital / 0.71);
+    const buggyActive = ourQ / Math.max(bidExistingQActive, askExistingQ);
+    // Fixed value should be materially higher than the buggy value on a
+    // one-sided book (ratio roughly 3× from the Q_min penalty).
+    expect(active).toBeGreaterThan(buggyActive * 2);
   });
 
   // ── pool_Q aggregate Q_min formula ────────────────────────────────────

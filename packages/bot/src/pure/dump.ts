@@ -200,6 +200,87 @@ export function ceilToCent(price: number): number {
 }
 
 /**
+ * Round a raw dump price UP to the nearest tick of the given tickSize.
+ *
+ * Polymarket markets have per-market tick grids (0.01 is most common but
+ * 0.001 is also used on narrow-range markets). `ceilToCent` is a 0.01-hardcoded
+ * specialization; this generalizes to any grid by inverting the tickSize to
+ * avoid floating-point drift.
+ *
+ * Ceiling (not floor) is used so the price stays at or above the raw value,
+ * which means we stay at or above the slippage floor — never signing below
+ * a price we explicitly rejected.
+ *
+ * Examples (tickSize = 0.01):
+ *   0.3997 → 0.40   0.40 → 0.40   0.41 → 0.41
+ * Examples (tickSize = 0.001):
+ *   0.3997 → 0.400  0.4001 → 0.401
+ */
+export function ceilToTick(price: number, tickSize: number): number {
+  if (!(tickSize > 0)) throw new Error(`ceilToTick: invalid tickSize ${tickSize}`);
+  const inv = Math.round(1 / tickSize);
+  return Math.ceil(price * inv) / inv;
+}
+
+/**
+ * Max decimal places allowed in a SELL order's SIZE given the market's tick grid.
+ *
+ * Polymarket CLOB enforces two separate precision limits on signed order
+ * amounts (discovered via a 400 response — error text:
+ *   "invalid amounts, the sell orders maker amount supports a max accuracy of
+ *    2 decimals, taker amount a max of 4 decimals"):
+ *
+ *   • SELL maker amount (= size tokens):       max 2 decimals
+ *   • SELL taker amount (= price × size USDC): max 4 decimals
+ *
+ * The second constraint is the binding one on fine-grained tick markets.
+ * If `price` already carries N decimals (N = -log10(tickSize)), then for
+ * `price × size` to have ≤ 4 decimals, `size` must have ≤ (4 − N) decimals.
+ * Combined with the 2-decimal maker limit:
+ *
+ *   maxSizeDecimals = min(2, 4 − priceDecimals)
+ *
+ *   tickSize 0.01   (price 2 dp) → size 2 dp
+ *   tickSize 0.001  (price 3 dp) → size 1 dp
+ *   tickSize 0.0001 (price 4 dp) → size 0 dp  (whole tokens only)
+ *
+ * Clamped to ≥ 0 so an exotic ultra-fine tick never returns a negative result.
+ */
+export function maxSellSizeDecimals(tickSize: number): number {
+  if (!(tickSize > 0)) throw new Error(`maxSellSizeDecimals: invalid tickSize ${tickSize}`);
+  const priceDecimals = Math.round(-Math.log10(tickSize));
+  return Math.max(0, Math.min(2, 4 - priceDecimals));
+}
+
+/**
+ * Round a dump size DOWN to the CLOB's maker-accuracy grid for the given
+ * tick. Floor (never ceil) so we never try to sell more tokens than we
+ * actually hold.
+ *
+ * The LP bot tracks `openPositions[tokenId].size` in floating point — partial
+ * fills, weighted averaging, and accumulated fractional matches leave the
+ * raw size with arbitrary sub-cent precision (e.g. 1338.6437294 ticks). The
+ * exchange rejects such an order with HTTP 400 "invalid amounts"; calling
+ * this before signing prevents that rejection. The residual (< 1 grid unit)
+ * is carried forward in state and falls below `minOrderSize` within a few
+ * fills, at which point the reducer drops the entry entirely.
+ *
+ * Uses an integer-math form to avoid the classic `Math.floor(1338.64 * 100)`
+ * → `133863` trap caused by `1338.64 * 100 === 133863.99999999997` on some
+ * floats. Rounding the scaled value first, then flooring a small epsilon
+ * back, is numerically stable across the entire tick-size range we use.
+ */
+export function floorDumpSize(size: number, tickSize: number): number {
+  if (!Number.isFinite(size) || size <= 0) return 0;
+  const decimals = maxSellSizeDecimals(tickSize);
+  const scale = Math.pow(10, decimals);
+  // Scale up, round to kill FP noise within ~1e-9, then floor.
+  const scaled = size * scale;
+  const stable = Math.round(scaled * 1e9) / 1e9;
+  return Math.floor(stable) / scale;
+}
+
+/**
  * Decide the price for a dump FAK SELL order given the live bid book and fill context.
  *
  * @param bids         - Bid-side orderbook levels as returned by getOrderbook():

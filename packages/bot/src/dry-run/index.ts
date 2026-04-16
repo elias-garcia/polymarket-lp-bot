@@ -8,7 +8,6 @@ import { createWsClobMarketAdapter, createWsClobUserAdapter } from "../adapters/
 import { createHttpClobAdapter } from "../adapters/http-clob";
 import { createChainAdapter } from "../adapters/chain";
 import { createDbAdapter } from "../adapters/db";
-import type { PersistedMarketConfig } from "../adapters/db";
 import { createHttpRewardsAdapter } from "../adapters/http-rewards";
 import { createEventLogger } from "../core/event-logger";
 import { createEventNotifier } from "../core/event-notifier";
@@ -23,6 +22,7 @@ import {
   createRewardScannerEngine,
   createEventScheduleEngine,
   createRewardTrackerEngine,
+  createUnwindEngine,
 } from "../engines";
 import type { Engine } from "../engines";
 
@@ -69,37 +69,23 @@ async function main(): Promise<void> {
   const db = createDbAdapter(env.DATABASE_URL);
 
   // 2. Wrap adapters for dry-run mode
-  const dryRunClob = createDryRunClobAdapter({
-    real: realClob,
-    log: log.child("dry-run-clob"),
-  });
-
+  // Chain first — the dry-run clob depends on it to adjust virtual balances
+  // when a FAK/FOK simulates on-chain settlement.
   const dryRunChain = createDryRunChainAdapter({
     real: realChain,
     startingUsdcBalance: config.orderSizing.totalCapital,
     log: log.child("dry-run-chain"),
   });
 
-  // 3. Seed virtual token balances from persisted state (if any)
-  const [runtimeStates, persistedConfigs] = await Promise.all([
-    db.loadAllMarketRuntimeState(),
-    db.loadMarketConfigs(),
-  ]);
-  const configByMarketId = new Map<string, PersistedMarketConfig>(
-    persistedConfigs.map((c): [string, PersistedMarketConfig] => [c.marketId, c]),
-  );
-  for (const [marketId, persisted] of Object.entries(runtimeStates)) {
-    const cfg = configByMarketId.get(marketId);
-    if (cfg === undefined) continue;
-    if (persisted.yesBalance > 0) {
-      dryRunChain.adjustTokenBalance(cfg.yesTokenId, persisted.yesBalance);
-    }
-    if (persisted.noBalance > 0) {
-      dryRunChain.adjustTokenBalance(cfg.noTokenId, persisted.noBalance);
-    }
-  }
+  const dryRunClob = createDryRunClobAdapter({
+    real: realClob,
+    dryRunChain,
+    log: log.child("dry-run-clob"),
+  });
 
-  // 4. Reconcile state from DB + CLOB
+  // 3. Reconcile state from DB + CLOB
+  // (No virtual token-balance seeding — the LP bot is BUY-only and dumps
+  // acquired YES immediately via FAK, so no inventory persists across runs.)
   const { state: reconciledState } = await reconcile({
     clob: dryRunClob,
     db,
@@ -120,6 +106,7 @@ async function main(): Promise<void> {
     store,
     notifier,
     log: log.child("event-notifier"),
+    explorerTxBaseUrl: config.chain.explorerTxBaseUrl,
   });
   void notifier.notify("🚀 <b>Polymarket LP bot</b> started (paper)");
 
@@ -175,7 +162,20 @@ async function main(): Promise<void> {
 
   const engines: ReadonlyArray<Engine> = [
     dryRunDataFeedEngine,
-    // FillHandlerEngine is replaced by the fill simulator in dry-run
+    // FillHandlerEngine is replaced by the fill simulator in dry-run — the
+    // simulator emits position:opened and the real unwind-engine drains it
+    // via the dry-run clob's FAK-aware postOrder. Identical code path to
+    // production; only the I/O boundary is stubbed.
+    createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: dryRunClob,
+      chainAdapter: dryRunChain,
+      notifier,
+      log: log.child("unwind"),
+      intervalMs: config.unwind.intervalMs,
+      maxDumpSlippage: config.lp.maxDumpSlippage,
+    }),
     createSnapshotEngine({ bus, store, db, log: log.child("snapshot") }),
     createCircuitBreakerEngine({ bus, store, config, log: log.child("circuit-breaker") }),
     createRewardScannerEngine({
@@ -219,11 +219,13 @@ async function main(): Promise<void> {
     engine.onReady?.();
   }
 
-  // Subscribe user WS to receive fill events (used by fill simulator)
-  const tokenIds = Object.values(store.getState().marketConfigs).flatMap((m) => [
-    m.yesTokenId,
-    m.noTokenId,
-  ]);
+  // Subscribe user WS to receive fill events (used by fill simulator).
+  // Exclude FILL_TRIPPED markets — tripped is session-only so this is
+  // defensive, but keeps behavior consistent with other subscribers.
+  const startState = store.getState();
+  const tokenIds = Object.entries(startState.marketConfigs)
+    .filter(([id]) => startState.markets[id]?.phase !== "FILL_TRIPPED")
+    .flatMap(([, m]) => [m.yesTokenId, m.noTokenId]);
   if (tokenIds.length > 0) {
     await userWs.connect(
       { credentials: realClob.credentials, markets: tokenIds },

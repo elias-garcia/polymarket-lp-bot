@@ -3,9 +3,11 @@ import { config } from "./config";
 import { bus } from "./core/event-bus";
 import { createStateStore } from "./core/state";
 import { reconcile } from "./core/reconciler";
+import { reconcilePositions } from "./core/position-reconciler";
 import { createLogAdapter } from "./adapters/log";
 import { createWsClobMarketAdapter, createWsClobUserAdapter } from "./adapters/ws-clob";
 import { createHttpClobAdapter } from "./adapters/http-clob";
+import { createHttpDataApiAdapter } from "./adapters/http-data-api";
 import { createChainAdapter } from "./adapters/chain";
 import { createDbAdapter } from "./adapters/db";
 import { createEventLogger } from "./core/event-logger";
@@ -19,6 +21,7 @@ import {
   createOrderManagerEngine,
   createCircuitBreakerEngine,
   createFillHandlerEngine,
+  createUnwindEngine,
   createSnapshotEngine,
   createRewardScannerEngine,
   createEventScheduleEngine,
@@ -69,35 +72,73 @@ async function main(): Promise<void> {
 
     log.info({ signal }, "Shutting down...");
 
-    if (notifierRef !== undefined) {
-      await notifierRef.notify(`🛑 <b>Polymarket LP bot</b> stopped`);
-    }
+    // Force-exit watchdog: if shutdown hangs for any reason (stuck fetch,
+    // engine deadlock, pino flush blocking), kill the process after 15s
+    // with a non-zero code so the operator knows something went wrong.
+    // unref() so the timer itself doesn't keep the event loop alive.
+    const forceExitTimer = setTimeout(() => {
+      process.exit(1);
+    }, 15_000);
+    forceExitTimer.unref();
 
+    // Cancel orders FIRST, with a hard timeout. This is the single most
+    // important shutdown step — everything else is best-effort.
     if (clobAdapterRef !== undefined) {
       try {
-        log.info({}, "Cancelling all open orders on exchange...");
-        const result = await clobAdapterRef.cancelAll();
+        const result = await Promise.race([
+          clobAdapterRef.cancelAll(),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("cancelAll timed out after 8s")), 8_000),
+          ),
+        ]);
         if (result.failed.length === 0) {
           log.info({}, "All open orders cancelled");
         } else {
-          log.warn({ failed: result.failed }, `${result.failed.length} order(s) failed to cancel`);
+          log.warn({ failed: result.failed }, `${result.failed.length.toString()} order(s) failed to cancel`);
         }
       } catch (err: unknown) {
-        log.error({ err: err instanceof Error ? err.message : String(err) }, "Failed to cancel orders");
+        const msg = err instanceof Error ? err.message : String(err);
+        log.error({ err: msg }, "Failed to cancel orders");
       }
     }
 
-    for (const engine of [...enginesRef].reverse()) {
-      await engine.stop();
+    // Notify Telegram after the critical cancel step — no point bailing if
+    // the notifier is slow or unreachable.
+    if (notifierRef !== undefined) {
+      try {
+        await Promise.race([
+          notifierRef.notify(`🛑 <b>Polymarket LP bot</b> stopped`),
+          new Promise<void>((resolve) => setTimeout(resolve, 3_000)),
+        ]);
+      } catch {
+        // Notifier failure is non-fatal during shutdown.
+      }
     }
 
-    eventNotifierRef?.destroy();
-    eventLoggerRef?.destroy();
-    storeRef?.destroy();
-    await dbRef?.close();
+    // Stop engines — wrap each in try/catch so one throwing doesn't
+    // prevent the rest from stopping or block process.exit below.
+    for (const engine of [...enginesRef].reverse()) {
+      try {
+        await engine.stop();
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        log.error({ err: msg }, "Engine stop failed during shutdown");
+      }
+    }
+
+    try { eventNotifierRef?.destroy(); } catch { /* noop */ }
+    try { eventLoggerRef?.destroy(); } catch { /* noop */ }
+    try { storeRef?.destroy(); } catch { /* noop */ }
+    try { await dbRef?.close(); } catch { /* noop */ }
 
     log.info({}, "LP Bot shutdown complete. Goodbye.");
-    await log.flush();
+    try {
+      await Promise.race([
+        log.flush(),
+        new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+      ]);
+    } catch { /* noop */ }
+    clearTimeout(forceExitTimer);
     process.exit(0);
   };
 
@@ -224,6 +265,23 @@ async function main(): Promise<void> {
     maxActiveMarkets: config.rewardScanner.maxActiveMarkets,
   });
 
+  // ── 2b. Reconcile on-chain positions (data-api → openPositions) ───
+  // Populates `openPositions` from whatever the wallet actually holds.
+  // Any position carried over from a previous session (or acquired out
+  // of band) becomes visible to the unwind engine immediately at boot.
+  const dataApiAdapter = createHttpDataApiAdapter({
+    apiConfig: config.api,
+    log: log.child("data-api"),
+  });
+  const positionWallet = env.PROXY_WALLET_ADDRESS ?? chainAdapter.address;
+  const openPositions = await reconcilePositions({
+    dataApi: dataApiAdapter,
+    clob: clobAdapter,
+    log: log.child("position-reconciler"),
+    walletAddress: positionWallet,
+  });
+  const seededState = { ...reconciledState, openPositions };
+
   // ── 3. Start Event Logger ──────────────────────────────────────────
   const eventLogger = createEventLogger({
     db,
@@ -233,7 +291,7 @@ async function main(): Promise<void> {
   eventLoggerRef = eventLogger;
 
   // ── 4. Wire State Store ────────────────────────────────────────────
-  const store = createStateStore(bus, config, reconciledState);
+  const store = createStateStore(bus, config, seededState);
   storeRef = store;
 
   // ── 4b. Wire Event Notifier (Telegram, optional) ───────────────────
@@ -244,6 +302,7 @@ async function main(): Promise<void> {
     store,
     notifier,
     log: log.child("event-notifier"),
+    explorerTxBaseUrl: config.chain.explorerTxBaseUrl,
   });
   eventNotifierRef = eventNotifier;
   void notifier.notify("🚀 <b>Polymarket LP bot</b> started");
@@ -288,10 +347,17 @@ async function main(): Promise<void> {
       bus,
       store,
       wsAdapter: userWs,
-      clobAdapter,
-      chainAdapter,
       auth: userWsAuth,
       log: log.child("fill-handler"),
+    }),
+    createUnwindEngine({
+      bus,
+      store,
+      clobAdapter,
+      chainAdapter,
+      notifier,
+      log: log.child("unwind"),
+      intervalMs: config.unwind.intervalMs,
       maxDumpSlippage: config.lp.maxDumpSlippage,
     }),
     createSnapshotEngine({

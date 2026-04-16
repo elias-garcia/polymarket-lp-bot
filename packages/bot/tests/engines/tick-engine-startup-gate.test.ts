@@ -43,6 +43,7 @@ function buildHarness() {
     marketConfigs: {
       [MARKET_ID]: { marketId: MARKET_ID } as unknown as BotState["marketConfigs"][string],
     },
+    openPositions: {},
   };
   const store = {
     getState: vi.fn(() => botState),

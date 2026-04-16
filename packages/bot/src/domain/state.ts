@@ -1,6 +1,7 @@
-import type { MarketId } from "./market";
+import type { MarketId, TokenId } from "./market";
 import type { ActiveOrder, OrderId } from "./order";
 import type { LpMarketConfig } from "./config";
+import type { OpenPosition } from "./position";
 
 // ─── Market Phase ─────────────────────────────────────────────────────
 // Lifecycle driven by the reward scanner + event schedule engines.
@@ -69,20 +70,6 @@ export type MarketState = Readonly<{
   bestAsk: number;
   /** Minimum price tick for this market. Updated from WS tick_size_change events. */
   tickSize: number;
-  /** YES token balance (from fills). */
-  yesBalance: number;
-  /** NO token balance (from fills). */
-  noBalance: number;
-  /** Net exposure = yesBalance - noBalance. */
-  netExposure: number;
-  /** Average cost basis for YES tokens. */
-  avgYesCost: number;
-  /** Average cost basis for NO tokens. */
-  avgNoCost: number;
-  /** Unrealized P&L at current midpoint. */
-  unrealizedPnl: number;
-  /** Realized P&L from merged/settled positions. */
-  realizedPnl: number;
   /** Currently resting orders on the book. */
   activeOrders: Record<OrderId, ActiveOrder>;
   /** Current phase in the LP lifecycle. */
@@ -104,6 +91,14 @@ export type BotState = Readonly<{
   markets: Record<MarketId, MarketState>;
   /** Active LP market configs — refreshed from reward scanner + DB hot-reload. */
   marketConfigs: Readonly<Record<string, LpMarketConfig>>;
+  /**
+   * Open YES-token positions, keyed by tokenId. Independent of `markets` and
+   * `marketConfigs` — a position outlives its source market so the unwind
+   * engine can always find what it needs to dump, even after the market has
+   * been removed by the scanner. Rehydrated from the Polymarket data API on
+   * boot; never persisted to our DB.
+   */
+  openPositions: Readonly<Record<TokenId, OpenPosition>>;
 }>;
 
 // ─── Initial State Factories ─────────────────────────────────────────
@@ -134,13 +129,6 @@ export function initialMarketState(): MarketState {
     bestBid: 0,
     bestAsk: 0,
     tickSize: 0.01,
-    yesBalance: 0,
-    noBalance: 0,
-    netExposure: 0,
-    avgYesCost: 0,
-    avgNoCost: 0,
-    unrealizedPnl: 0,
-    realizedPnl: 0,
     activeOrders: {},
     phase: "ELIGIBLE",
     circuitBreaker: initialCircuitBreakerState(),

@@ -3,5 +3,6 @@ node_modules
 .next
 .env
 *.tsbuildinfo
+dist
 packages/bot/logs.ndjson
 packages/bot/db-export.json

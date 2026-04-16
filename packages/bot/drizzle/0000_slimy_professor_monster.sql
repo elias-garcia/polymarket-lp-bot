@@ -26,28 +26,10 @@ CREATE TABLE "fill_events" (
 CREATE TABLE "lp_dump_completed_events" (
 	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "lp_dump_completed_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
 	"market_id" text NOT NULL,
+	"token_id" text NOT NULL,
 	"dump_price" numeric NOT NULL,
 	"size" numeric NOT NULL,
 	"spread_cost" numeric NOT NULL,
-	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
-);
---> statement-breakpoint
-CREATE TABLE "lp_dump_failed_events" (
-	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "lp_dump_failed_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
-	"market_id" text NOT NULL,
-	"dump_side" text NOT NULL,
-	"size" numeric NOT NULL,
-	"attempts" integer NOT NULL,
-	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
-);
---> statement-breakpoint
-CREATE TABLE "lp_dump_requested_events" (
-	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "lp_dump_requested_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
-	"market_id" text NOT NULL,
-	"dump_side" text NOT NULL,
-	"token_id" text NOT NULL,
-	"size" numeric NOT NULL,
-	"fill_price" numeric NOT NULL,
 	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
@@ -77,6 +59,9 @@ CREATE TABLE "market_configs" (
 	"neg_risk" boolean DEFAULT false NOT NULL,
 	"neg_risk_market_id" text,
 	"maker_fee_rate" integer DEFAULT 0 NOT NULL,
+	"bid_vol_24h" numeric DEFAULT '0' NOT NULL,
+	"market_share_factor" numeric DEFAULT '0' NOT NULL,
+	"composite_score" numeric DEFAULT '0' NOT NULL,
 	"status" text DEFAULT 'eligible' NOT NULL,
 	"added_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
@@ -101,12 +86,6 @@ CREATE TABLE "market_removed_events" (
 CREATE TABLE "market_runtime_state" (
 	"market_id" text PRIMARY KEY NOT NULL,
 	"midpoint" numeric DEFAULT '0' NOT NULL,
-	"yes_balance" numeric DEFAULT '0' NOT NULL,
-	"no_balance" numeric DEFAULT '0' NOT NULL,
-	"avg_yes_cost" numeric DEFAULT '0' NOT NULL,
-	"avg_no_cost" numeric DEFAULT '0' NOT NULL,
-	"realized_pnl" numeric DEFAULT '0' NOT NULL,
-	"unrealized_pnl" numeric DEFAULT '0' NOT NULL,
 	"tripped" boolean DEFAULT false NOT NULL,
 	"reason" text,
 	"tripped_at" timestamp with time zone,
@@ -140,6 +119,27 @@ CREATE TABLE "order_placed_events" (
 	"price" numeric NOT NULL,
 	"size" numeric NOT NULL,
 	"layer" integer NOT NULL,
+	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE "position_dumped_events" (
+	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "position_dumped_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
+	"token_id" text NOT NULL,
+	"size" numeric NOT NULL,
+	"dump_price" numeric NOT NULL,
+	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE "position_opened_events" (
+	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "position_opened_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
+	"market_id" text NOT NULL,
+	"token_id" text NOT NULL,
+	"neg_risk" boolean NOT NULL,
+	"maker_fee_rate" numeric NOT NULL,
+	"tick_size" numeric NOT NULL,
+	"min_order_size" numeric NOT NULL,
+	"size" numeric NOT NULL,
+	"price" numeric NOT NULL,
 	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
@@ -259,10 +259,6 @@ CREATE INDEX "idx_fill_events_order" ON "fill_events" USING btree ("order_id");-
 CREATE INDEX "idx_fill_events_timestamp" ON "fill_events" USING btree ("timestamp");--> statement-breakpoint
 CREATE INDEX "idx_lp_dump_completed_market" ON "lp_dump_completed_events" USING btree ("market_id");--> statement-breakpoint
 CREATE INDEX "idx_lp_dump_completed_timestamp" ON "lp_dump_completed_events" USING btree ("timestamp");--> statement-breakpoint
-CREATE INDEX "idx_lp_dump_failed_market" ON "lp_dump_failed_events" USING btree ("market_id");--> statement-breakpoint
-CREATE INDEX "idx_lp_dump_failed_timestamp" ON "lp_dump_failed_events" USING btree ("timestamp");--> statement-breakpoint
-CREATE INDEX "idx_lp_dump_requested_market" ON "lp_dump_requested_events" USING btree ("market_id");--> statement-breakpoint
-CREATE INDEX "idx_lp_dump_requested_timestamp" ON "lp_dump_requested_events" USING btree ("timestamp");--> statement-breakpoint
 CREATE INDEX "idx_lp_spread_events_market" ON "lp_spread_events" USING btree ("market_id");--> statement-breakpoint
 CREATE INDEX "idx_market_phase_log_market" ON "market_phase_log" USING btree ("market_id");--> statement-breakpoint
 CREATE INDEX "idx_market_removed_market" ON "market_removed_events" USING btree ("market_id");--> statement-breakpoint
@@ -273,6 +269,11 @@ CREATE INDEX "idx_order_cancelled_market" ON "order_cancelled_events" USING btre
 CREATE INDEX "idx_order_cancelled_timestamp" ON "order_cancelled_events" USING btree ("timestamp");--> statement-breakpoint
 CREATE INDEX "idx_order_placed_market" ON "order_placed_events" USING btree ("market_id");--> statement-breakpoint
 CREATE INDEX "idx_order_placed_timestamp" ON "order_placed_events" USING btree ("timestamp");--> statement-breakpoint
+CREATE INDEX "idx_position_dumped_token" ON "position_dumped_events" USING btree ("token_id");--> statement-breakpoint
+CREATE INDEX "idx_position_dumped_timestamp" ON "position_dumped_events" USING btree ("timestamp");--> statement-breakpoint
+CREATE INDEX "idx_position_opened_token" ON "position_opened_events" USING btree ("token_id");--> statement-breakpoint
+CREATE INDEX "idx_position_opened_market" ON "position_opened_events" USING btree ("market_id");--> statement-breakpoint
+CREATE INDEX "idx_position_opened_timestamp" ON "position_opened_events" USING btree ("timestamp");--> statement-breakpoint
 CREATE INDEX "idx_reward_earnings_market_date" ON "reward_earnings" USING btree ("market_id","date");--> statement-breakpoint
 CREATE INDEX "idx_reward_earnings_date" ON "reward_earnings" USING btree ("date");--> statement-breakpoint
 CREATE INDEX "idx_reward_earnings_fetched_market" ON "reward_earnings_fetched_events" USING btree ("market_id");--> statement-breakpoint

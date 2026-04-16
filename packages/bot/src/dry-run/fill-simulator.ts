@@ -16,30 +16,36 @@ export type FillSimulatorDeps = {
   log: LogAdapter;
 };
 
-/** Spread penalty applied to the midpoint when simulating an aggressive dump. */
-const DUMP_SPREAD = 0.005;
-
 // ─── Factory ─────────────────────────────────────────────────────
 
 /**
- * Simulates order fills using the taker-side filter model, followed by an
- * immediate dump & reset — identical to the production fill-handler-engine.
+ * Simulates LP maker-order fills from live trade events, mirroring the
+ * production fill-handler-engine.
  *
  * When a real trade occurs on the market (tapped from the WsClobMarketAdapter),
- * the simulator checks all pending simulated orders:
+ * the simulator checks all pending simulated LP orders:
  *
  *   - A pending BUY fills if: trade.takerSide === "SELL" && trade.price <= order.price
  *   - A pending SELL fills if: trade.takerSide === "BUY" && trade.price >= order.price
  *
- * Fill size is capped at the trade's volume (liquidity cap).
- * Partial fills are supported.
+ * Fill size is capped at the trade's volume (liquidity cap). Partial fills
+ * are supported. Queue-ahead depth is drained before our order starts filling.
  *
- * After each fill the simulator mirrors the production dump & discard flow:
- *   1. Emit market:removed(fill_tripped) — permanently discards the market, cancels orders
- *   2. Simulate the dump at midpoint ± spread
- *   3. Reverse token balances & adjust USDC for dump proceeds
- *   4. Emit lp:dump-completed so P&L accounting reflects the spread cost
- *   5. Trigger snapshot:market for persistence
+ * On each fill we emit the same events as the production fill-handler-engine:
+ *   1. order:filled          → reducer updates activeOrders / metrics
+ *   2. market:phase-changed  → FILL_TRIPPED (cancels all resting LP orders)
+ *   3. market:fill-tripped   → order-manager cancels, reward-scanner frees slot
+ *   4. position:opened       → reducer grows state.openPositions[tokenId]
+ *
+ * The dump is then driven by the real unwind-engine against the dry-run
+ * clob adapter's FAK-aware postOrder — identical code path to production.
+ *
+ * Balance side-effects:
+ *   - On BUY fill: USDC -= fillSize*price ; tokenBalance[tokenId] += fillSize
+ *   - On SELL fill: USDC += fillSize*price ; tokenBalance[NO-token] += fillSize
+ *     (only reached for resting SELLs — LP is BUY-only in steady state)
+ *   - Dump balance adjustments are emitted on `position:dumped` by a
+ *     subscriber in the dry-run bootstrap.
  */
 export function createFillSimulator({
   dryRunClob,
@@ -86,68 +92,24 @@ export function createFillSimulator({
       const fillSize = Math.min(order.remainingSize, remainingTradeSize);
       remainingTradeSize -= fillSize;
 
-      const fillTimestamp = new Date();
-
-      // ── 1. Emit order:filled — reducers process synchronously ──
-      bus.emit("order:filled", {
-        orderId: order.orderId,
-        marketId: trade.marketId,
-        tokenId: order.tokenId,
-        side: order.side,
-        price: order.price,
-        filledSize: fillSize,
-        timestamp: fillTimestamp,
-      });
-
-      // Adjust virtual USDC balance: BUY spends, SELL receives
-      const usdcDelta =
-        order.side === "BUY" ? -(fillSize * order.price) : fillSize * order.price;
-      dryRunChain.adjustBalance(usdcDelta);
-
-      // Adjust virtual token balances:
-      // BUY acquires YES tokens on this tokenId.
-      // SELL acquires NO tokens — find the opposite tokenId from market config.
-      const configs = store.getState().marketConfigs;
-      const marketConfig = configs[trade.marketId];
-      if (order.side === "BUY") {
-        dryRunChain.adjustTokenBalance(order.tokenId, fillSize);
-      } else if (marketConfig !== undefined) {
-        const noTokenId =
-          order.tokenId === marketConfig.yesTokenId
-            ? marketConfig.noTokenId
-            : marketConfig.yesTokenId;
-        dryRunChain.adjustTokenBalance(noTokenId, fillSize);
-      }
+      emitFillEvents(order, trade.marketId, fillSize);
 
       // Update the pending order (remove if fully filled)
       dryRunClob.applyFill(order.orderId, fillSize);
-
-      log.info(
-        {
-          orderId: order.orderId,
-          side: order.side,
-          price: order.price,
-          fillSize,
-          tradePrice: trade.price,
-        },
-        "[DRY-RUN] Simulated fill — initiating dump & reset",
-      );
-
-      // ── 2. Dump & Reset (mirrors production fill-handler-engine) ──
-      simulateDump(trade.marketId, order, fillSize);
     }
   };
 
   /**
-   * Simulates the production dump flow synchronously.
+   * Emits the same four events as the production fill-handler-engine
+   * (order:filled, market:phase-changed, market:fill-tripped, position:opened)
+   * and adjusts virtual balances for the fill side.
    *
-   * In production the dump is an aggressive limit order posted to the CLOB.
-   * Here we assume it fills instantly at midpoint ± DUMP_SPREAD, which is
-   * the same pricing the production engine targets.
+   * Does NOT dump — the real unwind-engine polls state.openPositions and
+   * dumps via dryRunClob.postOrder (FAK path).
    */
-  function simulateDump(
+  function emitFillEvents(
+    order: SimulatedOrder,
     marketId: string,
-    filledOrder: SimulatedOrder,
     fillSize: number,
   ): void {
     const state = store.getState();
@@ -155,89 +117,87 @@ export function createFillSimulator({
     const marketConfig = state.marketConfigs[marketId];
 
     if (market === undefined || marketConfig === undefined) {
-      log.warn({ marketId }, "[DRY-RUN] Cannot dump — unknown market");
+      log.warn(
+        { marketId, orderId: order.orderId },
+        "[DRY-RUN] Simulated fill for unknown market — dropping",
+      );
       return;
     }
 
-    const dumpSide: "BUY" | "SELL" = filledOrder.side === "BUY" ? "SELL" : "BUY";
-    const midpoint = market.midpoint;
+    const now = new Date();
 
-    // Adverse selection cost estimate (same log as production)
-    const fillCost = filledOrder.side === "BUY"
-      ? filledOrder.price - midpoint
-      : midpoint - filledOrder.price;
-
-    log.info(
-      {
-        marketId,
-        fillCost: fillCost.toFixed(4),
-        midpoint: midpoint.toFixed(4),
-        dumpSide,
-        fillSize,
-      },
-      fillCost > 0
-        ? "[DRY-RUN] Adverse fill — dumping position at market"
-        : "[DRY-RUN] Favorable fill — dumping to stay flat",
-    );
-
-    // ── 2a. Permanently discard the market — cancels all resting LP orders ──
-    // Mirrors the production fill-handler-engine: market:fill-tripped sets phase
-    // to FILL_TRIPPED in state (blocks all future quoting) and triggers cancel-all
-    // in the order manager.
-    bus.emit("market:fill-tripped", {
+    // ── 1. order:filled ─────────────────────────────────────────
+    bus.emit("order:filled", {
+      orderId: order.orderId,
       marketId,
-      timestamp: new Date(),
+      tokenId: order.tokenId,
+      side: order.side,
+      price: order.price,
+      filledSize: fillSize,
+      timestamp: now,
     });
 
-    // ── 2b. Simulate the dump execution at midpoint ± spread ──
-    const dumpPrice = dumpSide === "SELL"
-      ? Math.max(0.01, Math.round((midpoint - DUMP_SPREAD) * 1000) / 1000)
-      : Math.min(0.99, Math.round((midpoint + DUMP_SPREAD) * 1000) / 1000);
+    // ── Virtual balance adjustment for the fill side ───────────
+    // BUY: spend USDC, acquire YES tokens.
+    // SELL: receive USDC, acquire the complementary NO tokens.
+    const usdcDelta =
+      order.side === "BUY" ? -(fillSize * order.price) : fillSize * order.price;
+    dryRunChain.adjustBalance(usdcDelta);
 
-    const spreadCost = Math.abs(filledOrder.price - dumpPrice);
-
-    // Reverse the token balance acquired during the fill
-    if (filledOrder.side === "BUY") {
-      // Fill BUY acquired YES tokens → dump SELL releases them
-      dryRunChain.adjustTokenBalance(filledOrder.tokenId, -fillSize);
+    if (order.side === "BUY") {
+      dryRunChain.adjustTokenBalance(order.tokenId, fillSize);
     } else {
-      // Fill SELL acquired NO tokens → dump BUY releases them
       const noTokenId =
-        filledOrder.tokenId === marketConfig.yesTokenId
+        order.tokenId === marketConfig.yesTokenId
           ? marketConfig.noTokenId
           : marketConfig.yesTokenId;
-      dryRunChain.adjustTokenBalance(noTokenId, -fillSize);
+      dryRunChain.adjustTokenBalance(noTokenId, fillSize);
     }
-
-    // Adjust USDC for dump proceeds (opposite of fill direction)
-    const dumpUsdcDelta = dumpSide === "SELL"
-      ? fillSize * dumpPrice   // selling tokens → receive USDC
-      : -(fillSize * dumpPrice); // buying tokens → spend USDC
-    dryRunChain.adjustBalance(dumpUsdcDelta);
 
     log.info(
       {
-        marketId,
-        dumpSide,
-        dumpPrice: dumpPrice.toFixed(4),
-        fillPrice: filledOrder.price.toFixed(4),
-        spreadCost: spreadCost.toFixed(4),
+        orderId: order.orderId,
+        side: order.side,
+        price: order.price,
         fillSize,
       },
-      "[DRY-RUN] Dump simulated — market discarded, slot freed for scanner",
+      "[DRY-RUN] Simulated LP fill — tripping market, recording position",
     );
 
-    // ── 2c. Emit dump-completed ──
-    // The reducer zeros balances & deducts spreadCost from realizedPnl.
-    // The wired snapshot trigger auto-persists the updated state.
-    // The spread engine re-posts symmetric orders.
-    bus.emit("lp:dump-completed", {
-      marketId,
-      dumpPrice,
-      size: fillSize,
-      spreadCost,
-      timestamp: new Date(),
-    });
+    // ── 2. market:phase-changed → FILL_TRIPPED ─────────────────
+    // Only emit if not already tripped (additional partial fills on an
+    // already-tripped market don't need to re-trip).
+    if (market.phase !== "FILL_TRIPPED") {
+      bus.emit("market:phase-changed", {
+        marketId,
+        oldPhase: market.phase,
+        newPhase: "FILL_TRIPPED",
+        reason: "fill_tripped",
+        timestamp: now,
+      });
+      bus.emit("market:fill-tripped", {
+        marketId,
+        timestamp: now,
+      });
+    }
+
+    // ── 3. position:opened ──────────────────────────────────────
+    // Only BUY fills open/grow a position — the LP is BUY-only in steady
+    // state, so SELL fills would only happen on a complementary resting
+    // ask that flattened inventory (not an outcome we track here).
+    if (order.side === "BUY") {
+      bus.emit("position:opened", {
+        marketId,
+        tokenId: order.tokenId,
+        negRisk: marketConfig.negRisk,
+        makerFeeRate: marketConfig.makerFeeRate,
+        tickSize: market.tickSize,
+        minOrderSize: marketConfig.clobMinOrderSize,
+        size: fillSize,
+        price: order.price,
+        timestamp: now,
+      });
+    }
   }
 }
 

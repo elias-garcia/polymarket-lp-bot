@@ -1,5 +1,4 @@
 import { getDb } from "./db";
-import * as schema from "@polymarket/shared/schema";
 
 export function getEnv(): { DATABASE_URL: string } {
   const url = process.env["DATABASE_URL"];

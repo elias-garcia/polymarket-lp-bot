@@ -88,21 +88,49 @@ export type LpSpreadCalculatedEvent = Readonly<{
 
 export type LpDumpCompletedEvent = Readonly<{
   marketId: MarketId;
+  /** tokenId that was dumped (the YES token we held). */
+  tokenId: TokenId;
   /** Actual price achieved on the dump. */
   dumpPrice: number;
-  /** Size dumped. */
+  /** Size dumped on this FAK attempt. */
   size: number;
-  /** Spread cost = |fillPrice - dumpPrice| (always positive). */
+  /** Spread cost = |avgFillPrice - dumpPrice| × size (always ≥ 0). */
   spreadCost: number;
+  /** On-chain settlement tx hash(es) returned by the exchange. */
+  transactionHashes: ReadonlyArray<string>;
   timestamp: Date;
 }>;
 
-export type LpDumpFailedEvent = Readonly<{
+// ─── Position (inventory) Events ─────────────────────────────────────
+// The LP bot is BUY-only — every fill opens or grows a long YES position.
+// Positions live in `state.openPositions` and are drained by the unwind
+// engine, decoupled from market lifecycle so a position survives even
+// after its source market has been rotated out of `marketConfigs`.
+
+export type PositionOpenedEvent = Readonly<{
   marketId: MarketId;
-  dumpSide: "BUY" | "SELL";
+  tokenId: TokenId;
+  /** Cached on the position so the unwind engine can sign without marketConfig. */
+  negRisk: boolean;
+  /** Cached on the position so the unwind engine can sign without marketConfig. */
+  makerFeeRate: number;
+  /** Cached on the position so the unwind engine can round to the market's price grid. */
+  tickSize: number;
+  /** Cached on the position so the dust floor matches the exchange's minOrderSize. */
+  minOrderSize: number;
+  /** Size added by this fill (added to any existing position on the same tokenId). */
   size: number;
-  /** Number of attempts made before giving up. */
-  attempts: number;
+  /** Fill price — used to update the weighted-avg cost basis. */
+  price: number;
+  timestamp: Date;
+}>;
+
+export type PositionDumpedEvent = Readonly<{
+  tokenId: TokenId;
+  /** Size actually matched by the FAK (may be less than attempted). */
+  size: number;
+  /** Actual matched price (takingAmount / makingAmount from HTTP response). */
+  dumpPrice: number;
   timestamp: Date;
 }>;
 
@@ -194,9 +222,39 @@ export type MarketPhaseChangedEvent = Readonly<{
   timestamp: Date;
 }>;
 
+/**
+ * Reasons a market may be removed from the active set.
+ *
+ * Slow-scan rotations use the legacy "reward_ended" / "below_threshold" /
+ * "disabled" reasons. The fast-scan tier surfaces dynamic safety conditions
+ * (book got too thin, shield no longer satisfiable, etc.) using the same
+ * vocabulary as `SkippedMarket.reason` so dashboards and audit logs can
+ * distinguish a routine rotation from a forced safety eviction.
+ */
+export type MarketRemovedReason =
+  // Slow-scan rotation reasons
+  | "reward_ended"
+  | "below_threshold"
+  | "disabled"
+  // Fast-scan safety eviction reasons (mirror SkippedMarket.reason).
+  // Includes the static-metadata reasons (starts_too_soon, no_event_schedule,
+  // token_ids) for full type-compatibility even though fast-scan only
+  // re-evaluates dynamic conditions.
+  | "shield_unsatisfiable"
+  | "thin_dump_book"
+  | "zone_too_narrow"
+  | "midpoint_out_of_range"
+  | "incomplete_volume_data"
+  | "high_maker_fee"
+  | "clob_failed"
+  | "capital_too_low"
+  | "starts_too_soon"
+  | "no_event_schedule"
+  | "token_ids";
+
 export type MarketRemovedEvent = Readonly<{
   marketId: MarketId;
-  reason: "reward_ended" | "below_threshold" | "disabled";
+  reason: MarketRemovedReason;
   timestamp: Date;
 }>;
 
@@ -273,7 +331,9 @@ export type BotEvents = {
   // LP spread (replaces spread:calculated)
   "lp:spread-calculated": [event: LpSpreadCalculatedEvent];
   "lp:dump-completed": [event: LpDumpCompletedEvent];
-  "lp:dump-failed": [event: LpDumpFailedEvent];
+  // Positions (inventory tracking, independent of market lifecycle)
+  "position:opened": [event: PositionOpenedEvent];
+  "position:dumped": [event: PositionDumpedEvent];
   // Reward scanner
   "reward:markets-updated": [event: RewardMarketsUpdatedEvent];
   "reward:scan-run": [event: ScannerRunEvent];

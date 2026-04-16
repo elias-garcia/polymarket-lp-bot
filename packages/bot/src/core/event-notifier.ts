@@ -27,19 +27,29 @@ function esc(s: string): string {
  *
  * Events covered:
  *   - order:filled       → "🔔 Fill — <title> BUY 11 @ $0.43"
- *   - lp:dump-completed  → "✅ Dump done — <title> SELL 11 @ $0.42 · cost $0.11"
- *   - lp:dump-failed     → "❌ Dump FAILED — <title> SELL 11 after 3 attempts"
+ *   - lp:dump-completed  (with tx hash) →
+ *       "✅ Dump done — <title> SELL 11 @ $0.42 · cost $0.11 · <tx link>"
+ *   - lp:dump-completed  (no tx hash yet) →
+ *       "✅ Dump matched — <title> SELL 11 @ $0.42 · cost $0.11
+ *        Awaiting on-chain confirmation"
  */
 export function createEventNotifier({
   bus,
   store,
   notifier,
   log,
+  explorerTxBaseUrl,
 }: {
   bus: EventEmitter<BotEvents>;
   store: StateStore;
   notifier: NotifierAdapter;
   log: LogAdapter;
+  /**
+   * Block-explorer base URL for transaction hashes, with trailing slash.
+   * Used to render clickable "tx" links in the Telegram dump-done message.
+   * Example: "https://polygonscan.com/tx/".
+   */
+  explorerTxBaseUrl: string;
 }): EventNotifier {
   function titleFor(marketId: string): string {
     const cfg = store.getState().marketConfigs[marketId];
@@ -66,32 +76,37 @@ export function createEventNotifier({
   const onDumpCompleted = (e: BotEvents["lp:dump-completed"][0]): void => {
     const title = titleFor(e.marketId);
     const total = e.size * e.dumpPrice;
-    const msg =
-      `✅ <b>Dump done</b>\n` +
+    const baseLines =
       `${esc(title)}\n` +
       `SELL ${e.size} YES @ $${e.dumpPrice.toFixed(2)} = $${total.toFixed(2)}\n` +
       `Spread cost $${e.spreadCost.toFixed(2)}`;
-    send(msg);
-  };
 
-  const onDumpFailed = (e: BotEvents["lp:dump-failed"][0]): void => {
-    const title = titleFor(e.marketId);
-    const msg =
-      `❌ <b>Dump FAILED</b>\n` +
-      `${esc(title)}\n` +
-      `${e.dumpSide} ${e.size} YES · ${e.attempts} attempts — manual cleanup required`;
-    send(msg);
+    if (e.transactionHashes.length > 0) {
+      // Matched AND on-chain: render each tx hash as a clickable explorer link.
+      // Usually there is exactly one hash; render all to stay robust if the
+      // exchange ever returns multiple (e.g. split-fill across levels).
+      const txLinks = e.transactionHashes
+        .map((h, i) => `<a href="${explorerTxBaseUrl}${h}">View on Polygonscan${e.transactionHashes.length > 1 ? ` (${(i + 1).toString()})` : ""}</a>`)
+        .join("\n");
+      send(`✅ <b>Dump done</b>\n${baseLines}\n${txLinks}`);
+    } else {
+      // Matched on the exchange but no tx hash yet — the exchange has
+      // committed the match internally, chain submission is still pending.
+      // We won't receive a follow-up event for the same dump, so this is
+      // the only notification the operator gets for this outcome.
+      send(
+        `✅ <b>Dump matched</b>\n${baseLines}\nAwaiting on-chain confirmation`,
+      );
+    }
   };
 
   bus.on("order:filled", onFilled);
   bus.on("lp:dump-completed", onDumpCompleted);
-  bus.on("lp:dump-failed", onDumpFailed);
 
   return {
     destroy(): void {
       bus.off("order:filled", onFilled);
       bus.off("lp:dump-completed", onDumpCompleted);
-      bus.off("lp:dump-failed", onDumpFailed);
     },
   };
 }

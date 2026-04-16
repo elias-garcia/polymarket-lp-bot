@@ -507,29 +507,36 @@ export function computeMarketShareFactor(
   //   Q_min formula:         pool = 534  → share = 48%  (correct: > 41% Polymarket min)
   //   Polymarket LP portal shows 41% for their 1000-share minimum; we deploy more capital
   //   so our share is proportionally higher. ✓
-  const SINGLE_SIDED_PENALTY = 3;
-  const totalExistingQ = Math.max(
-    Math.min(bidExistingQ, askExistingQ),
-    Math.max(bidExistingQ, askExistingQ) / SINGLE_SIDED_PENALTY,
-  );
-
   if (ourQ <= 0) return 0;
 
-  // Two denominator strategies based on whether our order is already in the book.
+  // Unified denominator: compute the Q_min-adjusted pool of *other* LPs and
+  // add our own Q as a two-sided entrant.
   //
-  // FRESH (orderAlreadyInBook=false):
-  //   Our order is a new two-sided entrant with Q_min_ours = ourQ (balanced).
-  //   Denominator = pool_Q (Q_min-adjusted existing depth) + ourQ.
-  //   share = ourQ / (pool_Q + ourQ)
+  // When `orderAlreadyInBook=true`, our order is counted inside `bidExistingQ`
+  // (the book snapshot includes it). Subtract it first so `bidExistingQ_other`
+  // reflects only the competition. Then the Q_min penalty is applied to the
+  // other-LP aggregate just like the FRESH case, and `+ ourQ` adds us back.
   //
-  // ACTIVE (orderAlreadyInBook=true):
-  //   Our order is already in the book, contributing to bid_Q.
-  //   The Q_min penalty applies equally to our order and the pool, so the
-  //   factor cancels: ourQ_min / pool_Q = ourQ / max(bid_Q, ask_Q).
-  //   Denominator = max(bidExistingQ, askExistingQ).
-  //   share = ourQ / max(bid_Q, ask_Q)
-  const denominator = orderAlreadyInBook
-    ? Math.max(bidExistingQ, askExistingQ)
-    : totalExistingQ + ourQ;
-  return ourQ / denominator;
+  // This keeps FRESH and ACTIVE algebraically consistent:
+  //   share = ourQ / (pool_Q_other + ourQ)
+  //
+  // PRIOR BUG: the ACTIVE branch used `max(bidExistingQ, askExistingQ)` as the
+  // denominator, skipping the 1/3 single-sided penalty. That penalty only
+  // "cancels between numerator and denominator" when bid_Q ≈ ask_Q (balanced
+  // book). On one-sided books — typical of LP-reward sports / politics markets
+  // — the ACTIVE denominator ran ~3× larger than FRESH, so a market's
+  // composite score collapsed ~65–70% the instant it was activated. The
+  // scanner then dropped it from the top-N on the next scan, the order was
+  // cancelled, the market re-qualified under the FRESH branch, and the loop
+  // repeated every few minutes (observed live as the 10→6→10 slot flapping).
+  const SINGLE_SIDED_PENALTY = 3;
+  const bidExistingQOther = orderAlreadyInBook
+    ? Math.max(0, bidExistingQ - ourQ)
+    : bidExistingQ;
+  const poolQOther = Math.max(
+    Math.min(bidExistingQOther, askExistingQ),
+    Math.max(bidExistingQOther, askExistingQ) / SINGLE_SIDED_PENALTY,
+  );
+
+  return ourQ / (poolQOther + ourQ);
 }

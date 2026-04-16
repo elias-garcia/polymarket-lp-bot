@@ -6,6 +6,9 @@ export type ApiConfig = {
   clobUrl: string;
   wsUrl: string;
   gammaUrl: string;
+  /** Polymarket data-api base URL (no trailing slash). Source of truth for
+   *  user positions on boot — the bot rebuilds openPositions from this. */
+  dataApiUrl: string;
   placeBatchLimit: number;
   cancelBatchLimit: number;
 };
@@ -26,6 +29,12 @@ export type ChainConfig = {
   chainId: number;
   collateral: CollateralConfig;
   contracts: ContractAddresses;
+  /**
+   * Block-explorer base URL for transaction hashes, with trailing slash.
+   * Used by the Telegram notifier to render clickable links for on-chain
+   * dump confirmations. Example: "https://polygonscan.com/tx/".
+   */
+  explorerTxBaseUrl: string;
 };
 
 // ─── LP Strategy Config ──────────────────────────────────────────────
@@ -103,8 +112,17 @@ export type OrderSizingConfig = {
 // ─── Reward Scanner ──────────────────────────────────────────────────
 
 export type RewardScannerConfig = {
-  /** How often to re-fetch the rewards API (ms). */
+  /** How often to re-fetch the rewards API (ms). Slow tick. */
   pollIntervalMs: number;
+  /**
+   * Fast tick — how often to re-fetch the order book for currently-active
+   * markets and re-evaluate them against the cached metadata snapshot.
+   * Catches stuck-shield / thin-dump-book / spread-blowout conditions on
+   * a 30-sec cadence instead of waiting up to `pollIntervalMs` for the
+   * next slow refresh. Set to 0 or undefined to disable the fast tick.
+   * Suggested: 30_000.
+   */
+  fastScanIntervalMs?: number;
   /** Minimum daily reward pool (USDC) to consider a market. */
   minRatePerDay: number;
   /** Max number of markets to run simultaneously. */
@@ -147,19 +165,26 @@ export type RewardScannerConfig = {
    */
   maxMakerFeeBps?: number;
   /**
-   * How long (ms) an ACTIVE market can have zero resting orders before it is
-   * force-evicted and replaced by the next-best candidate.
-   *
-   * This handles markets that become permanently stuck in ACTIVE phase with no
-   * orders — typically because the depth shield cannot be satisfied (e.g. the
-   * book thinned out after rapid cancel cycles), yet no signal exists to remove
-   * the market through normal scan rotation. The watchdog polls every 10 s and
-   * evicts markets that have had zero orders for longer than this threshold,
-   * then triggers an immediate rescan to fill the freed slot.
-   *
-   * Default: 60_000 (60 s).
+   * Hysteresis — a challenger must beat the incumbent by at least this
+   * percent of the incumbent's composite score to evict it. Kills the
+   * 2.75↔2.76 thrash where two markets swap slot every scan.
+   * Set 0 to disable (pure top-N). Suggested: 15.
    */
-  stuckMarketThresholdMs?: number;
+  hysteresisMarginPct?: number;
+  /**
+   * Hysteresis — after a market is removed it cannot re-enter the active
+   * set for this many milliseconds. Prevents noisy flip-flopping when
+   * score fluctuates around the cutoff.
+   * Set 0 to disable. Suggested: 10 min (600_000).
+   */
+  removalCooldownMs?: number;
+  /**
+   * Hysteresis — skip emitting a `toUpdate` event unless at least one
+   * tracked reward parameter (ratePerDay, competitiveness, rewardsMaxSpread)
+   * changed by more than this percent. Suppresses re-quote churn from tiny
+   * API ticks. Set 0 to disable (any delta counts). Suggested: 2.
+   */
+  paramsChangeDeadbandPct?: number;
 };
 
 // ─── Risk Config ─────────────────────────────────────────────────────
@@ -188,8 +213,17 @@ type LpMarketConfigBase = {
   yesTokenId: string;
   /** NO outcome token ID (from CLOB API). */
   noTokenId: string;
-  /** Minimum order size in tokens (from rewards API rewards_min_size). */
+  /** Minimum order size in tokens to qualify for rewards (from rewards API rewards_min_size). */
   minOrderSize: number;
+  /**
+   * Minimum order size in tokens accepted by the CLOB exchange
+   * (from CLOB API `minimum_order_size`). Used as the floor for dump orders
+   * in the unwind engine — below this the exchange rejects the FAK.
+   * Distinct from `minOrderSize` which is the rewards qualification threshold
+   * and can be much larger (e.g. 1000 vs 5).
+   * Falls back to 5 when unknown (most common floor on Polymarket).
+   */
+  clobMinOrderSize: number;
   /**
    * Maximum incentive spread in price units (0–1), from rewards API rewards_max_spread.
    * This is the v parameter in S(v,s) = ((v-s)/v)^2 × b.
@@ -338,9 +372,23 @@ export type LpMarketConfig = BinaryLpMarketConfig | NegRiskLpMarketConfig;
 
 // ─── Top-Level Config ────────────────────────────────────────────────
 
+/**
+ * Unwind engine tuning.
+ *
+ * The unwind engine polls `state.openPositions` on this interval and attempts
+ * a FAK SELL at best-bid (subject to `LpConfig.maxDumpSlippage`). The interval
+ * IS the retry — partial fills, slippage rejections, and HTTP errors simply
+ * roll forward to the next tick.
+ */
+export type UnwindConfig = {
+  /** Poll interval for the unwind loop (ms). */
+  intervalMs: number;
+};
+
 export type Config = {
   tickIntervalMs: number;
   lp: LpConfig;
+  unwind: UnwindConfig;
   orderSizing: OrderSizingConfig;
   rewardScanner: RewardScannerConfig;
   risk: RiskConfig;

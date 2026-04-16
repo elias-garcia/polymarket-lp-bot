@@ -9,7 +9,7 @@ export const config: Config = {
     // Interpretation: multiplier ≈ target days-per-fill, so 0.5 ⇒ ~2 fills/day
     // of bid-side flow must arrive before our shield-sized depth is consumed.
     // Higher multiplier ⇒ thicker shield ⇒ fewer markets qualify, fewer fills.
-    depthShieldMultiplier: 0.75,
+    depthShieldMultiplier: 1,
     
     // Floor for quiet markets with near-zero volume.
     depthShieldMinUsdc: 3000,
@@ -21,15 +21,24 @@ export const config: Config = {
     maxDumpSlippage: 0.025,
   },
 
+  // ─── Unwind engine ───────────────────────────────────────────────
+  // Poll interval for the unwind loop. Every tick it tries to FAK-dump
+  // every entry in state.openPositions. Shorter = faster exit, more API
+  // traffic; longer = slower exit, more slippage exposure on adverse drift.
+  unwind: {
+    intervalMs: 5_000,
+  },
+
   // ─── Order Sizing ────────────────────────────────────────────────
   orderSizing: {
-    totalCapital: 22000,
+    totalCapital: 20000,
     bypassMinOrderSizeCheck: true,
   },
 
   // ─── Reward Scanner ──────────────────────────────────────────────
   rewardScanner: {
-    pollIntervalMs: 5 * 60 * 1_000, // 5 min
+    pollIntervalMs: 5 * 60 * 1_000, // 5 min — full refresh
+    fastScanIntervalMs: 30_000,     // 30 s — book-only re-evaluate of active set
     minRatePerDay: 50,              // skip micro-reward markets
     maxActiveMarkets: 10,
 
@@ -45,7 +54,7 @@ export const config: Config = {
     // Skip markets whose event starts within this many hours. 12h gives a clean
     // window to accumulate rewards while staying well clear of pre-game volatility
     // and fill risk that spikes as kick-off approaches.
-    skipMarketsStartingWithinHours: 10,
+    skipMarketsStartingWithinHours: 8,
 
     // Tolerate up to 2 consecutive missed scans before removing an active market.
     // Prevents transient API blips from cancelling orders unnecessarily.
@@ -55,10 +64,13 @@ export const config: Config = {
     // Any non-zero value is an anomaly — skip it to avoid paying fees on fills.
     maxMakerFeeBps: 1000,
 
-    // Force-evict an ACTIVE market that has had 0 resting orders for this long.
-    // Handles markets stuck in depth-shield limbo with no automatic exit path.
-    stuckMarketThresholdMs: 30_000, // 30 s
-
+    // ─── Hysteresis (anti-churn guards) ────────────────────────────
+    // Challenger must beat incumbent by 15% of score to evict it.
+    hysteresisMarginPct: 15,
+    // A removed market sits out 10 min before it can re-enter.
+    removalCooldownMs: 10 * 60_000,
+    // Suppress `toUpdate` noise when every tracked param moved <2%.
+    paramsChangeDeadbandPct: 2,
   },
 
   // ─── Risk (global hard stops + anomaly cooldown) ─────────────────
@@ -72,6 +84,7 @@ export const config: Config = {
     clobUrl: "https://clob.polymarket.com",
     wsUrl: "wss://ws-subscriptions-clob.polymarket.com/ws",
     gammaUrl: "https://gamma-api.polymarket.com",
+    dataApiUrl: "https://data-api.polymarket.com",
     placeBatchLimit: 15,
     cancelBatchLimit: 3_000,
   },
@@ -89,5 +102,6 @@ export const config: Config = {
       negRiskCtfExchange: "0xC5d563A36AE78145C45a50134d48A1215220f80a",
       negRiskAdapter: "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296",
     },
+    explorerTxBaseUrl: "https://polygonscan.com/tx/",
   },
 };

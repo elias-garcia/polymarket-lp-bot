@@ -87,13 +87,13 @@ export function createRewardTrackerEngine({
 
       if (market === undefined || marketConfig === undefined) continue;
 
-      // Rough capital deployed: active order value + net inventory value
-      const activeOrderValue = Object.values(market.activeOrders).reduce((sum, order) => {
+      // Rough capital deployed: active (BUY) order notional. The LP bot is
+      // BUY-only and dumps any acquired YES immediately, so there's no resting
+      // inventory to value separately.
+      const capitalDeployed = Object.values(market.activeOrders).reduce((sum, order) => {
         const cost = order.side === "BUY" ? order.price * order.size : (1 - order.price) * order.size;
         return sum + cost;
       }, 0);
-      const inventoryValue = Math.abs(market.netExposure * market.midpoint);
-      const capitalDeployed = activeOrderValue + inventoryValue;
 
       const earningsUsdc = walletEntry?.earningsUsdc ?? 0;
       const earningPct = walletEntry?.earningPercentage ?? 0;
@@ -162,12 +162,10 @@ export function createRewardTrackerEngine({
         const marketConfig = state.marketConfigs[conditionId];
         if (market === undefined || marketConfig === undefined) continue;
 
-        const activeOrderValue = Object.values(market.activeOrders).reduce((sum, order) => {
+        const capitalDeployed = Object.values(market.activeOrders).reduce((sum, order) => {
           const cost = order.side === "BUY" ? order.price * order.size : (1 - order.price) * order.size;
           return sum + cost;
         }, 0);
-        const inventoryValue = Math.abs(market.netExposure * market.midpoint);
-        const capitalDeployed = activeOrderValue + inventoryValue;
         const efficiency = capitalDeployed > 0 ? earnings.ratePerDay / capitalDeployed : 0;
 
         log.debug(

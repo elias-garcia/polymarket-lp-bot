@@ -7,8 +7,10 @@
     "node": ">=24.0.0"
   },
   "scripts": {
+    "build": "tsup",
     "prestart": "npm run db:migrate",
-    "start": "exec tsx src/main.ts",
+    "start": "npm run build && exec node dist/main.js",
+    "dev": "exec tsx src/main.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -22,7 +24,6 @@
     "export-db": "tsx src/scripts/export-db.ts"
   },
   "dependencies": {
-    "@polymarket/shared": "*",
     "dotenv": "^16.4.0",
     "drizzle-kit": "^0.30.0",
     "drizzle-orm": "^0.38.0",
@@ -34,12 +35,27 @@
     "ws": "^8.19.0",
     "zod": "^3.24.0"
   },
+  "tsup": {
+    "entry": ["src/main.ts"],
+    "format": ["esm"],
+    "target": "node24",
+    "outDir": "dist",
+    "minify": false,
+    "sourcemap": true,
+    "clean": true,
+    "bundle": true,
+    "external": ["postgres", "ws", "pino", "drizzle-orm", "drizzle-kit", "dotenv"],
+    "banner": {
+      "js": "import \"dotenv/config\";"
+    }
+  },
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/ws": "^8.18.1",
     "eslint": "^9.0.0",
     "jiti": "^2.4.0",
     "prettier": "^3.4.0",
+    "tsup": "^8.5.1",
     "typescript": "^5.7.0",
     "typescript-eslint": "^8.0.0",
     "vitest": "^3.0.0"

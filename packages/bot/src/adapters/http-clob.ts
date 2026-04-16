@@ -43,7 +43,27 @@ export type PlaceOrderRequest = Readonly<{
 
 export type PlaceOrderResponse = Readonly<{
   orderId: OrderId;
+  /** "matched" | "live" | "unmatched" | ... — raw status from CLOB. */
   status: string;
+  /**
+   * Size of the order that matched (in token units — YES/NO shares).
+   * 0 if the order rested (status="live") or was entirely unmatched.
+   */
+  makingAmount: number;
+  /**
+   * Counter-currency amount received/paid for the matched portion (USDC).
+   * 0 if nothing matched.
+   */
+  takingAmount: number;
+  /**
+   * On-chain settlement tx hashes for the matched portion.
+   * Non-empty only when `status === "matched"` and settlement has been
+   * submitted on-chain. REQUIRED signal that a FAK actually filled —
+   * `status: "matched"` alone can be reverted (MATCHED → FAILED on-chain),
+   * so downstream code should require non-empty `transactionsHashes` before
+   * treating a dump as completed.
+   */
+  transactionsHashes: ReadonlyArray<string>;
 }>;
 
 export type CancelOrderResponse = Readonly<{
@@ -186,6 +206,11 @@ const clobMarketSchema = z
      * API may return a number or string — coerce to number. Defaults to 0.
      */
     maker_base_fee: z.union([z.number(), z.string().transform(Number)]).optional(),
+    /**
+     * Minimum order size in tokens (e.g. 5). Exchange rejects FAKs below this.
+     * API may return a number or string — coerce to number. Defaults to 5 if absent.
+     */
+    minimum_order_size: z.union([z.number(), z.string().transform(Number)]).optional(),
   })
   .transform((raw) => ({
     conditionId: raw.condition_id,
@@ -206,6 +231,13 @@ const clobMarketSchema = z
      * Used to populate feeRateBps in the EIP-712 signed order struct.
      */
     makerFeeRate: raw.maker_base_fee ?? 0,
+    /**
+     * Minimum order size in tokens. Used as the per-position dust threshold
+     * so the unwind engine stops retrying once the remaining size can no
+     * longer meet the exchange's minimum (CLOB rejects FAKs below this).
+     * Falls back to 5 — the most common floor on Polymarket.
+     */
+    minOrderSize: raw.minimum_order_size ?? 5,
   }));
 
 export type ClobMarket = z.output<typeof clobMarketSchema>;
@@ -226,6 +258,9 @@ const placeOrderResponseSchema = z
     errorMsg: z.string().optional(),
     orderID: z.string().optional(),
     status: z.string().optional(),
+    makingAmount: z.string().optional(),
+    takingAmount: z.string().optional(),
+    transactionsHashes: z.array(z.string()).optional(),
   })
   .transform((res): PlaceOrderResponse => {
     // The API sometimes returns success:true with an empty orderID and a
@@ -237,7 +272,19 @@ const placeOrderResponseSchema = z
         `Order rejected by exchange: "${res.errorMsg ?? "no error message"}" (raw: ${JSON.stringify(res)})`,
       );
     }
-    return { orderId, status: res.status ?? "" };
+    const makingAmount = res.makingAmount !== undefined && res.makingAmount !== ""
+      ? parseFloat(res.makingAmount)
+      : 0;
+    const takingAmount = res.takingAmount !== undefined && res.takingAmount !== ""
+      ? parseFloat(res.takingAmount)
+      : 0;
+    return {
+      orderId,
+      status: res.status ?? "",
+      makingAmount: Number.isFinite(makingAmount) ? makingAmount : 0,
+      takingAmount: Number.isFinite(takingAmount) ? takingAmount : 0,
+      transactionsHashes: res.transactionsHashes ?? [],
+    };
   });
 
 
@@ -524,6 +571,12 @@ export async function createHttpClobAdapter({
   // ── single order ──────────────────────────────────────────────
 
   async function postOrder(req: PlaceOrderRequest): Promise<PlaceOrderResponse> {
+    // FAK (Fill-And-Kill) is a taker order; postOnly = maker-only. Combining
+    // them is nonsensical — the exchange would reject or silently no-op. Guard
+    // here so a future caller can't wire both flags by accident.
+    if (req.orderType === "FAK" && req.postOnly === true) {
+      throw new Error("Invalid order: FAK cannot be postOnly");
+    }
     const body = {
       order: req.signedOrder,
       owner: credentials.key,
@@ -555,6 +608,13 @@ export async function createHttpClobAdapter({
   ): Promise<ReadonlyArray<PlaceOrderResponse>> {
     if (requests.length === 0) {
       return [];
+    }
+
+    // FAK + postOnly is invalid (taker vs. maker-only). Guard the batch too.
+    for (const req of requests) {
+      if (req.orderType === "FAK" && req.postOnly === true) {
+        throw new Error("Invalid order: FAK cannot be postOnly");
+      }
     }
 
     const results = await batched(

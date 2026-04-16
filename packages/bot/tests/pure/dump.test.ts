@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { selectDumpPrice, hasSufficientDumpLiquidity, stripBotBuyOrder, ceilToCent, type OrderbookLevel } from "../../src/pure/dump";
+import { selectDumpPrice, hasSufficientDumpLiquidity, stripBotBuyOrder, ceilToCent, ceilToTick, floorDumpSize, maxSellSizeDecimals, type OrderbookLevel } from "../../src/pure/dump";
 
 // ─── Test helper ─────────────────────────────────────────────────────────────
 
@@ -544,6 +544,23 @@ describe("regression: Jarry/Moeller dump rejected — taker_amount precision", (
     expect(ceilToCent(0.41)).toBe(0.41);
   });
 
+  it("ceilToTick respects per-market tickSize (0.01)", () => {
+    expect(ceilToTick(0.3997, 0.01)).toBe(0.40);
+    expect(ceilToTick(0.40, 0.01)).toBe(0.40);
+  });
+
+  it("ceilToTick respects per-market tickSize (0.001) — previously rejected by exchange", () => {
+    // Market with 0.001 tickSize: 0.3997 must stay at 0.400 (not 0.40); 0.4001 snaps to 0.401.
+    expect(ceilToTick(0.3997, 0.001)).toBeCloseTo(0.400, 10);
+    expect(ceilToTick(0.4001, 0.001)).toBeCloseTo(0.401, 10);
+    expect(ceilToTick(0.4000001, 0.001)).toBeCloseTo(0.401, 10);
+  });
+
+  it("ceilToTick throws on non-positive tickSize", () => {
+    expect(() => ceilToTick(0.5, 0)).toThrow();
+    expect(() => ceilToTick(0.5, -0.01)).toThrow();
+  });
+
   it("selectDumpPrice proceeds — bestBid(0.41) > minAcceptable(~0.3997)", () => {
     const book = bids([[0.41, 4.32], [0.40, 2131.09], [0.39, 3891.06]]);
     const result = selectDumpPrice(book, FILL_PRICE, MAX_SLIPPAGE);
@@ -628,5 +645,103 @@ describe("regression: Houkes/Kolar — stripBotBuyOrder exposes true external sh
     expect(hasSufficientDumpLiquidity(incidentBookRaw, 0.25)).toBe(true);
     const stripped = stripBotBuyOrder(incidentBookRaw, BOT_ORDER_PRICE, BOT_ORDER_SIZE);
     expect(hasSufficientDumpLiquidity(stripped, 0.25)).toBe(true);
+  });
+});
+
+// ─── floorDumpSize / maxSellSizeDecimals ──────────────────────────────
+//
+// Regression for the HTTP 400 seen live on market 0x33dc4acd... (April 2026):
+//   "invalid amounts, the sell orders maker amount supports a max accuracy of
+//    2 decimals, taker amount a max of 4 decimals"
+//
+// `position.size` accumulates sub-cent FP noise across partial fills and
+// weighted-average updates. Signing that raw value yields a SELL order whose
+// maker (= size) has > 2 decimals and/or taker (= price × size) has > 4
+// decimals, which the CLOB rejects outright. `floorDumpSize` snaps the value
+// DOWN to a grid consistent with both constraints given the market's tick.
+
+describe("maxSellSizeDecimals", () => {
+  it("tickSize 0.01 → 2 decimals (maker constraint is binding)", () => {
+    expect(maxSellSizeDecimals(0.01)).toBe(2);
+  });
+
+  it("tickSize 0.001 → 1 decimal (taker constraint is binding)", () => {
+    expect(maxSellSizeDecimals(0.001)).toBe(1);
+  });
+
+  it("tickSize 0.0001 → 0 decimals (whole tokens only)", () => {
+    expect(maxSellSizeDecimals(0.0001)).toBe(0);
+  });
+
+  it("rejects invalid tickSize", () => {
+    expect(() => maxSellSizeDecimals(0)).toThrow();
+    expect(() => maxSellSizeDecimals(-0.01)).toThrow();
+  });
+});
+
+describe("floorDumpSize", () => {
+  it("regression: 1338.6437 tokens on a 0.01 tick rounds to 1338.64", () => {
+    // Exact live-incident value: position.size accumulated to 1338.6437…
+    // while tickSize was 0.01. Direct submission → HTTP 400. After flooring
+    // size has exactly 2 decimals and price × size (2dp × 2dp = 4dp) is
+    // valid regardless of tick.
+    expect(floorDumpSize(1338.6437, 0.01)).toBeCloseTo(1338.64, 10);
+    expect(floorDumpSize(1338.649999, 0.01)).toBeCloseTo(1338.64, 10); // floor, not round
+    expect(floorDumpSize(1338.64, 0.01)).toBeCloseTo(1338.64, 10);
+  });
+
+  it("regression: price × size stays at ≤ 4 decimals after flooring", () => {
+    // The taker-amount constraint is the one the exchange ultimately checks.
+    // Walk a range of raw sizes / tick combinations and verify the floored
+    // size satisfies BOTH maker (≤ 2 dp) and taker (price × size ≤ 4 dp).
+    const cases = [
+      { price: 0.77,  rawSize: 1338.6437,  tick: 0.01 },
+      { price: 0.43,  rawSize: 812.8712,   tick: 0.01 },
+      { price: 0.123, rawSize: 500.456,    tick: 0.001 },
+      { price: 0.1234,rawSize: 17.89,      tick: 0.0001 },
+    ];
+    for (const { price, rawSize, tick } of cases) {
+      const s = floorDumpSize(rawSize, tick);
+      // Scale size by 10^2 → must be integer (max 2 decimals).
+      expect(Math.abs(Math.round(s * 100) - s * 100)).toBeLessThan(1e-6);
+      // Scale (price × s) by 10^4 → must be integer (max 4 decimals).
+      const taker = price * s * 10_000;
+      expect(Math.abs(Math.round(taker) - taker)).toBeLessThan(1e-4);
+      // Floor, never ceiling — must not exceed raw holdings.
+      expect(s).toBeLessThanOrEqual(rawSize);
+    }
+  });
+
+  it("floors to 1 decimal on 0.001-tick markets (taker constraint binds)", () => {
+    // size 17.87 on a 0.001-tick market: 0.123 × 17.87 = 2.19801 (5 dp) —
+    // still over the taker limit. Flooring to 17.8 gives 0.123 × 17.8 =
+    // 2.1894 (4 dp), exactly on the boundary.
+    expect(floorDumpSize(17.87, 0.001)).toBeCloseTo(17.8, 10);
+    expect(floorDumpSize(17.8999, 0.001)).toBeCloseTo(17.8, 10);
+  });
+
+  it("floors to whole tokens on 0.0001-tick markets", () => {
+    // 0.1234 × 17.5 = 2.1595 (4dp) is OK, but 0.1234 × 17.567 = 2.168… (6dp)
+    // fails. Only integer sizes cleanly multiply with 4-dp prices.
+    expect(floorDumpSize(17.567, 0.0001)).toBe(17);
+    expect(floorDumpSize(17.0,   0.0001)).toBe(17);
+  });
+
+  it("returns 0 for non-positive or non-finite inputs", () => {
+    expect(floorDumpSize(0, 0.01)).toBe(0);
+    expect(floorDumpSize(-5, 0.01)).toBe(0);
+    expect(floorDumpSize(NaN, 0.01)).toBe(0);
+    expect(floorDumpSize(Infinity, 0.01)).toBe(0);
+  });
+
+  it("is numerically stable around FP landmines like 1338.64 * 100", () => {
+    // In Node: 1338.64 * 100 === 133863.99999999997
+    // A naive `Math.floor(size * 100) / 100` would therefore return 1338.63
+    // for an input already aligned at 1338.64, silently shaving a cent off
+    // every dump. `floorDumpSize` must preserve aligned values exactly.
+    const aligned = [0.01, 0.1, 1.23, 99.99, 1338.64, 12345.67];
+    for (const v of aligned) {
+      expect(floorDumpSize(v, 0.01)).toBeCloseTo(v, 10);
+    }
   });
 });

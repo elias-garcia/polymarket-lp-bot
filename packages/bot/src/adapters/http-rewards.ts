@@ -36,7 +36,6 @@ import {
   filterBidConsumingTrades,
   sumBidConsumingNotional,
   computeFillRiskQueueEatsPerHour,
-  effectiveWindowSec,
   type RawFillRiskTrade,
   type BidConsumingTrade,
 } from "../pure/fill-risk";
@@ -44,8 +43,9 @@ import {
 /**
  * Time window (seconds) used to compute the fill-risk rate from real public
  * trades. We paginate the data-api `/trades` endpoint until we have walked
- * back this far (or hit the API's hard 10k pagination cap, whichever comes
- * first) and feed the bid-consuming subset into the pure fill-risk math.
+ * back this full window. If the API truncates before we reach the cutoff
+ * the market is flagged as having incomplete volume data and is skipped
+ * upstream — we never extrapolate or fall back to a partial window.
  */
 const FILL_RISK_WINDOW_SEC = 86400;
 
@@ -53,16 +53,16 @@ const FILL_RISK_WINDOW_SEC = 86400;
  * Per-page size for the data-api `/trades` pagination. The endpoint
  * empirically returns up to ~1000 records per call regardless of a higher
  * `limit` value, so we batch in 1000s and walk via `offset` until the
- * oldest trade in the batch falls outside the window or we hit the API's
- * 10_000-record offset ceiling.
+ * oldest trade in the batch falls outside the window or the API stops
+ * returning more records.
  */
 const TRADES_PAGE_SIZE = 1000;
 
 /**
- * Hard cap enforced by data-api on the `offset` parameter. Once we have
- * scanned this many records we stop, even if the oldest trade is still
- * inside the window — the resulting fill-risk number will be computed from
- * the actually-covered (truncated) sub-window via `effectiveWindowSec`.
+ * Hard cap enforced by data-api on the `offset` parameter. If we hit this
+ * while the oldest trade in the last batch is still inside the 24h window,
+ * we have provably incomplete coverage and the caller treats the market as
+ * having no volume data (filtered out — never extrapolated).
  */
 const TRADES_OFFSET_CAP = 10_000;
 
@@ -81,26 +81,46 @@ export type FetchTrades24hOptions = {
 };
 
 /**
+ * Result of a 24h trade fetch.
+ *
+ * `complete: true` means one of the following held before we ran out of
+ * pages:
+ *   • the oldest trade in a batch was older than our 24h cutoff (we walked
+ *     off the end of the window — every remaining page is older), or
+ *   • the API returned fewer records than we asked for (end of history —
+ *     we have literally every trade that exists for this market).
+ *
+ * `complete: false` means we hit the API's hard 10_000-record offset cap
+ * while the oldest trade in the last batch was still inside the 24h
+ * window. The caller treats this as "no volume data" — we do NOT
+ * extrapolate from a partial window onto shield / fill-risk math.
+ *
+ * `undefined` return means the very first page failed (network error,
+ * malformed response) — the market is treated as unavailable.
+ */
+export type Trades24hResult = {
+  trades: ReadonlyArray<RawFillRiskTrade>;
+  complete: boolean;
+};
+
+/**
  * Fetch all public trades for a market from data-api.polymarket.com over
  * the last `FILL_RISK_WINDOW_SEC` (24h).
  *
  * Pagination: data-api's `/trades` endpoint has no time filter — it sorts
  * newest-first and supports `offset` up to 10_000. We page in batches of
- * `TRADES_PAGE_SIZE` (1000), stopping early when:
- *   • the oldest trade in a batch falls outside the 24h window
- *     (later pages would all be older and thus also out of window), or
- *   • the API returns fewer records than requested (end of history), or
- *   • we hit the API's hard offset cap of 10_000 records.
+ * `TRADES_PAGE_SIZE` (1000) until one of the termination conditions fires
+ * (see {@link Trades24hResult} doc for the complete vs incomplete split).
  *
- * Returns `undefined` on FIRST-page failure (data unavailable). Subsequent
- * page failures return what was collected so far (partial coverage).
+ * Returns `undefined` on FIRST-page failure (data unavailable).
  */
 export async function fetchTrades24h(
   conditionId: string,
   { fetchImpl = fetch, nowSec = Date.now() / 1000 }: FetchTrades24hOptions = {},
-): Promise<ReadonlyArray<RawFillRiskTrade> | undefined> {
+): Promise<Trades24hResult | undefined> {
   const cutoffSec = nowSec - FILL_RISK_WINDOW_SEC;
   const collected: RawFillRiskTrade[] = [];
+  let complete = false;
 
   for (let offset = 0; offset < TRADES_OFFSET_CAP; offset += TRADES_PAGE_SIZE) {
     const url =
@@ -114,17 +134,19 @@ export async function fetchTrades24h(
       const res = await fetchImpl(url);
       if (!res.ok) {
         if (offset === 0) return undefined;
-        break;
+        // Subsequent-page failure — we cannot verify coverage so treat as
+        // incomplete rather than silently trusting a partial window.
+        return { trades: collected, complete: false };
       }
       json = await res.json();
     } catch {
       if (offset === 0) return undefined;
-      break;
+      return { trades: collected, complete: false };
     }
 
     if (!Array.isArray(json)) {
       if (offset === 0) return undefined;
-      break;
+      return { trades: collected, complete: false };
     }
 
     let oldestInBatch = Infinity;
@@ -152,11 +174,23 @@ export async function fetchTrades24h(
     }
 
     const batchLen = (json as unknown[]).length;
-    if (oldestInBatch < cutoffSec) break;
-    if (batchLen < TRADES_PAGE_SIZE) break;
+    // Walked past the 24h cutoff — every older page would also be outside,
+    // so we have the full window covered.
+    if (oldestInBatch < cutoffSec) {
+      complete = true;
+      break;
+    }
+    // End of history — the API has no more records. Whatever we collected
+    // is the complete trade history of this market.
+    if (batchLen < TRADES_PAGE_SIZE) {
+      complete = true;
+      break;
+    }
+    // Otherwise loop continues. If we exit the loop normally (offset cap
+    // hit) without either condition firing, `complete` stays false.
   }
 
-  return collected;
+  return { trades: collected, complete };
 }
 
 // ─── Zod Schemas ──────────────────────────────────────────────────────
@@ -295,8 +329,6 @@ export type SkippedMarket = {
   competitiveness: number;
   /** 24-hour trading volume in USDC (two-sided, diagnostic only). */
   volume24h?: number;
-  /** 24-hour bid-consuming notional in USDC — base for shield + fill-risk. */
-  bidVol24h?: number;
   depthBidUsdc?: number;
   depthAskUsdc?: number;
   /** USDC queued ahead of our order at the shielded placement tick. */
@@ -319,7 +351,8 @@ export type SkippedMarket = {
     | "shield_unsatisfiable"
     | "midpoint_out_of_range"
     | "high_maker_fee"
-    | "thin_dump_book";
+    | "thin_dump_book"
+    | "incomplete_volume_data";
   /** For capital_too_low: the minimum order size required. */
   minOrderSize?: number;
   /** For capital_too_low: the minimum capitalPerMarket needed to trade this market. */
@@ -341,7 +374,7 @@ export type SkippedMarket = {
 
 export type FetchMarketConfigsResult = {
   configs: LpMarketConfig[];
-  /** Markets that passed pre-CLOB filters but were rejected in buildConfig. */
+  /** Markets that passed pre-CLOB filters but were rejected in evaluate. */
   skipped: SkippedMarket[];
 };
 
@@ -426,7 +459,7 @@ export type HttpRewardsAdapter = {
    *   6. Take top (maxCandidates × 2) as a buffer to absorb rejections.
    *   7. CLOB-enrich the buffer in parallel (GET /markets/:id — fetches
    *      game_start_time, neg_risk, neg_risk_market_id, token IDs).
-   *   8. Apply buildConfig filters: event start time, spread viability,
+   *   8. Apply evaluate filters: event start time, spread viability,
    *      capital vs minOrderSize, token ID resolution.
    *   9. Return the first maxCandidates valid configs (already in
    *      rewardScore order from step 5), plus a list of skipped markets
@@ -454,6 +487,33 @@ export type HttpRewardsAdapter = {
   fetchMarketConfigs(activeMarketIds?: ReadonlySet<string>): Promise<FetchMarketConfigsResult>;
 
   /**
+   * 30-second fast-tick re-evaluator.
+   *
+   * For each currently-active market, refresh ONLY the order book (and bot
+   * open orders) and re-run `evaluate()` against the cached full snapshot.
+   * The reward API metadata, CLOB market info, and 24-h trade history are
+   * reused from the last `fetchMarketConfigs` call — they don't change on a
+   * 30-sec timescale and re-fetching them would cost ~O(activeCount) API
+   * hits per tick.
+   *
+   * Returns the same shape as `fetchMarketConfigs` but restricted to the
+   * active set: `configs` are healthy markets (still safe to quote) and
+   * `skipped` are markets that must be evicted this tick (book thinned
+   * below the shield floor, dump book too thin, spread blown out, etc.).
+   *
+   * Any active id missing from the cache (e.g. first-run, engine just
+   * restarted) is silently ignored — it will be repopulated on the next
+   * slow tick. Callers should not treat cache misses as errors.
+   *
+   * Hard-skip evictions returned here must bypass the score-margin /
+   * min-tenure hysteresis in the engine: these are safety signals, not
+   * noise-driven rotation.
+   */
+  refreshActiveSnapshots(
+    activeMarketIds: ReadonlySet<string>,
+  ): Promise<FetchMarketConfigsResult>;
+
+  /**
    * Fetch current reward earnings estimate for a specific market.
    * Uses GET /rewards/markets/{condition_id}.
    */
@@ -475,6 +535,15 @@ export function createHttpRewardsAdapter({
   log,
 }: HttpRewardsAdapterDeps): HttpRewardsAdapter {
   const baseUrl = apiConfig.clobUrl;
+
+  // ─── Snapshot cache ───────────────────────────────────────────────
+  // Stores the last-evaluated MarketSnapshot per conditionId. Populated
+  // at the end of every `fetchMarketConfigs` call (the slow 5-min tick)
+  // and consumed by `refreshActiveSnapshots` (the fast 30-sec tick) to
+  // avoid re-fetching CLOB market info and 24-h trade history every
+  // 30 seconds. Only the `bookData` field is refreshed between slow
+  // ticks — everything else is treated as stable on that timescale.
+  const snapshotCache = new Map<string, MarketSnapshot>();
 
   // ─── HTTP helpers ─────────────────────────────────────────────────
 
@@ -505,6 +574,32 @@ export function createHttpRewardsAdapter({
     | { ok: false; skip: SkippedMarket };
 
   type BookData = { yesBook?: Orderbook };
+
+  /**
+   * Bundle of per-market data used by `evaluate()`. Holds everything the
+   * evaluator needs — rewards metadata, CLOB metadata, book snapshot, and
+   * 24h trade history — in a single object so callers can assemble snapshots
+   * from fresh fetches (5-min tick) or by mutating individual fields of a
+   * cached snapshot (30-sec tick).
+   */
+  type MarketSnapshot = {
+    market: RewardMarket;
+    clobMarket: ClobMarket | undefined;
+    /** Failure message from getMarket when clobMarket is undefined. */
+    clobError: string | undefined;
+    bookData: BookData | undefined;
+    /**
+     * Result of the 24h trade fetch.
+     *   • `undefined`       → first-page fetch failed (data unavailable).
+     *   • `{ complete: false, ... }` → pagination truncated by API offset
+     *       cap while still inside the 24h window. We do NOT extrapolate —
+     *       the market is skipped with reason `incomplete_volume_data`.
+     *   • `{ complete: true, trades: [] }` → genuine "no activity" signal
+     *       (empty, or short-history market fully walked).
+     *   • `{ complete: true, trades: [...] }` → full 24h coverage.
+     */
+    trades24h: Trades24hResult | undefined;
+  };
 
   function computeDepthMetrics(
     bookData: BookData | undefined,
@@ -561,20 +656,19 @@ export function createHttpRewardsAdapter({
     return canSatisfyBidShieldPure(bestBid, bestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup);
   }
 
-  function buildConfig(
-    market: RewardMarket,
-    clobMarket: ClobMarket | undefined,
-    /** Failure message from getMarket when clobMarket is undefined. */
-    clobError: string | undefined,
-    bookData: BookData | undefined,
-    /**
-     * Raw trades from data-api.polymarket.com over the last 24h, or
-     * `undefined` when the first-page fetch failed. Distinguishes
-     * "no activity" (empty array, valid signal → fillRisk = 0) from
-     * "data unavailable" (undefined → fillRisk = 0 too, but the market
-     * is also surfaced via the skipped list so it can be diagnosed).
-     */
-    trades24h: ReadonlyArray<RawFillRiskTrade> | undefined,
+  /**
+   * Evaluate a single market snapshot against all per-market filters and
+   * score it into an `LpMarketConfig`, or return a structured `SkippedMarket`
+   * record explaining why it was rejected.
+   *
+   * This is the single decision function shared by every scan path — the
+   * full 5-min refresh and the 30-sec book-only tick both call it. Callers
+   * assemble the snapshot from freshly-fetched data (full refresh) or by
+   * mutating `bookData` on a cached snapshot (fast tick); the evaluator
+   * itself is agnostic about where each field came from.
+   */
+  function evaluate(
+    snapshot: MarketSnapshot,
     activeMarketIds: ReadonlySet<string> | undefined,
     /**
      * Bot's current open BUY orders keyed by YES token ID.
@@ -584,6 +678,7 @@ export function createHttpRewardsAdapter({
      */
     activeBuyOrders: ReadonlyMap<string, { price: number; remainingSize: number }>,
   ): BuildResult {
+    const { market, clobMarket, clobError, bookData, trades24h } = snapshot;
     // volume24h is guaranteed defined here — Phase 2 filtered markets without it.
     const volume24h = market.volume24h!;
     // Use clobMarket tickSize when available; fall back to 0.01 (most common on Polymarket).
@@ -608,22 +703,48 @@ export function createHttpRewardsAdapter({
     //   • YES taker-SELL hits the YES bid directly.
     //   • NO  taker-BUY  matches YES bid at (1 − q) under merged-book rules.
     //
-    // Token IDs may not be resolvable yet from the rewards API alone (esports,
-    // tennis, etc.) — fall back to CLOB-resolved IDs when available. When
-    // trades are missing entirely we fall back to volume24h/2 (balanced-flow
-    // assumption) so the shield still scales with activity.
+    // We REQUIRE the full 24h trade history to compute this — no extrapolation
+    // from a truncated window, no fallback to `volume24h/2`. A market we can't
+    // measure is a market we don't trade: any partial sample would under-count
+    // flow on high-activity markets (the exact case where the shield matters
+    // most) and silently under-size the shield threshold.
     const yesTokenIdForRisk = market.yesTokenId ?? clobMarket?.yesTokenId;
     const noTokenIdForRisk = market.noTokenId ?? clobMarket?.noTokenId;
 
+    // Reject: first-page fetch failed, or pagination truncated inside window.
+    // This skip fires BEFORE any shield/fill-risk math so we never make a
+    // decision with stale or partial volume data.
+    if (trades24h === undefined || !trades24h.complete) {
+      log.debug(
+        {
+          conditionId: market.conditionId,
+          title: market.question,
+          tradesCollected: trades24h?.trades.length ?? 0,
+          reason: trades24h === undefined ? "fetch_failed" : "offset_cap_truncated",
+        },
+        "Skipping market — 24h trade data incomplete (cannot size shield safely)",
+      );
+      return {
+        ok: false,
+        skip: {
+          conditionId: market.conditionId,
+          title: market.question,
+          rewardScore: market.rewardScore,
+          ratePerDay: market.ratePerDay,
+          competitiveness: market.competitiveness,
+          volume24h,
+          reason: "incomplete_volume_data",
+          rewardsMaxSpread: market.rewardsMaxSpread / 100,
+        },
+      };
+    }
+
     const bidTrades: ReadonlyArray<BidConsumingTrade> =
-      trades24h !== undefined && yesTokenIdForRisk !== undefined && noTokenIdForRisk !== undefined
-        ? filterBidConsumingTrades(trades24h, yesTokenIdForRisk, noTokenIdForRisk)
+      yesTokenIdForRisk !== undefined && noTokenIdForRisk !== undefined
+        ? filterBidConsumingTrades(trades24h.trades, yesTokenIdForRisk, noTokenIdForRisk)
         : [];
 
-    const bidVol24h =
-      trades24h !== undefined
-        ? sumBidConsumingNotional(bidTrades, FILL_RISK_WINDOW_SEC)
-        : volume24h / 2; // fallback: assume balanced flow when trade data unavailable
+    const bidVol24h = sumBidConsumingNotional(bidTrades, FILL_RISK_WINDOW_SEC);
 
     // ── Shield sized against the flow that actually threatens us ──────
     // shield = max(bidVol24h × multiplier, depthShieldMinUsdc).
@@ -668,28 +789,11 @@ export function createHttpRewardsAdapter({
     // FIFO (independent of bidVol24h), so the ratio scales with actual flow
     // pressure rather than collapsing to a constant as the shield-based
     // denominator did.
+    // Trade data is guaranteed complete at this point (truncation was
+    // rejected above with reason=incomplete_volume_data), so fill-risk
+    // always uses the full 24h window as the denominator.
     let fillRisk = 0;
     if (bidTrades.length > 0 && queueAheadUsdc > 0) {
-      // Observability: when pagination truncates coverage well short of 24h,
-      // the effective window divisor is much smaller than FILL_RISK_WINDOW_SEC.
-      // Log a warning so hot markets that can't be fully sampled are visible
-      // in scanner logs. Threshold at 80% coverage — well above normal clock
-      // skew and short-market edge cases, but catches ultra-hot markets where
-      // 10k trades span only a few hours.
-      const effective = effectiveWindowSec(bidTrades, FILL_RISK_WINDOW_SEC);
-      if (effective < FILL_RISK_WINDOW_SEC * 0.8) {
-        log.warn(
-          {
-            conditionId: market.conditionId,
-            title: market.question,
-            bidTrades: bidTrades.length,
-            effectiveSec: Math.round(effective),
-            windowSec: FILL_RISK_WINDOW_SEC,
-            coveragePct: Math.round((effective / FILL_RISK_WINDOW_SEC) * 100),
-          },
-          "Fill-risk: trade pagination truncated — fill rate computed on shorter effective window",
-        );
-      }
       fillRisk = computeFillRiskQueueEatsPerHour(bidTrades, FILL_RISK_WINDOW_SEC, queueAheadUsdc);
     }
 
@@ -1028,6 +1132,7 @@ export function createHttpRewardsAdapter({
       yesTokenId,
       noTokenId,
       minOrderSize: market.rewardsMinSize!,
+      clobMinOrderSize: clobMarket.minOrderSize,
       // API returns rewardsMaxSpread as a percentage (e.g. 4.5 = 4.5%).
       // calcLpSpread expects it in price units (0–1), so divide by 100.
       rewardsMaxSpread: market.rewardsMaxSpread / 100,
@@ -1121,7 +1226,7 @@ export function createHttpRewardsAdapter({
           // Do NOT pre-filter by midpoint here — the rewards API frequently
           // omits token prices, so midpointPrice is undefined for many valid
           // markets (esports, tennis, etc.). The midpoint validity check runs
-          // in buildConfig using reliable CLOB data instead.
+          // in evaluate using reliable CLOB data instead.
 
           if (!seenConditionIds.has(market.conditionId)) {
             seenConditionIds.add(market.conditionId);
@@ -1179,7 +1284,7 @@ export function createHttpRewardsAdapter({
 
     // Sort by rewardScore DESC for CLOB-enrichment ordering. The final ranking
     // for selection is by compositeScore (expectedDailyReward / risk denom),
-    // computed in buildConfig once book/fill-risk data is available.
+    // computed in evaluate once book/fill-risk data is available.
     cheapFiltered.sort((a, b) => b.rewardScore - a.rewardScore);
 
     log.info(
@@ -1191,7 +1296,7 @@ export function createHttpRewardsAdapter({
     // Used in Phase 3 to strip our own order from the bid book before the
     // dump-liquidity check. Our resting BUY is consumed by a fill and must
     // not be counted as available dump liquidity.
-    // Keyed by YES token ID so the lookup in buildConfig is O(1).
+    // Keyed by YES token ID so the lookup in evaluate is O(1).
     const activeBuyOrders = new Map<string, { price: number; remainingSize: number }>();
     try {
       const openOrders = await clobAdapter.getOpenOrders();
@@ -1219,6 +1324,9 @@ export function createHttpRewardsAdapter({
     const CLOB_BATCH_SIZE = 10;
     const configs: LpMarketConfig[] = [];
     const skipped: SkippedMarket[] = [];
+    // Tracks every conditionId evaluated this slow tick so the cache can
+    // drop entries for markets that fell off the rewards API.
+    const enrichedIdsForCache = new Set<string>();
 
     for (let i = 0; i < cheapFiltered.length; i += CLOB_BATCH_SIZE) {
       const batch = cheapFiltered.slice(i, i + CLOB_BATCH_SIZE);
@@ -1267,8 +1375,118 @@ export function createHttpRewardsAdapter({
         }),
       );
 
-      for (const { market, clobMarket, clobError, bookData, trades24h } of enriched) {
-        const result = buildConfig(market, clobMarket, clobError, bookData, trades24h, activeMarketIds, activeBuyOrders);
+      for (const snapshot of enriched) {
+        const result = evaluate(snapshot, activeMarketIds, activeBuyOrders);
+        if (result.ok) {
+          configs.push(result.config);
+        } else {
+          skipped.push(result.skip);
+        }
+        // Cache every enriched snapshot (healthy or skipped) for the fast
+        // tick. Keyed by conditionId because that's what the engine works
+        // with. Overwrites the previous slow-tick entry so stale book data
+        // can't linger across cycles — if a market falls off the rewards API
+        // entirely we let it age out via the normal absent-scan tolerance.
+        snapshotCache.set(snapshot.market.conditionId, snapshot);
+        enrichedIdsForCache.add(snapshot.market.conditionId);
+      }
+    }
+
+    // Drop cache entries for markets that fell off the rewards API this
+    // scan — no point holding an LpMarketConfig-less snapshot forever.
+    //
+    // Exception: keep entries for any currently-active market id, even if
+    // the API didn't return it this scan (transient blip + grace period).
+    // The fast tick can still re-evaluate them with the cached metadata
+    // and a fresh order book; without this, an active market that's mid-
+    // grace-period would be invisible to fast ticks until the next slow
+    // refresh restores its API row.
+    for (const id of [...snapshotCache.keys()]) {
+      if (!enrichedIdsForCache.has(id) && !(activeMarketIds?.has(id) ?? false)) {
+        snapshotCache.delete(id);
+      }
+    }
+
+    log.info(
+      { built: configs.length, skipped: skipped.length, cached: snapshotCache.size },
+      "Market configs ready",
+    );
+    return { configs, skipped };
+  }
+
+  /**
+   * Fast-tick re-evaluator. For each active market:
+   *   1. Pull cached snapshot; skip if not cached (engine will catch up on
+   *      the next slow tick).
+   *   2. Re-fetch only the order book (cheap).
+   *   3. Splice the fresh book into the cached snapshot and re-evaluate
+   *      with the same `evaluate()` used by the slow tick.
+   *
+   * Bot open orders are refreshed once per call so the dump-liquidity
+   * check strips our own resting BUY from the book (identical to the slow
+   * path). activeBuyOrders lookup is O(1) per market.
+   */
+  async function refreshActiveSnapshots(
+    activeMarketIds: ReadonlySet<string>,
+  ): Promise<FetchMarketConfigsResult> {
+    const configs: LpMarketConfig[] = [];
+    const skipped: SkippedMarket[] = [];
+
+    // Filter to active ids we actually have cached snapshots for.
+    const cachedActive: Array<{ id: string; snap: MarketSnapshot }> = [];
+    for (const id of activeMarketIds) {
+      const snap = snapshotCache.get(id);
+      if (snap !== undefined) cachedActive.push({ id, snap });
+    }
+    if (cachedActive.length === 0) {
+      return { configs, skipped };
+    }
+
+    // Refresh bot open orders once. Non-fatal if it fails — fall back to
+    // the cached snapshot's book with no strip, identical to the slow
+    // path's warning behaviour.
+    const activeBuyOrders = new Map<string, { price: number; remainingSize: number }>();
+    try {
+      const openOrders = await clobAdapter.getOpenOrders();
+      for (const order of openOrders) {
+        if (order.side === "BUY") {
+          activeBuyOrders.set(order.tokenId, {
+            price: order.price,
+            remainingSize: order.originalSize - order.sizeMatched,
+          });
+        }
+      }
+    } catch (err) {
+      log.warn({ error: err }, "fast-scan: failed to fetch open orders — using cached book unstripped");
+    }
+
+    // Parallel book refresh, bounded the same way as the slow tick batch.
+    const FAST_BATCH = 10;
+    for (let i = 0; i < cachedActive.length; i += FAST_BATCH) {
+      const batch = cachedActive.slice(i, i + FAST_BATCH);
+      const refreshed = await Promise.all(
+        batch.map(async ({ id, snap }) => {
+          const yesTokenId = snap.market.yesTokenId ?? snap.clobMarket?.yesTokenId;
+          if (yesTokenId === undefined) {
+            // No token id → cannot fetch book. Evaluate against cached
+            // book (stale but the best we have). This is effectively a
+            // no-op — stale book + unchanged metadata → same result as
+            // last slow tick, which already kept this market active.
+            return { id, snap };
+          }
+          const yesBook = await clobAdapter.getOrderbook(yesTokenId).catch(() => undefined);
+          const nextBook: BookData | undefined = yesBook ? { yesBook } : undefined;
+          // Splice fresh book into a new snapshot; other fields are reused
+          // by reference — they're cache-owned, read-only from here on.
+          const freshSnap: MarketSnapshot = { ...snap, bookData: nextBook };
+          // Write back so the next fast tick sees the latest book too.
+          snapshotCache.set(id, freshSnap);
+          return { id, snap: freshSnap };
+        }),
+      );
+
+      for (const { snap } of refreshed) {
+        const result = evaluate(snap, activeMarketIds, activeBuyOrders);
         if (result.ok) {
           configs.push(result.config);
         } else {
@@ -1277,7 +1495,10 @@ export function createHttpRewardsAdapter({
       }
     }
 
-    log.info({ built: configs.length, skipped: skipped.length }, "Market configs ready");
+    log.debug(
+      { active: cachedActive.length, healthy: configs.length, evicted: skipped.length },
+      "fast-scan: re-evaluated active snapshots",
+    );
     return { configs, skipped };
   }
 
@@ -1318,6 +1539,7 @@ export function createHttpRewardsAdapter({
 
   return {
     fetchMarketConfigs,
+    refreshActiveSnapshots,
     fetchMarketEarnings,
   };
 }

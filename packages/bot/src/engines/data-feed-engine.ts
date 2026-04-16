@@ -74,8 +74,14 @@ export function createDataFeedEngine({
   // Rebuilt from the market configs — initially populated at startup,
   // refreshed dynamically as markets are added/removed.
   function getSubscribedAssets(): ReadonlySet<string> {
+    const state = store.getState();
+    // Exclude FILL_TRIPPED markets — they are terminal for the session and
+    // we don't need trade feed data for them anymore. The config stays in
+    // state.marketConfigs for tokenId routing (partial-fill dump, late events).
     return new Set(
-      Object.values(store.getState().marketConfigs).map((m) => m.yesTokenId),
+      Object.entries(state.marketConfigs)
+        .filter(([id]) => state.markets[id]?.phase !== "FILL_TRIPPED")
+        .map(([, m]) => m.yesTokenId),
     );
   }
 
@@ -327,9 +333,7 @@ export function createDataFeedEngine({
     try {
       // Collect all YES token IDs upfront — the initial WS subscription
       // sends them all in a single `type: "market"` message.
-      const initialTokenIds = Object.values(store.getState().marketConfigs).map(
-        (m) => m.yesTokenId,
-      );
+      const initialTokenIds = Array.from(getSubscribedAssets());
 
       await wsAdapter.connect(initialTokenIds, handleMessage);
 
@@ -360,8 +364,14 @@ export function createDataFeedEngine({
       }
     }
 
-    // Drop book data for markets no longer in the active config set
-    const activeMarketIds = new Set(Object.keys(store.getState().marketConfigs));
+    // Drop book data for markets no longer actively subscribed
+    // (removed configs OR tripped — we don't need live books for either).
+    const stateNow = store.getState();
+    const activeMarketIds = new Set(
+      Object.keys(stateNow.marketConfigs).filter(
+        (id) => stateNow.markets[id]?.phase !== "FILL_TRIPPED",
+      ),
+    );
     for (const marketId of marketBooks.keys()) {
       if (!activeMarketIds.has(marketId)) {
         marketBooks.delete(marketId);

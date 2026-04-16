@@ -65,10 +65,6 @@ type MarketConfig = {
 
 type MarketState = {
   midpoint: number;
-  yesBalance: number;
-  noBalance: number;
-  netExposure: number;
-  positionUtilPct: number;
   /** Cashflow P&L from activity feed: Σ SELL.usdcSize − Σ BUY.usdcSize. */
   pnl: number;
   tripped: boolean;
@@ -166,32 +162,41 @@ function StatCard({
   sub?: string;
   positive?: boolean | null;
   icon?: React.ComponentType<{ className?: string }>;
-  /** "blue" renders the value in blue regardless of positive/negative. */
-  accent?: "blue";
+  /** "blue" renders the value in blue. "rewards" applies the indigo gradient treatment. */
+  accent?: "blue" | "rewards";
 }): React.JSX.Element {
+  const isRewards = accent === "rewards";
   return (
-    <Card>
-      <CardContent className="pt-5">
-        <div className="flex items-start justify-between">
-          <p className="text-sm font-medium text-muted-foreground">{label}</p>
-          {Icon && <Icon className="h-4 w-4 text-muted-foreground" />}
-        </div>
-        <p
-          className={cn(
-            "mt-1 text-[26px] font-semibold tabular-nums",
-            accent === "blue"   && "text-blue-600 dark:text-blue-400",
-            accent === undefined && positive === true  && "text-emerald-600",
-            accent === undefined && positive === false && "text-rose-600",
-            accent === undefined && positive === null  && "text-foreground",
-          )}
-        >
-          {value}
+    <div className={cn(
+      "rounded-xl border px-5 py-4",
+      isRewards
+        ? "bg-gradient-to-br from-indigo-50 via-violet-50 to-indigo-50 dark:from-slate-900 dark:via-indigo-950/40 dark:to-slate-900 border-indigo-200 dark:border-indigo-900/40"
+        : "bg-card border-border",
+    )}>
+      <div className="flex items-start justify-between">
+        <p className={cn("text-sm font-medium", isRewards ? "text-indigo-500 dark:text-white/60" : "text-muted-foreground")}>
+          {label}
         </p>
-        {sub !== undefined && (
-          <p className="mt-0.5 text-sm text-muted-foreground">{sub}</p>
+        {Icon && <Icon className={cn("h-4 w-4", isRewards ? "text-amber-500 dark:text-amber-400" : "text-muted-foreground")} />}
+      </div>
+      <p
+        className={cn(
+          "mt-1 text-[26px] font-semibold tabular-nums",
+          isRewards                                        && "text-indigo-950 dark:text-white",
+          !isRewards && accent === "blue"                  && "text-blue-600 dark:text-blue-400",
+          !isRewards && accent === undefined && positive === true  && "text-emerald-600",
+          !isRewards && accent === undefined && positive === false && "text-rose-600",
+          !isRewards && accent === undefined && positive === null  && "text-foreground",
         )}
-      </CardContent>
-    </Card>
+      >
+        {value}
+      </p>
+      {sub !== undefined && (
+        <p className={cn("mt-0.5 text-sm", isRewards ? "text-indigo-400 dark:text-white/50" : "text-muted-foreground")}>
+          {sub}
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -615,73 +620,6 @@ function ActivityPanel({
   );
 }
 
-// ─── Rewards Hero ─────────────────────────────────────────────────
-// Polymarket-style banner: shows today's earned rewards prominently,
-// plus projected daily earnings from live pool-share estimates.
-
-function RewardsHero({
-  totals,
-  markets,
-}: {
-  totals: Totals;
-  markets: MarketRow[];
-}): React.JSX.Element {
-  // Project daily earnings: Σ ratePerDay × marketShareFactor across active markets.
-  // marketShareFactor already uses the best available source (live → actual → scanner).
-  const projectedDaily = markets.reduce(
-    (sum, m) => sum + m.config.ratePerDay * m.config.marketShareFactor,
-    0,
-  );
-
-  const today = new Date().toLocaleDateString("en-US", { month: "short", day: "numeric" });
-
-  return (
-    <div className="relative overflow-hidden rounded-xl border border-border bg-gradient-to-br from-slate-900 via-indigo-950/30 to-slate-900 px-6 py-5">
-      <div className="flex items-center justify-between gap-4">
-        {/* Left: big earned number */}
-        <div>
-          <div className="flex items-center gap-1.5 text-sm text-white/60 mb-1">
-            <Zap className="h-3.5 w-3.5 text-amber-400" />
-            <span>Daily rewards</span>
-          </div>
-          <div className="text-4xl font-bold tabular-nums tracking-tight text-white">
-            {fmtUsdc(totals.totalEpochRewards)}
-          </div>
-          <div className="mt-1.5 flex items-center gap-2 text-sm text-white/50 flex-wrap">
-            <span>{today} · earned today</span>
-            {projectedDaily > 0 && (
-              <>
-                <span className="opacity-40">·</span>
-                <span className="text-emerald-400 font-medium">
-                  ≈{fmtUsdc(projectedDaily)}/day projected
-                </span>
-              </>
-            )}
-          </div>
-        </div>
-
-        {/* Right: quick stats */}
-        <div className="hidden sm:flex flex-col items-end gap-2 shrink-0">
-          <div className="text-right">
-            <div className="text-[26px] font-bold tabular-nums text-emerald-400">
-              {totals.activeMarkets}
-            </div>
-            <div className="text-xs text-white/50">active markets</div>
-          </div>
-          {totals.totalSpreadCost > 0 && (
-            <div className="text-right">
-              <div className="text-base font-semibold tabular-nums text-rose-400">
-                −{fmtUsdc(totals.totalSpreadCost)}
-              </div>
-              <div className="text-xs text-white/50">spread cost</div>
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
 // ─── Market Card ──────────────────────────────────────────────────
 // Full-width card: header with title + badges, then two columns below.
 // Left: depth ladder + bot stats. Right: market activity feed.
@@ -796,21 +734,21 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
 
 
             {/* Rewards — pool share + epoch earnings */}
-            <div className="rounded-md bg-gradient-to-br from-slate-900 via-indigo-950/40 to-slate-900 border border-indigo-900/40 px-3 py-2.5 space-y-2">
+            <div className="rounded-md bg-gradient-to-br from-indigo-50 via-violet-50 to-indigo-50 dark:from-slate-900 dark:via-indigo-950/40 dark:to-slate-900 border border-indigo-200 dark:border-indigo-900/40 px-3 py-2.5 space-y-2">
               {/* Header: label + source badge */}
-              <div className="relative z-10 flex items-center justify-between">
+              <div className="flex items-center justify-between">
                 <div className="flex items-center gap-1.5">
-                  <Zap className="h-3 w-3 text-amber-400" />
-                  <span className="text-sm font-semibold text-white/90">Rewards</span>
+                  <Zap className="h-3 w-3 text-amber-500 dark:text-amber-400" />
+                  <span className="text-sm font-semibold text-indigo-950 dark:text-white/90">Rewards</span>
                 </div>
                 {shareSource !== null && (
                   <span className={cn(
                     "text-xs font-semibold px-1.5 py-0.5 rounded",
                     shareSource === "live"
-                      ? "bg-emerald-500/20 text-emerald-400"
+                      ? "bg-emerald-500/20 text-emerald-700 dark:text-emerald-400"
                       : shareSource === "actual"
-                      ? "bg-blue-500/20 text-blue-400"
-                      : "bg-white/10 text-white/50",
+                      ? "bg-blue-500/20 text-blue-700 dark:text-blue-400"
+                      : "bg-indigo-200/60 text-indigo-500 dark:bg-white/10 dark:text-white/50",
                   )}>
                     {shareSource === "live" ? "Live" : shareSource === "actual" ? "Actual" : "Est"}
                   </span>
@@ -818,45 +756,45 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
               </div>
 
               {/* Earned today — hero value */}
-              <div className="relative z-10 flex items-end justify-between gap-2">
+              <div className="flex items-end justify-between gap-2">
                 <div>
-                  <div className="text-2xl font-bold tabular-nums tracking-tight text-white">
+                  <div className="text-2xl font-bold tabular-nums tracking-tight text-indigo-950 dark:text-white">
                     {fmtUsdc(epochEarnings)}
                   </div>
-                  <div className="text-xs text-white/50 mt-0.5">earned today</div>
+                  <div className="text-xs text-indigo-400 dark:text-white/50 mt-0.5">earned today</div>
                 </div>
                 {estDailyUsdc !== null && (
                   <div className="text-right pb-0.5">
-                    <div className="text-sm font-semibold tabular-nums text-emerald-400">
+                    <div className="text-sm font-semibold tabular-nums text-emerald-600 dark:text-emerald-400">
                       ≈{fmtUsdc(estDailyUsdc)}/day
                     </div>
-                    <div className="text-xs text-white/40">projected</div>
+                    <div className="text-xs text-indigo-300 dark:text-white/40">projected</div>
                   </div>
                 )}
               </div>
 
               {/* Divider */}
-              <div className="relative z-10 border-t border-white/10" />
+              <div className="border-t border-indigo-200 dark:border-white/10" />
 
               {/* Pool size */}
               {config.ratePerDay > 0 && (
-                <div className="relative z-10 flex items-center justify-between text-xs">
-                  <span className="text-white/50">Pool size</span>
-                  <span className="font-mono text-white/70">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-indigo-400 dark:text-white/50">Pool size</span>
+                  <span className="font-mono text-indigo-600 dark:text-white/70">
                     {fmtUsdc(config.ratePerDay)}/day
                   </span>
                 </div>
               )}
 
               {/* Pool share */}
-              <div className="relative z-10 flex items-center justify-between text-xs">
-                <span className="text-white/50">Pool share</span>
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-indigo-400 dark:text-white/50">Pool share</span>
                 {displaySharePct !== null ? (
                   <span className={cn(
                     "font-mono font-semibold",
-                    displaySharePct >= 5 ? "text-emerald-400"
-                      : displaySharePct >= 1 ? "text-amber-400"
-                      : "text-rose-400",
+                    displaySharePct >= 5 ? "text-emerald-600 dark:text-emerald-400"
+                      : displaySharePct >= 1 ? "text-amber-600 dark:text-amber-400"
+                      : "text-rose-600 dark:text-rose-400",
                   )}>
                     {displaySharePct >= 10
                       ? `${displaySharePct.toFixed(1)}%`
@@ -865,7 +803,7 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
                       : `${displaySharePct.toFixed(2)}%`}
                   </span>
                 ) : (
-                  <span className="text-white/40 font-mono">—</span>
+                  <span className="text-indigo-300 dark:text-white/40 font-mono">—</span>
                 )}
               </div>
             </div>
@@ -984,37 +922,42 @@ export function CockpitView(): React.JSX.Element {
         </div>
       )}
 
-      {/* ── Rewards hero + secondary stat strip ─────────────── */}
+      {/* ── Top stat strip ───────────────────────────────────── */}
       {totals !== undefined && (
-        <>
-          <RewardsHero totals={totals} markets={markets} />
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <StatCard
-              label="Today's P&L"
-              value={activityStats ? fmtUsdc(activityStats.h24.pnlUsdc, true) : "—"}
-              sub="realized from trades"
-              positive={
-                activityStats
-                  ? activityStats.h24.pnlUsdc > 0 ? true : activityStats.h24.pnlUsdc < 0 ? false : null
-                  : null
-              }
-              icon={TrendingUp}
-            />
-            <StatCard
-              label="Today's Fills"
-              value={activityStats ? activityStats.h24.fillCount.toString() : "—"}
-              sub="markets filled today"
-              positive={null}
-              icon={Activity}
-            />
-            <StatCard
-              label="Active Markets"
-              value={totals.activeMarkets.toString()}
-              sub="earning rewards"
-              positive={totals.activeMarkets > 0 ? true : null}
-            />
-          </div>
-        </>
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <StatCard
+            label="Today's Rewards"
+            value={fmtUsdc(totals.totalEpochRewards)}
+            sub={projectedDaily > 0 ? `≈${fmtUsdc(projectedDaily)}/day est.` : "earned today"}
+            positive={totals.totalEpochRewards > 0 ? true : null}
+            accent="rewards"
+            icon={Zap}
+          />
+          <StatCard
+            label="Today's P&L"
+            value={activityStats ? fmtUsdc(activityStats.h24.pnlUsdc, true) : "—"}
+            sub="realized from trades"
+            positive={
+              activityStats
+                ? activityStats.h24.pnlUsdc > 0 ? true : activityStats.h24.pnlUsdc < 0 ? false : null
+                : null
+            }
+            icon={TrendingUp}
+          />
+          <StatCard
+            label="Today's Fills"
+            value={activityStats ? activityStats.h24.fillCount.toString() : "—"}
+            sub="markets filled today"
+            positive={null}
+            icon={Activity}
+          />
+          <StatCard
+            label="Active Markets"
+            value={totals.activeMarkets.toString()}
+            sub="earning rewards"
+            positive={totals.activeMarkets > 0 ? true : null}
+          />
+        </div>
       )}
 
       {/* ── Fill trip banner ───────────────────────────────── */}

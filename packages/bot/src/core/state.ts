@@ -5,7 +5,15 @@ import { initialMarketState } from "../domain/state";
 import type { MarketId } from "../domain/market";
 import type { OrderId, ActiveOrder } from "../domain/order";
 import type { Config, LpMarketConfig } from "../domain/config";
-import { calcVwap, calcUnrealizedPnl } from "../pure/inventory";
+import type { OpenPosition } from "../domain/position";
+
+/**
+ * Per-position dust threshold is now carried on `OpenPosition.minOrderSize`
+ * (captured at fill time from the CLOB market config). Once the remaining
+ * size falls below that floor the entry is dropped from `openPositions` —
+ * the exchange would reject any further FAK SELL on it, so retrying would
+ * just spam the logs and Telegram alerts.
+ */
 
 // ─── Factory Functions ────────────────────────────────────────────
 
@@ -18,6 +26,7 @@ export function createInitialState(): BotState {
   return {
     markets: {},
     marketConfigs: {},
+    openPositions: {},
   };
 }
 
@@ -54,25 +63,17 @@ export type Reducer<E extends keyof BotEvents> = (
 /**
  * order:filled reducer (LP version).
  *
- * Updates balances, cost basis, and fill metrics.
- * Does NOT track fill quality / EWMA spread (no A-S model).
+ * Removes the filled order from activeOrders and updates fill metrics.
+ * The LP bot is BUY-only: a fill means either a resting BUY matched
+ * (acquired YES inventory) or — rare — a cross-spread taker match on
+ * negRisk. Either way the market is immediately fill-tripped and dumped
+ * via FAK, so state doesn't track token balances.
  * Increments dailyFillCount so the circuit breaker can detect fill storms.
  */
 export const reduceOrderFilled: Reducer<"order:filled"> = (state, payload, _config) => {
   const market = getMarket(state, payload.marketId);
 
   const isBuy = payload.side === "BUY";
-  const newYes = isBuy ? market.yesBalance + payload.filledSize : market.yesBalance;
-  const newNo = !isBuy ? market.noBalance + payload.filledSize : market.noBalance;
-  const netExposure = newYes - newNo;
-
-  const newAvgYesCost = isBuy
-    ? calcVwap(market.avgYesCost, market.yesBalance, payload.price, payload.filledSize)
-    : market.avgYesCost;
-  const newAvgNoCost = !isBuy
-    ? calcVwap(market.avgNoCost, market.noBalance, 1 - payload.price, payload.filledSize)
-    : market.avgNoCost;
-
   // LP fill cost: positive means adverse (we bought above mid or sold below mid)
   const fillCost = isBuy
     ? payload.price - market.midpoint
@@ -97,21 +98,7 @@ export const reduceOrderFilled: Reducer<"order:filled"> = (state, payload, _conf
 
   const updatedMarket: MarketState = {
     ...market,
-    yesBalance: newYes,
-    noBalance: newNo,
-    netExposure,
-    avgYesCost: newAvgYesCost,
-    avgNoCost: newAvgNoCost,
     activeOrders: removeOrder(market.activeOrders, payload.orderId),
-    unrealizedPnl: calcUnrealizedPnl(
-      {
-        yesBalance: newYes,
-        noBalance: newNo,
-        avgYesCost: newAvgYesCost,
-        avgNoCost: newAvgNoCost,
-      },
-      market.midpoint,
-    ),
     fillMetrics: updatedFillMetrics,
   };
 
@@ -121,8 +108,7 @@ export const reduceOrderFilled: Reducer<"order:filled"> = (state, payload, _conf
 /**
  * midpoint:updated reducer (LP version).
  *
- * Updates midpoint and unrealized P&L.
- * Does NOT update vol/kappa state (no A-S model).
+ * Updates midpoint and best bid/ask. Does NOT update vol/kappa state (no A-S model).
  */
 export const reduceMidpointUpdated: Reducer<"midpoint:updated"> = (state, payload) => {
   const market = getMarket(state, payload.marketId);
@@ -133,7 +119,6 @@ export const reduceMidpointUpdated: Reducer<"midpoint:updated"> = (state, payloa
     // Preserve previous values when the event source doesn't provide them (e.g. last_trade_price fallback)
     bestBid: payload.bestBid > 0 ? payload.bestBid : market.bestBid,
     bestAsk: payload.bestAsk > 0 ? payload.bestAsk : market.bestAsk,
-    unrealizedPnl: calcUnrealizedPnl(market, payload.newPrice),
   });
 };
 
@@ -256,13 +241,14 @@ export const reduceMarketsRefreshed: Reducer<"markets:refreshed"> = (state, payl
       if (!hasChanges) { markets = { ...markets }; hasChanges = true; }
       markets[marketId] = initialMarketState();
     } else if (existing.phase === "FILL_TRIPPED") {
-      // Case 2: scanner tried to re-add a fill-tripped market — block it.
-      // FILL_TRIPPED is permanent for the session; remove it from the incoming
-      // config map so it doesn't appear as active. The scanner should have
-      // filtered these out, but this is a safety net.
-      if (!hasChanges) { markets = { ...markets }; hasChanges = true; }
-      // Don't touch markets[marketId] — keep FILL_TRIPPED state intact.
-      // We'll strip it from marketConfigs below by not including it.
+      // Case 2: scanner tried to re-add a fill-tripped market — block the
+      // phase reset. FILL_TRIPPED is permanent for the session; the scanner
+      // filters these out of its desired set, so in practice this branch
+      // only runs in a race where the scanner captured state before the
+      // trip. Keep the FILL_TRIPPED state intact.
+      // The config itself IS allowed through — consumers gate on phase, and
+      // keeping the config means late trade events / partial-fill dumps can
+      // still resolve tokenId routing instead of logging UNKNOWN market.
     } else if (existing.phase === "DISABLED") {
       // Case 3: re-added market — reset to ELIGIBLE, preserve everything else
       if (!hasChanges) { markets = { ...markets }; hasChanges = true; }
@@ -271,19 +257,10 @@ export const reduceMarketsRefreshed: Reducer<"markets:refreshed"> = (state, payl
     // Case 4: ELIGIBLE or ACTIVE — leave as-is
   }
 
-  // Strip any FILL_TRIPPED markets from the incoming config map — the scanner
-  // should already filter them, but this is a belt-and-suspenders guard.
-  const safeConfigs: Record<string, LpMarketConfig> = {};
-  for (const [id, cfg] of Object.entries(payload.markets)) {
-    if (markets[id]?.phase !== "FILL_TRIPPED") {
-      safeConfigs[id] = cfg as LpMarketConfig;
-    }
-  }
-
   return {
     ...state,
     markets,
-    marketConfigs: safeConfigs,
+    marketConfigs: payload.markets as Record<string, LpMarketConfig>,
   };
 };
 
@@ -297,19 +274,21 @@ export const reduceMarketsRefreshed: Reducer<"markets:refreshed"> = (state, payl
  * The market is kept in state.markets so historical P&L is preserved.
  */
 export const reduceMarketRemoved: Reducer<"market:removed"> = (state, payload) => {
-  const { [payload.marketId]: _removed, ...remainingConfigs } = state.marketConfigs;
-
   const market = state.markets[payload.marketId];
-  if (market === undefined) {
-    return { ...state, marketConfigs: remainingConfigs };
+
+  // FILL_TRIPPED is a permanent terminal phase — never downgrade it to DISABLED
+  // and never strip its config. This guards against a concurrent scanner poll
+  // that finished after the fill arrived: it may emit market:removed for this
+  // market (saw it as active when the scan started) and we must not let that
+  // overwrite the FILL_TRIPPED state. Keeping the config means late trade
+  // events and partial-fill dumps can still resolve tokenId routing.
+  if (market?.phase === "FILL_TRIPPED") {
+    return state;
   }
 
-  // FILL_TRIPPED is a permanent terminal phase — never downgrade it to DISABLED.
-  // This guards against a concurrent scanner poll that finished after the fill
-  // arrived: it may emit market:removed for this market (saw it as active when
-  // the scan started) and we must not let that overwrite the FILL_TRIPPED state,
-  // which would make the scanner eligible to re-add the market next poll.
-  if (market.phase === "FILL_TRIPPED") {
+  const { [payload.marketId]: _removed, ...remainingConfigs } = state.marketConfigs;
+
+  if (market === undefined) {
     return { ...state, marketConfigs: remainingConfigs };
   }
 
@@ -359,27 +338,96 @@ export const reduceMarketFillTripped: Reducer<"market:fill-tripped"> = (state, p
 /**
  * lp:dump-completed reducer.
  *
- * After a dump the position is flat — zero out token balances, cost basis,
- * and unrealized P&L. Deduct the spread cost from realizedPnl so P&L
- * accurately reflects the cost of the dump & reset strategy.
- *
- * This applies to both production and dry-run modes.
+ * The inventory-side state mutation (subtracting size from openPositions) is
+ * handled by `reducePositionDumped`. This reducer is a pass-through kept only
+ * so the snapshot trigger still fires for the event logger / notifier.
  */
-export const reduceLpDumpCompleted: Reducer<"lp:dump-completed"> = (state, payload) => {
-  const market = getMarket(state, payload.marketId);
+export const reduceLpDumpCompleted: Reducer<"lp:dump-completed"> = (state, _payload) => state;
 
-  return setMarket(state, payload.marketId, {
-    ...market,
-    // Position is flat after the dump
-    yesBalance: 0,
-    noBalance: 0,
-    netExposure: 0,
-    avgYesCost: 0,
-    avgNoCost: 0,
-    unrealizedPnl: 0,
-    // Spread cost is a realized loss
-    realizedPnl: market.realizedPnl - payload.spreadCost,
-  });
+/**
+ * position:opened reducer.
+ *
+ * Emitted by the fill-handler every time one of our resting BUY orders is
+ * matched. Upserts into `openPositions`:
+ *   - First fill on this tokenId → create a new entry.
+ *   - Additional fill on the same tokenId → accumulate size, recompute a
+ *     token-weighted average fill price, and bump `lastFilledAt`.
+ *
+ * Keyed by tokenId because that's globally unique across markets. The
+ * unwind engine reads these entries and signs SELL FAKs to drain them.
+ */
+export const reducePositionOpened: Reducer<"position:opened"> = (state, payload) => {
+  const existing = state.openPositions[payload.tokenId];
+
+  let next: OpenPosition;
+  if (existing === undefined) {
+    next = {
+      marketId: payload.marketId,
+      tokenId: payload.tokenId,
+      negRisk: payload.negRisk,
+      makerFeeRate: payload.makerFeeRate,
+      tickSize: payload.tickSize,
+      minOrderSize: payload.minOrderSize,
+      size: payload.size,
+      avgFillPrice: payload.price,
+      firstFilledAt: payload.timestamp,
+      lastFilledAt: payload.timestamp,
+    };
+  } else {
+    const newSize = existing.size + payload.size;
+    // Weighted avg by token count — the cost basis for each token is the
+    // price paid when that specific token was acquired.
+    const weightedAvg =
+      newSize > 0
+        ? (existing.avgFillPrice * existing.size + payload.price * payload.size) / newSize
+        : existing.avgFillPrice;
+    next = {
+      ...existing,
+      size: newSize,
+      avgFillPrice: weightedAvg,
+      lastFilledAt: payload.timestamp,
+    };
+  }
+
+  return {
+    ...state,
+    openPositions: { ...state.openPositions, [payload.tokenId]: next },
+  };
+};
+
+/**
+ * position:dumped reducer.
+ *
+ * Emitted by the unwind engine when a FAK SELL actually matched. Subtracts
+ * the matched size from the position. If the remaining size falls below the
+ * dust threshold, the entry is removed entirely so the unwind engine stops
+ * retrying — the residual is accepted as leftover.
+ */
+export const reducePositionDumped: Reducer<"position:dumped"> = (state, payload) => {
+  const existing = state.openPositions[payload.tokenId];
+  if (existing === undefined) {
+    // Dump for a position we no longer track — likely a boot-time race or
+    // a late callback for an already-drained position. No state change.
+    return state;
+  }
+
+  const remaining = existing.size - payload.size;
+
+  // Drop the entry once the remainder can no longer meet the exchange's
+  // minOrderSize — any further FAK would be rejected. minOrderSize is the
+  // authoritative floor; sub-token residuals fall through this trivially.
+  if (remaining < existing.minOrderSize) {
+    const { [payload.tokenId]: _drained, ...rest } = state.openPositions;
+    return { ...state, openPositions: rest };
+  }
+
+  return {
+    ...state,
+    openPositions: {
+      ...state.openPositions,
+      [payload.tokenId]: { ...existing, size: remaining },
+    },
+  };
 };
 
 // ─── State Store ─────────────────────────────────────────────────
@@ -459,6 +507,8 @@ export function createStateStore(
   wire("circuit:tripped", reduceCircuitTripped);
   wire("circuit:reset", reduceCircuitReset);
   wire("markets:refreshed", reduceMarketsRefreshed);
+  wire("position:opened", reducePositionOpened);
+  wire("position:dumped", reducePositionDumped);
 
   return {
     getState(): BotState {

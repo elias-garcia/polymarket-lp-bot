@@ -25,6 +25,7 @@ export { createRewardTrackerEngine } from "./reward-tracker-engine";
 // LP-adapted versions of MM bot engines
 export { createOrderManagerEngine } from "./order-manager-engine";
 export { createFillHandlerEngine } from "./fill-handler-engine";
+export { createUnwindEngine } from "./unwind-engine";
 
 // Reused as-is from MM bot (copy these files from polymarket-mm-bot):
 export { createDataFeedEngine, type DataFeedEngine, type BookSide } from "./data-feed-engine";

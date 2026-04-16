@@ -5,9 +5,8 @@ import type { LpMarketConfig } from "../domain/config";
 import type { HttpClobAdapter } from "../adapters/http-clob";
 import type { ChainAdapter } from "../adapters/chain";
 import type { LogAdapter } from "../domain/log";
-import type { DbAdapter, PersistedRuntimeState, PersistedCostBasis } from "../adapters/db";
+import type { DbAdapter, PersistedRuntimeState } from "../adapters/db";
 import { createInitialMarketState } from "./state";
-import { calcUnrealizedPnl } from "../pure/inventory";
 
 // ─── Dependencies ─────────────────────────────────────────────────
 
@@ -43,16 +42,14 @@ export async function reconcile(
   log.info({}, "Starting LP bot reconciliation...");
 
   // ── 1. Load everything in parallel ───────────────────────
-  const [persistedConfigs, openOrders, runtimeState, costBasis] =
-    await Promise.all([
-      db.loadMarketConfigs().catch((err: unknown) => {
-        log.error({ error: err }, "Failed to load market configs from DB — starting empty");
-        return [];
-      }),
-      clob.getOpenOrders(),
-      db.loadAllMarketRuntimeState().catch((): Record<string, PersistedRuntimeState> => ({})),
-      db.loadCostBasis().catch((): Record<string, PersistedCostBasis> => ({})),
-    ]);
+  const [persistedConfigs, openOrders, runtimeState] = await Promise.all([
+    db.loadMarketConfigs().catch((err: unknown) => {
+      log.error({ error: err }, "Failed to load market configs from DB — starting empty");
+      return [];
+    }),
+    clob.getOpenOrders(),
+    db.loadAllMarketRuntimeState().catch((): Record<string, PersistedRuntimeState> => ({})),
+  ]);
 
   log.info(
     { configs: persistedConfigs.length, openOrders: openOrders.length },
@@ -103,14 +100,13 @@ export async function reconcile(
   const persistedMarketIds = new Set([
     ...Object.keys(marketConfigs),
     ...Object.keys(runtimeState),
-    ...Object.keys(costBasis),
     ...openOrders.map((o) => o.market),
   ]);
 
   if (persistedMarketIds.size === 0) {
     log.info({}, "No persisted markets — reward scanner will populate on first poll");
     return {
-      state: { markets: {}, marketConfigs: {} },
+      state: { markets: {}, marketConfigs: {}, openPositions: {} },
       markets: {},
     };
   }
@@ -140,7 +136,6 @@ export async function reconcile(
 
     const marketOrders = openOrders.filter((o) => o.market === marketId);
     const persisted = runtimeState[marketId];
-    const basis = costBasis[marketId];
 
     // Build active orders from CLOB data
     const activeOrders: Record<OrderId, ActiveOrder> = {};
@@ -171,24 +166,6 @@ export async function reconcile(
     if (persisted !== undefined) {
       market = {
         ...market,
-        // Restore token balances — critical for FILL_TRIPPED markets where the
-        // dump failed and the bot must resume ASK-only quoting after a restart.
-        // Without this, yesBalance stays 0 and the BUY-suppression guard never
-        // fires, causing the bot to place fresh BUY orders into a hostile market.
-        yesBalance: persisted.yesBalance,
-        noBalance: persisted.noBalance,
-        avgYesCost: persisted.avgYesCost,
-        avgNoCost: persisted.avgNoCost,
-        realizedPnl: persisted.realizedPnl,
-        unrealizedPnl: calcUnrealizedPnl(
-          {
-            yesBalance: persisted.yesBalance,
-            noBalance: persisted.noBalance,
-            avgYesCost: persisted.avgYesCost,
-            avgNoCost: persisted.avgNoCost,
-          },
-          persisted.midpoint,
-        ),
         circuitBreaker: {
           tripped: persisted.tripped,
           reason: persisted.reason,
@@ -201,18 +178,9 @@ export async function reconcile(
           marketId,
           phase: restoredPhase,
           tripped: persisted.tripped,
-          realizedPnl: persisted.realizedPnl,
-          yesBalance: persisted.yesBalance,
-          noBalance: persisted.noBalance,
         },
         "Restored runtime state from DB",
       );
-    } else if (basis !== undefined) {
-      market = {
-        ...market,
-        avgYesCost: basis.avgYesCost,
-        avgNoCost: basis.avgNoCost,
-      };
     }
 
     markets[marketId] = market;
@@ -225,25 +193,11 @@ export async function reconcile(
   );
 
   return {
-    state: { markets, marketConfigs },
+    // openPositions is populated downstream (after reconcile returns) by the
+    // position-reconciler, which calls Polymarket's data API for the wallet's
+    // current long positions. We leave it empty here to keep this function's
+    // responsibility scoped to CLOB-side state (configs + resting orders).
+    state: { markets, marketConfigs, openPositions: {} },
     markets: marketConfigs,
   };
-}
-
-// ─── Helper ──────────────────────────────────────────────────────
-
-/**
- * Fetch token balances from chain for a market, if we have its token IDs.
- * Used when rebuilding positions from the chain on restart.
- */
-export async function fetchMarketBalances(
-  chain: ChainAdapter,
-  yesTokenId: string,
-  noTokenId: string,
-): Promise<{ yesBalance: number; noBalance: number }> {
-  const [yesBalance, noBalance] = await Promise.all([
-    chain.getTokenBalance(yesTokenId),
-    chain.getTokenBalance(noTokenId),
-  ]);
-  return { yesBalance, noBalance };
 }

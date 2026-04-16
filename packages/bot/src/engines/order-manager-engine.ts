@@ -21,7 +21,6 @@ import {
   computeShieldThreshold,
   lookupFromMap,
   shieldedBidPrice,
-  shieldedAskPrice,
 } from "../pure/depth-shield";
 
 /**
@@ -36,7 +35,7 @@ import {
  */
 
 type DesiredOrder = Readonly<{
-  side: "BUY" | "SELL";
+  side: "BUY";
   price: number;
   size: number;
   layer: number;
@@ -126,7 +125,6 @@ export function createOrderManagerEngine({
 
   function buildDesiredOrders(
     spread: LpSpreadCalculatedEvent,
-    yesBalance: number,
     minOrderSize: number,
   ): ReadonlyArray<DesiredOrder> {
     const capital = capitalForMarket();
@@ -175,8 +173,9 @@ export function createOrderManagerEngine({
     const marketCfg = state.marketConfigs[spread.marketId];
     const rewardsMaxSpread = marketCfg?.rewardsMaxSpread ?? 0.05;
 
-    const volume24h = marketCfg?.volume24h ?? 0;
-    const shield = computeShieldThreshold(volume24h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
+    const bidVol24h = marketCfg?.bidVol24h ?? 0;
+    const volume24h = marketCfg?.volume24h ?? 0;          // diagnostic only
+    const shield = computeShieldThreshold(bidVol24h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
 
     // Build a depth lookup that excludes our OWN resting BUY orders.
     //
@@ -210,46 +209,33 @@ export function createOrderManagerEngine({
 
     if (bidPrice === null) {
       log.warn(
-        { liveBestBid, depthShield: Math.round(shield), volume24h: Math.round(volume24h), rewardsMaxSpread },
+        {
+          marketId: spread.marketId,
+          liveBestBid,
+          depthShield: Math.round(shield),
+          bidVol24h: Math.round(bidVol24h),
+          volume24h: Math.round(volume24h),
+          rewardsMaxSpread,
+        },
         "BUY depth shield unsatisfied — skipping BUY order this tick",
       );
     }
 
-    const askLookup = book ? lookupFromMap(book.asks, tickSize) : undefined;
-    const askPrice = askLookup
-      ? shieldedAskPrice(spread.askPrice, liveBestBid, liveBestAsk, tickSize, rewardsMaxSpread, shield, askLookup)
-      : spread.askPrice;
-
-    // SELL order: only when we hold YES tokens. Polymarket CLOB requires the
-    // maker to own the tokens — there's no USDC-backed short selling.
-    const hasSellInventory = yesBalance >= minOrderSize;
-    if (hasSellInventory) {
-      const sellSize = Math.floor(capital / (1 - askPrice));
-      if (sellSize >= minOrderSize || (bypassMinOrderSizeCheck && sellSize > 0)) {
-        desired.push({ side: "SELL", price: askPrice, size: sellSize, layer: 0 });
-      }
-    }
-
-    // BUY order: skip if:
-    //   (a) depth shield can't be satisfied (null return), OR
-    //   (b) we already hold significant YES inventory, OR
-    //   (c) the computed bid price is at or above the current best ask.
+    // BUY-only LP: we never place SELL orders. Any YES tokens acquired from a
+    // fill are dumped immediately via FAK (fill-handler-engine) and the market
+    // is FILL_TRIPPED, so there's no SELL quoting path and no inventory unwind.
     //
-    // Guard (c) prevents crossing the spread as a taker. Polymarket has no
+    // Skip the BUY when:
+    //   (a) depth shield can't be satisfied (null return), OR
+    //   (b) the computed bid price is at or above the current best ask.
+    //
+    // Guard (b) prevents crossing the spread as a taker. Polymarket has no
     // PostOnly order type, so if our bid >= bestAsk the exchange will match
     // us immediately as a taker rather than resting as a maker. This can
     // happen when the book state is stale (e.g. a large trade widens the
     // spread just before our order arrives). Skipping the tick is safe —
     // the next spread-calculated event will use the refreshed book.
-    //
-    // Guard (b): suppressing the BUY when inventory exists is the critical
-    // fallback for when the dump FOK fails (thin book, no sell liquidity).
-    // Without this, onDumpFailed re-enables symmetric quoting and the bot
-    // immediately places a fresh BUY — which keeps getting filled →
-    // inventory grows unboundedly. With this guard, after a failed dump the
-    // bot only quotes the ASK side, gradually offloading the position via
-    // normal LP SELL orders.
-    if (bidPrice !== null && !hasSellInventory) {
+    if (bidPrice !== null) {
       if (liveBestAsk > 0 && bidPrice >= liveBestAsk) {
         log.warn(
           { marketId: spread.marketId, bidPrice, liveBestAsk },
@@ -261,11 +247,6 @@ export function createOrderManagerEngine({
           desired.push({ side: "BUY", price: bidPrice, size: buySize, layer: 0 });
         }
       }
-    } else if (bidPrice !== null && hasSellInventory) {
-      log.debug(
-        { marketId: spread.marketId, yesBalance, minOrderSize },
-        "BUY suppressed — holding YES inventory, quoting ASK-only until position cleared",
-      );
     }
 
     return desired;
@@ -474,12 +455,27 @@ export function createOrderManagerEngine({
     // book (same side + price + size for every order), skip the cancel/place
     // cycle entirely. This preserves our FIFO queue position and saves two
     // API round-trips per tick for the common "nothing changed" case.
-    const desired = buildDesiredOrders(spread, market.yesBalance, entry.minOrderSize);
+    const desired = buildDesiredOrders(spread, entry.minOrderSize);
     const tickSize = market.tickSize ?? 0.01;
 
     const allActive = Object.values(market.activeOrders);
     if (restingOrdersMatch(desired, allActive, tickSize)) {
-      log.debug({ marketId: spread.marketId, orders: allActive.length }, "Orders unchanged — skipping reconcile");
+      // Special case: desired=[] AND resting=[] means we WANT to quote but can't
+      // (depth shield unsatisfied, bid would cross best ask, buySize < minOrderSize,
+      // etc.). "Orders unchanged" is misleading here — nothing is where we want it.
+      // The real reason is already logged inside buildDesiredOrders; this log just
+      // surfaces the suppression state per-market so it's observable.
+      if (desired.length === 0 && allActive.length === 0) {
+        log.debug(
+          { marketId: spread.marketId },
+          "Quoting suppressed — no desired orders this tick (see prior shield/cross warn)",
+        );
+      } else {
+        log.debug(
+          { marketId: spread.marketId, orders: allActive.length },
+          "Orders unchanged — skipping reconcile",
+        );
+      }
       return;
     }
 
@@ -497,15 +493,15 @@ export function createOrderManagerEngine({
         "depth_change" | "drift" | "stale" => {
         const d = desired.find((x) => x.side === o.side);
         if (d === undefined) {
-          // No desired order on this side — shield unsatisfied or SELL without inventory.
+          // No desired order on this side — shield unsatisfied (BUY-only model,
+          // so only our BUY can go missing here).
           return "depth_change";
         }
         const dSnap = snapPrice(d.price, tickSize);
         const rSnap = snapPrice(o.price, tickSize);
         if (dSnap !== rSnap) {
-          // Price changed — was it the spread target or the shield walk?
-          const spreadTarget = o.side === "BUY" ? spread.bidPrice : spread.askPrice;
-          const targetSnap = snapPrice(spreadTarget, tickSize);
+          // Price changed — was it the spread target (bid) or the shield walk?
+          const targetSnap = snapPrice(spread.bidPrice, tickSize);
           return dSnap === targetSnap ? "drift" : "depth_change";
         }
         return "stale"; // size-only change
@@ -531,7 +527,8 @@ export function createOrderManagerEngine({
       }
     }
 
-    // Re-read fresh state — yesBalance may have changed from fills during the cancel
+    // Re-read fresh state — phase may have changed to FILL_TRIPPED while the
+    // cancel HTTP call was in flight.
     const freshState = store.getState();
     const freshMarket = freshState.markets[spread.marketId];
     if (freshMarket === undefined) return;
@@ -572,13 +569,18 @@ export function createOrderManagerEngine({
       }
     }
 
-    // Rebuild desired orders with fresh balance (may differ if a fill came in
-    // during the cancel window)
-    const freshDesired = buildDesiredOrders(spread, freshMarket.yesBalance, entry.minOrderSize);
-    if (freshDesired.length > 0) {
+    // Place the desired set that triggered the cancel — NOT a fresh rebuild.
+    //
+    // Previously this re-called buildDesiredOrders against the latest book,
+    // but the book can shift back during the ~200ms cancel HTTP round-trip.
+    // That caused no-op cancel→re-place cycles at the same price/size,
+    // destroying FIFO queue position for no benefit. The phase/fill-tripped
+    // guards above already protect against stale decisions; the desired set
+    // computed at the top of reconcileOrders is the correct one to act on.
+    if (desired.length > 0) {
       pendingPlacements.add(spread.marketId);
       try {
-        await placeOrders(spread.marketId, freshDesired);
+        await placeOrders(spread.marketId, desired);
       } finally {
         pendingPlacements.delete(spread.marketId);
       }

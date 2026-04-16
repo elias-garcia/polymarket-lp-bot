@@ -343,6 +343,41 @@ export type WsClobUserAdapter = {
    * the full updated market set. Already-subscribed markets are skipped.
    */
   addMarkets(marketIds: MarketId[]): Promise<void>;
+  /**
+   * Stop subscribing to fills for the given markets.
+   *
+   * Like `addMarkets`, this requires a full reconnect because the user WS
+   * does not support incremental sub/unsub. Already-unsubscribed markets
+   * are no-ops. If the resulting subscription set is empty the connection
+   * is closed and `connect()` will need to be called again before any
+   * further `addMarkets` call.
+   *
+   * Failures to reconnect are logged and the IDs are rolled back, so the
+   * next `removeMarkets` retry can drop them again. The bot continues
+   * receiving fills for the rolled-back markets in the meantime — which
+   * is harmless because the fill handler ignores fills on markets that
+   * are no longer in `marketConfigs`.
+   */
+  removeMarkets(marketIds: MarketId[]): Promise<void>;
+  /**
+   * Atomically add and remove markets in a single reconnect.
+   *
+   * Prefer this over back-to-back `addMarkets` + `removeMarkets` calls: the
+   * user WS has no incremental sub/unsub, so each call tears down and
+   * reopens the socket. When both sides of a scan change (common — the
+   * point of the rotation) the combined path halves the reconnect window
+   * in which fills on newly-added markets could be missed.
+   *
+   * Semantics mirror the individual methods:
+   *   • `add` entries that are already subscribed are silently skipped.
+   *   • `remove` entries that aren't subscribed are silently skipped.
+   *   • If the resulting set is empty the connection stays closed; a
+   *     future `connect()` / `addMarkets` / `syncMarkets` will reopen it.
+   *   • If the reconnect throws, both sides are rolled back.
+   *   • If called before `connect()`, the add/remove edits are applied to
+   *     the pending subscription set and picked up on the next `connect()`.
+   */
+  syncMarkets(args: { add?: MarketId[]; remove?: MarketId[] }): Promise<void>;
 };
 
 export type WsClobUserAdapterDeps = {
@@ -481,6 +516,133 @@ export function createWsClobUserAdapter({
       log.info(
         { allMarkets: [...subscribedMarkets], totalSubscribed: subscribedMarkets.size },
         "User WS: reconnected with full market set",
+      );
+    },
+
+    async removeMarkets(marketIds) {
+      const dropIds = marketIds.filter((id) => subscribedMarkets.has(id));
+      if (dropIds.length === 0) {
+        log.debug(
+          { requested: marketIds, totalSubscribed: subscribedMarkets.size },
+          "User WS: removeMarkets called — none subscribed, skipping",
+        );
+        return;
+      }
+
+      if (savedOnMessage === null || savedCredentials === null || conn === null) {
+        // Not connected — just forget the IDs locally so a future connect
+        // doesn't resurrect them.
+        for (const id of dropIds) subscribedMarkets.delete(id);
+        log.info(
+          { dropped: dropIds, totalSubscribed: subscribedMarkets.size },
+          "User WS: markets dropped from pending subscription set (not connected)",
+        );
+        return;
+      }
+
+      // Same close-and-reconnect pattern as addMarkets — Polymarket's
+      // user WS doesn't support incremental sub/unsub. Commit the
+      // subscribedMarkets edit BEFORE openConnection() so sendAuth()
+      // ships the new (smaller) market list.
+      log.info(
+        { dropped: dropIds, totalSubscribed: subscribedMarkets.size - dropIds.length },
+        "User WS: reconnecting to drop markets",
+      );
+      conn.close();
+      conn = null;
+      for (const id of dropIds) subscribedMarkets.delete(id);
+
+      // If the active set is now empty there's nothing to subscribe to —
+      // closing the connection is the right outcome. The next addMarkets
+      // (or connect, if disconnect was called) will reopen it.
+      if (subscribedMarkets.size === 0) {
+        log.info({}, "User WS: no markets remaining after removeMarkets — connection stays closed");
+        return;
+      }
+
+      try {
+        await openConnection(savedOnMessage);
+      } catch (err: unknown) {
+        // Roll back so a retry will drop these markets again. The bot
+        // keeps receiving fills for the rolled-back IDs in the meantime,
+        // but the fill handler ignores fills on markets that aren't in
+        // marketConfigs, so this is harmless.
+        for (const id of dropIds) subscribedMarkets.add(id);
+        log.error(
+          { err, dropped: dropIds },
+          "User WS: reconnect after removeMarkets failed — rolling back",
+        );
+        throw err;
+      }
+      log.info(
+        { allMarkets: [...subscribedMarkets], totalSubscribed: subscribedMarkets.size },
+        "User WS: reconnected with reduced market set",
+      );
+    },
+
+    async syncMarkets({ add = [], remove = [] }) {
+      const newIds = add.filter((id) => !subscribedMarkets.has(id));
+      // Compute drops relative to the post-add set so an id appearing in
+      // both lists (should never happen, but defend) is treated as a drop.
+      const addedSet = new Set(newIds);
+      const dropIds = remove.filter((id) => subscribedMarkets.has(id) && !addedSet.has(id));
+
+      if (newIds.length === 0 && dropIds.length === 0) {
+        log.debug(
+          { requestedAdd: add, requestedRemove: remove, totalSubscribed: subscribedMarkets.size },
+          "User WS: syncMarkets — no-op (all adds already subscribed, all removes already absent)",
+        );
+        return;
+      }
+
+      if (savedOnMessage === null || savedCredentials === null) {
+        // Not yet connected — edit the pending set; connect() will pick it up.
+        for (const id of newIds) subscribedMarkets.add(id);
+        for (const id of dropIds) subscribedMarkets.delete(id);
+        log.info(
+          { added: newIds, dropped: dropIds, totalSubscribed: subscribedMarkets.size },
+          "User WS: syncMarkets — edits queued (not yet connected)",
+        );
+        return;
+      }
+
+      // One close + one reopen for the combined add/remove set.
+      log.info(
+        {
+          added: newIds,
+          dropped: dropIds,
+          totalSubscribed: subscribedMarkets.size + newIds.length - dropIds.length,
+        },
+        "User WS: reconnecting for combined add/remove sync",
+      );
+      if (conn !== null) {
+        conn.close();
+        conn = null;
+      }
+      for (const id of newIds) subscribedMarkets.add(id);
+      for (const id of dropIds) subscribedMarkets.delete(id);
+
+      // Empty set: keep the connection closed; next sync/add will reopen.
+      if (subscribedMarkets.size === 0) {
+        log.info({}, "User WS: no markets remaining after syncMarkets — connection stays closed");
+        return;
+      }
+
+      try {
+        await openConnection(savedOnMessage);
+      } catch (err: unknown) {
+        // Roll back both sides so a retry reproduces the same intent.
+        for (const id of newIds) subscribedMarkets.delete(id);
+        for (const id of dropIds) subscribedMarkets.add(id);
+        log.error(
+          { err, added: newIds, dropped: dropIds },
+          "User WS: reconnect after syncMarkets failed — rolling back",
+        );
+        throw err;
+      }
+      log.info(
+        { allMarkets: [...subscribedMarkets], totalSubscribed: subscribedMarkets.size },
+        "User WS: reconnected with synced market set",
       );
     },
 

@@ -3,7 +3,7 @@
 import useSWR from "swr";
 import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
-import { Trophy, TrendingUp, Activity, ExternalLink, RefreshCw, Zap } from "lucide-react";
+import { Trophy, TrendingUp, Activity, ExternalLink, RefreshCw } from "lucide-react";
 import type { HistoryResponse, RewardActivity } from "@/app/api/history/route";
 
 // ─── Helpers ──────────────────────────────────────────────────────
@@ -34,25 +34,37 @@ type StatBoxProps = {
   sub?: string;
   positive?: boolean | null;
   icon: React.ElementType;
+  accent?: "rewards";
 };
 
-function StatBox({ label, value, sub, positive, icon: Icon }: StatBoxProps): React.JSX.Element {
-  const valueColor =
-    positive === true
+function StatBox({ label, value, sub, positive, icon: Icon, accent }: StatBoxProps): React.JSX.Element {
+  const isRewards = accent === "rewards";
+
+  const valueColor = isRewards
+    ? "text-indigo-950 dark:text-white"
+    : positive === true
       ? "text-emerald-600 dark:text-emerald-400"
       : positive === false
         ? "text-rose-500 dark:text-rose-400"
         : "text-foreground";
 
   return (
-    <div className="rounded-xl border border-border bg-card px-5 py-4 flex items-start gap-4">
-      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted">
-        <Icon className="h-4 w-4 text-muted-foreground" />
+    <div className={cn(
+      "rounded-xl border px-5 py-4 flex items-start gap-4",
+      isRewards
+        ? "bg-gradient-to-br from-indigo-50 via-violet-50 to-indigo-50 dark:from-slate-900 dark:via-indigo-950/40 dark:to-slate-900 border-indigo-200 dark:border-indigo-900/40"
+        : "bg-card border-border",
+    )}>
+      <div className={cn(
+        "flex h-9 w-9 shrink-0 items-center justify-center rounded-lg",
+        isRewards ? "bg-indigo-100 dark:bg-indigo-950/60" : "bg-muted",
+      )}>
+        <Icon className={cn("h-4 w-4", isRewards ? "text-amber-500 dark:text-amber-400" : "text-muted-foreground")} />
       </div>
       <div>
-        <p className="text-sm text-muted-foreground">{label}</p>
+        <p className={cn("text-sm", isRewards ? "text-indigo-500 dark:text-white/60" : "text-muted-foreground")}>{label}</p>
         <p className={cn("text-2xl font-bold tabular-nums tracking-tight", valueColor)}>{value}</p>
-        {sub && <p className="text-xs text-muted-foreground mt-0.5">{sub}</p>}
+        {sub && <p className={cn("text-xs mt-0.5", isRewards ? "text-indigo-400 dark:text-white/50" : "text-muted-foreground")}>{sub}</p>}
       </div>
     </div>
   );
@@ -161,9 +173,8 @@ export function HistoryView(): React.JSX.Element {
 
       {isLoading && (
         <div className="space-y-3">
-          <div className="h-32 animate-pulse rounded-xl bg-muted" />
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {[0, 1].map((i) => <div key={i} className="h-24 animate-pulse rounded-xl bg-muted" />)}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            {[0, 1, 2].map((i) => <div key={i} className="h-24 animate-pulse rounded-xl bg-muted" />)}
           </div>
           <div className="h-64 animate-pulse rounded-xl bg-muted" />
         </div>
@@ -171,42 +182,16 @@ export function HistoryView(): React.JSX.Element {
 
       {data && stats && (
         <>
-          {/* ── Rewards hero ─────────────────────────────────── */}
-          <div className="relative overflow-hidden rounded-xl border border-indigo-900/40 bg-gradient-to-br from-slate-900 via-indigo-950/30 to-slate-900 px-6 py-5">
-            {/* Decorative concentric rings */}
-            <div className="pointer-events-none absolute right-5 top-1/2 -translate-y-1/2 opacity-20">
-              <div className="w-28 h-28 rounded-full border-2 border-indigo-400 flex items-center justify-center">
-                <div className="w-20 h-20 rounded-full border-2 border-indigo-400 flex items-center justify-center">
-                  <div className="w-12 h-12 rounded-full border-2 border-indigo-400" />
-                </div>
-              </div>
-            </div>
-            <div className="relative z-10 flex items-center justify-between gap-4">
-              {/* Left: big total rewards */}
-              <div>
-                <div className="flex items-center gap-1.5 text-sm text-white/60 mb-1">
-                  <Zap className="h-3.5 w-3.5 text-amber-400" />
-                  <span>All-time rewards earned</span>
-                </div>
-                <div className="text-4xl font-bold tabular-nums tracking-tight text-white">
-                  {fmtUsdc(totalRewards)}
-                </div>
-                <div className="mt-1.5 text-sm text-white/50">
-                  {fmtUsdc(stats.rewardsUsdc)} LP rewards · {fmtUsdc(stats.makerRebateUsdc)} maker rebates
-                </div>
-              </div>
-              {/* Right: activity count */}
-              <div className="hidden sm:block shrink-0 text-right">
-                <div className="text-3xl font-bold tabular-nums text-white">
-                  {data.activities.length.toLocaleString()}
-                </div>
-                <div className="text-xs text-white/50 mt-0.5">reward transactions</div>
-              </div>
-            </div>
-          </div>
-
-          {/* ── Secondary stat boxes ───────────────────────────── */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {/* ── Stat boxes ───────────────────────────────────── */}
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <StatBox
+              label="Total Rewards"
+              value={fmtUsdc(totalRewards)}
+              sub={`${fmtUsdc(stats.rewardsUsdc)} LP · ${fmtUsdc(stats.makerRebateUsdc)} rebates`}
+              positive={totalRewards > 0 ? true : null}
+              icon={Trophy}
+              accent="rewards"
+            />
             <StatBox
               label="All-time P&L"
               value={fmtUsdc(stats.pnlUsdc, true)}

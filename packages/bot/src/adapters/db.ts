@@ -1,5 +1,5 @@
 import { drizzle } from "drizzle-orm/postgres-js";
-import { eq, ne, sql } from "drizzle-orm";
+import { eq, ne } from "drizzle-orm";
 import postgres from "postgres";
 import { z } from "zod";
 import * as schema from "../db/schema";
@@ -12,7 +12,8 @@ import type {
   OrderCancelledEvent,
   LpSpreadCalculatedEvent,
   LpDumpCompletedEvent,
-  LpDumpFailedEvent,
+  PositionOpenedEvent,
+  PositionDumpedEvent,
   MarketFillTrippedEvent,
   CircuitTrippedEvent,
   CircuitResetEvent,
@@ -44,11 +45,6 @@ function parsePhase(raw: string | null): MarketPhase {
 
 // ─── Types ───────────────────────────────────────────────────────
 
-export type PersistedCostBasis = Readonly<{
-  avgYesCost: number;
-  avgNoCost: number;
-}>;
-
 /**
  * Market config as loaded from the DB.
  * Includes the current phase status so the reconciler can restore phases.
@@ -61,12 +57,6 @@ export type PersistedMarketConfig = LpMarketConfig & {
 /** Runtime state snapshot — one row per market, written by the bot. */
 export type PersistedRuntimeState = Readonly<{
   midpoint: number;
-  yesBalance: number;
-  noBalance: number;
-  avgYesCost: number;
-  avgNoCost: number;
-  realizedPnl: number;
-  unrealizedPnl: number;
   tripped: boolean;
   reason?: string;
   trippedAt?: Date;
@@ -107,11 +97,6 @@ export type DbAdapter = {
   /** Upsert a single market's runtime state snapshot. */
   upsertMarketRuntimeState(marketId: string, state: MarketState): Promise<void>;
 
-  // ── Reconciler queries ─────────────────────────────────────────
-
-  /** Load cost basis (avgYesCost, avgNoCost) computed from fill events. */
-  loadCostBasis(): Promise<Record<string, PersistedCostBasis>>;
-
   // ── Event inserts (one per event type) ─────────────────────────
   insertMidpointEvent(event: MidpointUpdatedEvent): Promise<void>;
   insertFillEvent(event: OrderFilledEvent): Promise<void>;
@@ -119,7 +104,8 @@ export type DbAdapter = {
   insertOrderCancelledEvent(event: OrderCancelledEvent): Promise<void>;
   insertLpSpreadEvent(event: LpSpreadCalculatedEvent): Promise<void>;
   insertLpDumpCompletedEvent(event: LpDumpCompletedEvent): Promise<void>;
-  insertLpDumpFailedEvent(event: LpDumpFailedEvent): Promise<void>;
+  insertPositionOpenedEvent(event: PositionOpenedEvent): Promise<void>;
+  insertPositionDumpedEvent(event: PositionDumpedEvent): Promise<void>;
   insertCircuitTrippedEvent(event: CircuitTrippedEvent): Promise<void>;
   insertCircuitResetEvent(event: CircuitResetEvent): Promise<void>;
   insertMarketPhaseChangedEvent(event: MarketPhaseChangedEvent): Promise<void>;
@@ -214,7 +200,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
       const rows = await db
         .select()
         .from(schema.marketConfigs)
-        .where(ne(schema.marketConfigs.status, "disabled"));
+        .where(ne(schema.marketConfigs.status, "DISABLED"));
 
       return rows.map((row): PersistedMarketConfig => {
         const base = {
@@ -223,25 +209,26 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           yesTokenId: row.yesTokenId,
           noTokenId: row.noTokenId,
           minOrderSize: Number(row.minOrderSize),
+          clobMinOrderSize: 5, // not persisted — refreshed on first CLOB market fetch
           rewardsMaxSpread: Number(row.rewardsMaxSpread),
           ratePerDay: Number(row.ratePerDay),
           competitiveness: Number(row.competitiveness),
           maxPosition: row.maxPosition,
           eventStartTime: row.eventStartTime ?? null,
           makerFeeRate: row.makerFeeRate ?? 0,
-          volume24h: 0, // DB-restored configs don't have live data — refreshed on next scan
-          bidVol24h: 0,
-          depthBidUsdc: 0,
+          volume24h: 0, // two-sided, diagnostic only — not persisted
+          bidVol24h: Number(row.bidVol24h ?? 0),
+          depthBidUsdc: 0, // live book state — refreshed on next tick
           depthAskUsdc: 0,
           queueAheadUsdc: 0,
-          fillRisk: 0,
-          marketShareFactor: 0, // unknown until first scan — 0 prevents stale ranking
-          expectedDailyReward: 0, // unknown until first scan
+          fillRisk: 0, // derived from live trades — refreshed on next scan
+          marketShareFactor: Number(row.marketShareFactor ?? 0),
+          expectedDailyReward: 0, // derived — recomputed on next scan
           expectedFillsPerDay: 0,
           dumpCostPerDay: 0,
           feeCostPerDay: 0,
-          compositeScore: Number(row.rewardScore), // fallback to rewardScore until first scan
-          shieldUsdc: 0, // unknown until first scan — 0 means no shield data yet
+          compositeScore: Number(row.compositeScore ?? row.rewardScore),
+          shieldUsdc: 0, // derived from bidVol24h — recomputed on next tick
           status: parsePhase(row.status),
           rewardScore: Number(row.rewardScore),
         };
@@ -274,6 +261,9 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         maxPosition: config.maxPosition,
         eventStartTime: config.eventStartTime ?? null,
         makerFeeRate: config.makerFeeRate,
+        bidVol24h: String(config.bidVol24h),
+        marketShareFactor: String(config.marketShareFactor),
+        compositeScore: String(config.compositeScore),
         negRisk: config.negRisk,
         negRiskMarketId,
         status,
@@ -305,12 +295,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
       for (const row of rows) {
         const entry: PersistedRuntimeState = {
           midpoint: Number(row.midpoint),
-          yesBalance: Number(row.yesBalance),
-          noBalance: Number(row.noBalance),
-          avgYesCost: Number(row.avgYesCost),
-          avgNoCost: Number(row.avgNoCost),
-          realizedPnl: Number(row.realizedPnl),
-          unrealizedPnl: Number(row.unrealizedPnl),
           tripped: row.tripped,
           ...(row.reason !== null && { reason: row.reason }),
           ...(row.trippedAt !== null && { trippedAt: row.trippedAt }),
@@ -325,12 +309,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
       const values = {
         marketId,
         midpoint: String(s.midpoint),
-        yesBalance: String(s.yesBalance),
-        noBalance: String(s.noBalance),
-        avgYesCost: String(s.avgYesCost),
-        avgNoCost: String(s.avgNoCost),
-        realizedPnl: String(s.realizedPnl),
-        unrealizedPnl: String(s.unrealizedPnl),
         tripped: s.circuitBreaker.tripped,
         reason: s.circuitBreaker.reason ?? null,
         trippedAt: s.circuitBreaker.trippedAt ?? null,
@@ -341,39 +319,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         target: schema.marketRuntimeState.marketId,
         set: values,
       });
-    },
-
-    // ── Cost Basis (VWAP from fill events) ─────────────────────
-
-    async loadCostBasis(): Promise<Record<string, PersistedCostBasis>> {
-      // Compute weighted-average cost per token side from all fills.
-      // BUY fills → avgYesCost, SELL fills → avgNoCost.
-      const rows = await db
-        .select({
-          marketId: schema.fillEvents.marketId,
-          side: schema.fillEvents.side,
-          vwap: sql<string>`
-            CASE WHEN SUM(${schema.fillEvents.filledSize}::numeric) = 0 THEN 0
-            ELSE SUM(${schema.fillEvents.price}::numeric * ${schema.fillEvents.filledSize}::numeric)
-                 / SUM(${schema.fillEvents.filledSize}::numeric)
-            END`,
-        })
-        .from(schema.fillEvents)
-        .groupBy(schema.fillEvents.marketId, schema.fillEvents.side);
-
-      // Accumulate mutable entries, then freeze into the result.
-      const acc: Record<string, { avgYesCost: number; avgNoCost: number }> = {};
-      for (const row of rows) {
-        const entry = acc[row.marketId] ?? { avgYesCost: 0, avgNoCost: 0 };
-        if (row.side === "BUY") {
-          entry.avgYesCost = Number(row.vwap);
-        } else {
-          entry.avgNoCost = Number(row.vwap);
-        }
-        acc[row.marketId] = entry;
-      }
-
-      return acc;
     },
 
     // ── Event Inserts ─────────────────────────────────────────────
@@ -438,6 +383,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
     async insertLpDumpCompletedEvent(e: LpDumpCompletedEvent): Promise<void> {
       await db.insert(schema.lpDumpCompletedEvents).values({
         marketId: e.marketId,
+        tokenId: e.tokenId,
         dumpPrice: String(e.dumpPrice),
         size: String(e.size),
         spreadCost: String(e.spreadCost),
@@ -445,12 +391,25 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
       });
     },
 
-    async insertLpDumpFailedEvent(e: LpDumpFailedEvent): Promise<void> {
-      await db.insert(schema.lpDumpFailedEvents).values({
+    async insertPositionOpenedEvent(e: PositionOpenedEvent): Promise<void> {
+      await db.insert(schema.positionOpenedEvents).values({
         marketId: e.marketId,
-        dumpSide: e.dumpSide,
+        tokenId: e.tokenId,
+        negRisk: e.negRisk,
+        makerFeeRate: String(e.makerFeeRate),
+        tickSize: String(e.tickSize),
+        minOrderSize: String(e.minOrderSize),
         size: String(e.size),
-        attempts: e.attempts,
+        price: String(e.price),
+        timestamp: e.timestamp,
+      });
+    },
+
+    async insertPositionDumpedEvent(e: PositionDumpedEvent): Promise<void> {
+      await db.insert(schema.positionDumpedEvents).values({
+        tokenId: e.tokenId,
+        size: String(e.size),
+        dumpPrice: String(e.dumpPrice),
         timestamp: e.timestamp,
       });
     },

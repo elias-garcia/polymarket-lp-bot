@@ -38,6 +38,7 @@ const MARKET_CONFIG = {
   negRisk: false,
   title: "Test market",
   minOrderSize: 5,
+  clobMinOrderSize: 5,
   rewardsMaxSpread: 0.05,
   ratePerDay: 100,
   competitiveness: 1.0,
@@ -115,7 +116,6 @@ function makeMarketState(overrides: Partial<MarketState> = {}): MarketState {
     bestBid: 0.59,
     bestAsk: 0.61,   // ← STALE value — live book will show 0.59
     tickSize: 0.01,
-    yesBalance: 0,
     circuitBreaker: initialCircuitBreakerState(),
     fillMetrics: initialFillMetrics(),
     ...overrides,
@@ -126,6 +126,7 @@ function makeBotState(marketState: MarketState): BotState {
   return {
     markets: { [MARKET_ID]: marketState },
     marketConfigs: { [MARKET_ID]: MARKET_CONFIG },
+    openPositions: {},
   };
 }
 
@@ -345,6 +346,106 @@ describe("order-manager-engine: cross-spread BUY guard uses live book (regressio
       return Array.isArray(reqs) && reqs.some((r) => r.side === "BUY");
     });
     expect(buyCalls).toHaveLength(0);
+
+    await engine.stop();
+  });
+});
+
+describe("order-manager-engine: runtime shield uses bidVol24h (regression)", () => {
+  /**
+   * Regression: the runtime depth-shield in order-manager used `volume24h`
+   * (two-sided, ~2× actual) instead of `bidVol24h` (bid-consuming only).
+   * Markets that passed scanner admission (based on bidVol24h) then failed
+   * the runtime shield every tick → 0 orders placed → "picked up but no orders".
+   *
+   * Blues vs. Utah (0xd30b849998) was the poster child: bidVol24h ≈ 6k → scanner
+   * admits, volume24h ≈ 12k → runtime shield = 12k ≈ 2× too high → always fails.
+   *
+   * Fix: order-manager now reads `marketCfg.bidVol24h` for the shield computation.
+   *
+   * This test injects a market where:
+   *   bidVol24h = 2000 → shield = max(2000 × 0.1, 100) = 200 USDC
+   *   volume24h = 8000 → OLD shield = max(8000 × 0.1, 100) = 800 USDC
+   *
+   * Bid depth = 500 USDC (enough for 200, not for 800). With the fix, BUY
+   * should be placed. Under the old code it would be skipped.
+   */
+  it("places BUY using bidVol24h shield (not inflated volume24h)", async () => {
+    const cfg = {
+      ...MARKET_CONFIG,
+      bidVol24h: 2_000,   // shield = max(2000 × 0.1, 100) = 200
+      volume24h: 8_000,   // OLD bug: shield = max(8000 × 0.1, 100) = 800
+    };
+
+    // Bid depth: 500 tokens @ 0.50 = $250 USDC ahead. Enough for 200, not 800.
+    const liveBook: BookSide = {
+      bids: new Map([
+        [0.50, 500],
+        [0.49, 300],
+      ]),
+      asks: new Map([[0.55, 200], [0.56, 300]]),
+    };
+
+    const marketState = makeMarketState({
+      bestBid: 0.50,
+      bestAsk: 0.55,
+      midpoint: 0.525,
+    });
+
+    const bus = new EventEmitter<BotEvents>();
+    let botState: BotState = {
+      markets: { [MARKET_ID]: marketState },
+      marketConfigs: { [MARKET_ID]: cfg as typeof MARKET_CONFIG },
+      openPositions: {},
+    };
+
+    const store = {
+      getState: vi.fn(() => botState),
+    } as unknown as Parameters<typeof createOrderManagerEngine>[0]["store"];
+
+    const getBook = vi.fn((_id: string) => liveBook);
+    const signOrder = vi.fn(async () => ({ ...STUB_SIGNED_ORDER }));
+    const postOrders = vi.fn(async () => [{ orderId: "order_buy_shield", status: "live" }]);
+    const cancelOrders = vi.fn(async () => ({ cancelled: [], failed: [] }));
+
+    const log = {
+      info: vi.fn(),
+      warn: vi.fn(),
+      debug: vi.fn(),
+      error: vi.fn(),
+      child: () => log,
+    } as unknown as Parameters<typeof createOrderManagerEngine>[0]["log"];
+
+    const engine = createOrderManagerEngine({
+      bus,
+      store,
+      config: CONFIG,
+      clobAdapter: {
+        postOrders,
+        cancelOrders,
+        cancelMarketOrders: vi.fn(async () => ({ cancelled: [], failed: [] })),
+        cancelAll: vi.fn(async () => ({ cancelled: [], failed: [] })),
+      } as unknown as Parameters<typeof createOrderManagerEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createOrderManagerEngine>[0]["chainAdapter"],
+      getBook,
+      log,
+    });
+
+    await engine.start();
+    bus.emit("lp:spread-calculated", spreadEvent(0.49, 0.55));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // BUY should have been signed and posted — shield threshold 200 is met by $250 depth
+    const buySignCalls = (signOrder.mock.calls as Array<Array<{ side: string }>>).filter(
+      (call) => call[0]?.side === "BUY",
+    );
+    expect(buySignCalls.length).toBeGreaterThanOrEqual(1);
+
+    // The warn log for "BUY depth shield unsatisfied" should NOT have fired
+    const shieldWarns = (log.warn as ReturnType<typeof vi.fn>).mock.calls.filter(
+      (call: unknown[]) => typeof call[1] === "string" && call[1].includes("depth shield unsatisfied"),
+    );
+    expect(shieldWarns).toHaveLength(0);
 
     await engine.stop();
   });

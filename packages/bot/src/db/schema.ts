@@ -131,14 +131,10 @@ export const circuitResetEvents = pgTable(
 
 export const marketRuntimeState = pgTable("market_runtime_state", {
   marketId: text("market_id").primaryKey(),
-  // Balances & P&L
+  // LP bot is BUY-only; any acquired YES inventory is dumped immediately via
+  // FAK and the market is FILL_TRIPPED, so we do not persist token balances
+  // or P&L. Only midpoint + circuit-breaker state are restored across runs.
   midpoint: numeric("midpoint").notNull().default("0"),
-  yesBalance: numeric("yes_balance").notNull().default("0"),
-  noBalance: numeric("no_balance").notNull().default("0"),
-  avgYesCost: numeric("avg_yes_cost").notNull().default("0"),
-  avgNoCost: numeric("avg_no_cost").notNull().default("0"),
-  realizedPnl: numeric("realized_pnl").notNull().default("0"),
-  unrealizedPnl: numeric("unrealized_pnl").notNull().default("0"),
   // Circuit breaker (per-market anomaly only)
   tripped: boolean("tripped").notNull().default(false),
   reason: text("reason"),
@@ -250,6 +246,24 @@ export const marketConfigs = pgTable("market_configs", {
    * LP reward markets typically have 0. Must match signed order struct.
    */
   makerFeeRate: integer("maker_fee_rate").notNull().default(0),
+  /**
+   * 24-hour bid-consuming notional in USDC, derived from public trades.
+   * The base metric for depth-shield computation and fill-risk scoring.
+   * Refreshed every scanner cycle; 0 when unknown (pre-first-scan or legacy rows).
+   */
+  bidVol24h: numeric("bid_vol_24h").notNull().default("0"),
+  /**
+   * Estimated fraction of the reward pool our capital will capture,
+   * based on S(v,s) scoring at the shielded tick. ∈ [0, 1].
+   * Refreshed every scanner cycle; 0 when unknown.
+   */
+  marketShareFactor: numeric("market_share_factor").notNull().default("0"),
+  /**
+   * Net composite ranking score in USDC/day:
+   *   compositeScore = expectedDailyReward − dumpCostPerDay − feeCostPerDay
+   * Can be negative for negative-EV markets. Refreshed every scanner cycle.
+   */
+  compositeScore: numeric("composite_score").notNull().default("0"),
   /** Mirrors MarketPhase. 'disabled' = removed from active set. */
   status: text("status").notNull().default("eligible"),
   addedAt: timestamp("added_at", { withTimezone: true }).notNull().defaultNow(),
@@ -276,62 +290,73 @@ export const lpSpreadEvents = pgTable(
 
 // ─── LP: lp:dump-requested ────────────────────────────────────────
 // Written when a fill is detected and a dump is about to be executed.
-// Paired with lp_dump_completed_events via marketId + timestamp proximity.
-
-export const lpDumpRequestedEvents = pgTable(
-  "lp_dump_requested_events",
-  {
-    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
-    marketId: text("market_id").notNull(),
-    dumpSide: text("dump_side").notNull(),       // "BUY" | "SELL"
-    tokenId: text("token_id").notNull(),
-    size: numeric("size").notNull(),
-    fillPrice: numeric("fill_price").notNull(),
-    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    index("idx_lp_dump_requested_market").on(table.marketId),
-    index("idx_lp_dump_requested_timestamp").on(table.timestamp),
-  ],
-);
-
-// ─── LP: lp:dump-failed ───────────────────────────────────────────
-// Written when all dump retry attempts are exhausted or the book is empty.
-// Position is stranded — manual review required.
-
-export const lpDumpFailedEvents = pgTable(
-  "lp_dump_failed_events",
-  {
-    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
-    marketId: text("market_id").notNull(),
-    dumpSide: text("dump_side").notNull(),       // "BUY" | "SELL"
-    size: numeric("size").notNull(),
-    /** Number of FAK placement attempts made before giving up (0 = book was empty). */
-    attempts: integer("attempts").notNull(),
-    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    index("idx_lp_dump_failed_market").on(table.marketId),
-    index("idx_lp_dump_failed_timestamp").on(table.timestamp),
-  ],
-);
-
 // ─── LP: lp:dump-completed ────────────────────────────────────────
+// Emitted by the unwind engine after a FAK SELL was actually matched by the
+// book. One row per partial match — a stuck position may produce several
+// rows over successive unwind ticks as liquidity becomes available.
 
 export const lpDumpCompletedEvents = pgTable(
   "lp_dump_completed_events",
   {
     id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
     marketId: text("market_id").notNull(),
+    tokenId: text("token_id").notNull(),
     dumpPrice: numeric("dump_price").notNull(),
     size: numeric("size").notNull(),
-    /** Absolute spread cost = |fillPrice - dumpPrice|. Zero on failure. */
+    /** Absolute spread cost = |avgFillPrice - dumpPrice| × size. */
     spreadCost: numeric("spread_cost").notNull(),
     timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
     index("idx_lp_dump_completed_market").on(table.marketId),
     index("idx_lp_dump_completed_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── Position: position:opened ────────────────────────────────────
+// Emitted by the fill-handler whenever one of our resting BUY orders is
+// matched. Grows `state.openPositions[tokenId]` by `size`. The dashboard /
+// auditor can reconstruct the full position history from this table.
+
+export const positionOpenedEvents = pgTable(
+  "position_opened_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    tokenId: text("token_id").notNull(),
+    negRisk: boolean("neg_risk").notNull(),
+    makerFeeRate: numeric("maker_fee_rate").notNull(),
+    tickSize: numeric("tick_size").notNull(),
+    minOrderSize: numeric("min_order_size").notNull(),
+    size: numeric("size").notNull(),
+    price: numeric("price").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_position_opened_token").on(table.tokenId),
+    index("idx_position_opened_market").on(table.marketId),
+    index("idx_position_opened_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── Position: position:dumped ────────────────────────────────────
+// Emitted by the unwind engine after a FAK SELL was actually matched.
+// Shrinks `state.openPositions[tokenId]` by `size`. Paired 1:1 with
+// lp_dump_completed_events rows — separate table so the position's
+// state-mutation audit trail stays clean of market-level metadata.
+
+export const positionDumpedEvents = pgTable(
+  "position_dumped_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    tokenId: text("token_id").notNull(),
+    size: numeric("size").notNull(),
+    dumpPrice: numeric("dump_price").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_position_dumped_token").on(table.tokenId),
+    index("idx_position_dumped_timestamp").on(table.timestamp),
   ],
 );
 
@@ -344,7 +369,7 @@ export const marketRemovedEvents = pgTable(
   {
     id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
     marketId: text("market_id").notNull(),
-    reason: text("reason").notNull(), // "reward_ended" | "below_threshold" | "disabled"
+    reason: text("reason").notNull(), // MarketRemovedReason — slow-scan rotations OR fast-scan safety evictions (mirrors SkippedMarket.reason)
     timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -471,6 +496,7 @@ export const scannerCandidates = pgTable(
      *   skipped_no_event_schedule | skipped_shield_unsatisfiable
      *   skipped_midpoint_out_of_range | skipped_high_maker_fee
      *   skipped_thin_dump_book | skipped_clob_failed | skipped_token_ids
+     *   skipped_incomplete_volume_data
      */
     outcome: text("outcome").notNull(),
     /** Optional detail string (e.g. "min=$12 need=$50" for capital_too_low). */

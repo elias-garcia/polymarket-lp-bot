@@ -47,6 +47,7 @@ function makeConfig(overrides = {}) {
     negRisk: false,
     title: "Startup gate test",
     minOrderSize: 5,
+    clobMinOrderSize: 5,
     rewardsMaxSpread: 0.05,
     ratePerDay: 100,
     competitiveness: 1,
@@ -76,6 +77,7 @@ function buildHarness(marketState: MarketState, book: BookSide | undefined) {
   const botState: BotState = {
     markets: { [MARKET_ID]: marketState },
     marketConfigs: { [MARKET_ID]: makeConfig() as unknown as BotState["marketConfigs"][string] },
+    openPositions: {},
   };
   const store = {
     getState: vi.fn(() => botState),

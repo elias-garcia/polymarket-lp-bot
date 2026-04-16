@@ -56,6 +56,8 @@ const OUTCOME_STYLES: Record<string, OutcomeStyle> = {
   updated:                 { label: "Updated",       variant: "default",     className: "bg-emerald-600 text-white border-0" },
   // Valid but not selected (ranked below the top-N cutoff)
   not_selected:            { label: "Not Selected",  variant: "secondary",   className: "text-muted-foreground" },
+  // Was active this scan but outranked and rotated out
+  rotated_out:             { label: "Rotated Out",   variant: "outline",     className: "text-amber-600 border-amber-400" },
   // Currently managed but absent from this scan's API response
   active_absent:           { label: "API Absent",    variant: "outline",     className: "text-amber-600 border-amber-400" },
   // Waiting for a slot
@@ -73,6 +75,8 @@ const OUTCOME_STYLES: Record<string, OutcomeStyle> = {
   skipped_midpoint_out_of_range:   { label: "Mid Out of Range", variant: "outline", className: "text-slate-500 border-slate-400" },
   skipped_high_maker_fee:          { label: "High Maker Fee",   variant: "outline", className: "text-rose-600 border-rose-400" },
   skipped_thin_dump_book:          { label: "Thin Dump Book",   variant: "outline", className: "text-orange-600 border-orange-400" },
+  skipped_incomplete_volume_data:  { label: "Vol Data Incomplete", variant: "outline", className: "text-amber-600 border-amber-400" },
+  skipped_below_shield_floor:      { label: "Below Shield Floor",  variant: "outline", className: "text-orange-600 border-orange-400" },
 };
 
 function getOutcomeStyle(outcome: string): OutcomeStyle {

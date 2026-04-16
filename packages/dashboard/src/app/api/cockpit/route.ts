@@ -7,10 +7,8 @@ import {
   marketConfigs,
   marketRuntimeState,
   lpSpreadEvents,
-  fillEvents,
-  lpDumpCompletedEvents,
   scannerCandidates,
-} from "@polymarket/shared/schema";
+} from "@polymarket/bot/src/db/schema";
 import { and, desc, eq, not, gte, sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import {
@@ -835,11 +833,6 @@ export async function GET(): Promise<Response> {
       const walletEarning = walletEarningsMap.get(c.marketId) ?? null;
       const recentTrades = marketTradesMap.get(c.marketId) ?? [];
 
-      const yesBalance = s ? Number(s.yesBalance) : 0;
-      const noBalance = s ? Number(s.noBalance) : 0;
-      const netExposure = yesBalance - noBalance;
-      const positionUtilPct = c.maxPosition > 0 ? Math.abs(netExposure) / c.maxPosition : 0;
-
       const svRatio =
         spread !== null && Number(c.rewardsMaxSpread) > 0
           ? (spread.totalSpread / 2) / Number(c.rewardsMaxSpread)
@@ -912,10 +905,6 @@ export async function GET(): Promise<Response> {
         state: s
           ? {
               midpoint: Number(s.midpoint),
-              yesBalance,
-              noBalance,
-              netExposure,
-              positionUtilPct,
               // P&L is the cashflow (SELLs − BUYs) for this market from the
               // wallet's activity feed — the single source of truth for P&L.
               // The DB's realizedPnl/unrealizedPnl fields were derived only

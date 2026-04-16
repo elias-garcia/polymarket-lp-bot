@@ -286,10 +286,19 @@ export function createChainAdapter({ env, chainConfig }: ChainAdapterDeps): Chai
         params.side,
         chainConfig.collateral.decimals,
       );
-      // feeRateBps is embedded in the EIP-712 signed struct and validated against
-      // the market's actual maker fee by the exchange — wrong value → rejected order.
-      // Callers must pass LpMarketConfig.makerFeeRate (fetched from CLOB maker_base_fee).
-      // LP reward markets are typically 0. Default 0 is a safe fallback.
+      // feeRateBps is embedded in the EIP-712 signed struct and validated by
+      // the CLOB for equality against the market's configured base_fee —
+      // wrong value → rejected order with "invalid fee rate".
+      //
+      // Polymarket has a single fee rate per market (not separate maker/taker);
+      // the same value is used for every order on that market regardless of
+      // side or order type. LP reward markets today all have base_fee = 0.
+      // Makers are never charged (they receive rebates), but the signed
+      // value must still match the configured rate.
+      //
+      // Callers must pass LpMarketConfig.makerFeeRate (fetched from CLOB
+      // `maker_base_fee`, which is misnamed upstream — it is the single
+      // per-market base fee rate, not a maker-specific value).
       const feeRateBps = BigInt(params.feeRateBps ?? 0);
 
       // Signature types (Polymarket CLOB spec):

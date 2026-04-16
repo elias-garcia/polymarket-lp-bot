@@ -5,6 +5,7 @@ import type {
   ScannerRunEvent,
   MarketPhaseChangedEvent,
   MarketFillTrippedEvent,
+  MarketRemovedReason,
 } from "../domain/events";
 import type { MarketId } from "../domain/market";
 import type { Config, LpMarketConfig } from "../domain/config";
@@ -15,6 +16,11 @@ import type { WsClobUserAdapter } from "../adapters/ws-clob";
 import type { DbAdapter } from "../adapters/db";
 import type { LogAdapter } from "../domain/log";
 import type { Engine } from "./index";
+import {
+  canEvictByScore,
+  isInRemovalCooldown,
+  hasParamsChangedBeyondDeadband,
+} from "../pure/market-filter";
 
 /**
  * Reward Scanner Engine.
@@ -65,22 +71,31 @@ export function createRewardScannerEngine({
   log,
 }: RewardScannerEngineDeps): Engine {
   let pollTimer: ReturnType<typeof setInterval> | null = null;
-  let stuckCheckTimer: ReturnType<typeof setInterval> | null = null;
+  let fastTimer: ReturnType<typeof setInterval> | null = null;
   let isScanning = false;
+  let isFastScanning = false;
 
   // Tracks how many consecutive scans each currently-active market has been
   // absent from the rewards API. Reset to 0 when the market reappears.
   // A market is only removed once this count reaches absentScanTolerance.
   const absentScanCounts = new Map<string, number>();
 
-  // ─── Stuck-market watchdog state ─────────────────────────────────────
-  // zeroOrderSince: timestamp (ms) when an ACTIVE market first showed 0 orders.
-  //   Reset when orders appear or the market leaves ACTIVE phase.
-  // forceEvictMarkets: markets to exclude from rankableConfigs on the next scan,
-  //   causing them to be rotated out and replaced by the next-best candidate.
-  //   Consumed (cleared) at the start of each scan run.
-  const zeroOrderSince = new Map<MarketId, number>();
-  const forceEvictMarkets = new Set<MarketId>();
+  // ─── Hysteresis bookkeeping ────────────────────────────────────────
+  // removedAt[mid]: wall-clock ms when the market was most recently removed.
+  // Used with removalCooldownMs to block re-entry and stop flip-flopping.
+  const removedAt = new Map<string, number>();
+
+  // ─── Deferred WS unsubscribes (fast-scan → slow-scan handoff) ──────
+  // Fast-scan evictions skip the WS close/reopen and instead stash the
+  // dropped IDs here. The follow-up slow scan drains this set and folds
+  // the drops into its single syncMarkets reconnect, so a fast-evict →
+  // slow-refill sequence pays only one reconnect window instead of two.
+  //
+  // Safety: while an id is pending here, the bot is still subscribed to
+  // its fills on the user WS. The fill handler already ignores fills on
+  // markets that aren't in marketConfigs, so this is pure bandwidth
+  // hygiene — never a correctness issue.
+  const pendingWsRemovals = new Set<MarketId>();
 
   // ─── Scanner Candidates Write ─────────────────────────────────────
 
@@ -93,6 +108,7 @@ export function createRewardScannerEngine({
     skipped: SkippedMarket[],
     toAdd: LpMarketConfig[],
     toUpdate: LpMarketConfig[],
+    toRemove: MarketId[],
     currentIds: Set<string>,
     currentConfigs: Record<string, LpMarketConfig>,
     desiredIds: Set<string>,
@@ -101,6 +117,7 @@ export function createRewardScannerEngine({
   ): Promise<void> {
     const toAddSet = new Set(toAdd.map((m) => m.marketId));
     const toUpdateSet = new Set(toUpdate.map((m) => m.marketId));
+    const toRemoveSet = new Set<string>(toRemove);
     const candidateApiIds = new Set<string>(allConfigs.map((m) => m.marketId));
 
     type Row = {
@@ -139,8 +156,14 @@ export function createRewardScannerEngine({
         outcome = "updated";
       } else if (currentIds.has(cfg.marketId) && desiredIds.has(cfg.marketId)) {
         outcome = "already_active";
+      } else if (toRemoveSet.has(cfg.marketId)) {
+        // Was active this scan but is being rotated out (outranked). Safety
+        // evictions (shield/dump/zone) land in `skipped`, not `allConfigs`,
+        // so any market in toRemove here is a pure below-threshold rotation.
+        outcome = "rotated_out";
       } else {
-        // Valid market but ranked below the top-N cutoff
+        // Valid market but ranked below the top-N cutoff (never was active
+        // in this scan cycle)
         outcome = "not_selected";
       }
       rows.push({
@@ -222,6 +245,8 @@ export function createRewardScannerEngine({
         outcomeDetail = sk.clobError;
       } else if (sk.reason === "thin_dump_book") {
         outcomeDetail = "bid book too thin to dump safely after a fill";
+      } else if (sk.reason === "incomplete_volume_data") {
+        outcomeDetail = "24h trade history truncated — cannot size shield safely";
       }
       rows.push({
         marketId: sk.conditionId,
@@ -235,7 +260,7 @@ export function createRewardScannerEngine({
         eventStartTime: sk.eventStartTime ?? null,
         minOrderSize: sk.minOrderSize ?? null,
         volume24h: sk.volume24h ?? 0,
-        bidVol24h: sk.bidVol24h ?? 0,
+        bidVol24h: 0,
         depthBidUsdc: sk.depthBidUsdc ?? 0,
         depthAskUsdc: sk.depthAskUsdc ?? 0,
         queueAheadUsdc: sk.queueAheadUsdc ?? 0,
@@ -260,83 +285,33 @@ export function createRewardScannerEngine({
 
   // ─── Helpers ──────────────────────────────────────────────────────
 
+  /**
+   * Param-change detector with a deadband: a fresh config counts as "changed"
+   * only when ratePerDay / competitiveness / rewardsMaxSpread shifted by more
+   * than `paramsChangeDeadbandPct` % (or when minOrderSize changed — that
+   * always matters, it's an integer constraint and below-min orders can't be
+   * placed). Deadband comparison lives in `pure/market-filter`.
+   */
   function hasParamsChanged(
     fresh: LpMarketConfig,
     existing: LpMarketConfig | undefined,
+    deadbandPct: number,
   ): boolean {
     if (existing === undefined) return true;
-    return (
-      fresh.ratePerDay !== existing.ratePerDay ||
-      fresh.rewardsMaxSpread !== existing.rewardsMaxSpread ||
-      fresh.minOrderSize !== existing.minOrderSize ||
-      fresh.competitiveness !== existing.competitiveness ||
-      fresh.rewardScore !== existing.rewardScore
+    if (fresh.minOrderSize !== existing.minOrderSize) return true;
+    return hasParamsChangedBeyondDeadband(
+      {
+        ratePerDay: existing.ratePerDay,
+        competitiveness: existing.competitiveness,
+        rewardsMaxSpread: existing.rewardsMaxSpread,
+      },
+      {
+        ratePerDay: fresh.ratePerDay,
+        competitiveness: fresh.competitiveness,
+        rewardsMaxSpread: fresh.rewardsMaxSpread,
+      },
+      deadbandPct,
     );
-  }
-
-  // ─── Stuck-market watchdog ────────────────────────────────────────
-  //
-  // Runs every 10 s. An ACTIVE market with 0 resting orders for longer than
-  // stuckMarketThresholdMs is permanently stuck — typically because the depth
-  // shield cannot be satisfied after the book thinned out, yet no normal signal
-  // (phase change, fill trip, reward API removal) exists to rotate it out.
-  //
-  // Resolution: mark it for force-eviction and trigger an immediate scan, which
-  // excludes it from rankableConfigs so the next-best candidate fills its slot.
-
-  function checkStuckMarkets(): void {
-    const state = store.getState();
-    const now = Date.now();
-    const threshold = config.rewardScanner.stuckMarketThresholdMs ?? 60_000;
-
-    for (const [marketId, market] of Object.entries(state.markets)) {
-      // Only watch ACTIVE markets — other phases handle their own cleanup.
-      if (market.phase !== "ACTIVE") {
-        zeroOrderSince.delete(marketId as MarketId);
-        continue;
-      }
-
-      const hasOrders = Object.keys(market.activeOrders).length > 0;
-
-      if (hasOrders) {
-        // Market is healthy — reset the clock.
-        zeroOrderSince.delete(marketId as MarketId);
-        continue;
-      }
-
-      const first = zeroOrderSince.get(marketId as MarketId);
-      if (first === undefined) {
-        // First time we've seen 0 orders for this market — start the clock.
-        zeroOrderSince.set(marketId as MarketId, now);
-        continue;
-      }
-
-      const idleMs = now - first;
-      if (idleMs < threshold) {
-        // Within grace period — log at debug only to avoid noise.
-        log.debug(
-          { marketId, idleSecs: Math.round(idleMs / 1_000), thresholdSecs: Math.round(threshold / 1_000) },
-          "Stuck-market watchdog: ACTIVE market has 0 orders (within grace period)",
-        );
-        continue;
-      }
-
-      // Threshold exceeded — force-evict this market on the next scan.
-      const title = state.marketConfigs[marketId]?.title ?? marketId;
-      log.warn(
-        {
-          marketId,
-          title,
-          idleSecs: Math.round(idleMs / 1_000),
-          thresholdSecs: Math.round(threshold / 1_000),
-        },
-        "Stuck-market watchdog: ACTIVE market has had 0 orders too long — force-evicting and rescanning",
-      );
-
-      zeroOrderSince.delete(marketId as MarketId);
-      forceEvictMarkets.add(marketId as MarketId);
-      void scan();
-    }
   }
 
   // ─── Main Scan ────────────────────────────────────────────────────
@@ -344,6 +319,14 @@ export function createRewardScannerEngine({
   async function scan(): Promise<void> {
     if (isScanning) {
       log.debug({}, "Scan already in progress, skipping");
+      return;
+    }
+    if (isFastScanning) {
+      // A fast tick is mid-flight — they share the snapshotCache,
+      // removedAt/absentScanCounts maps, and the state store. Bail
+      // and let the fast tick's finally block re-trigger us so the
+      // freed slot still gets filled promptly.
+      log.debug({}, "Fast scan in progress, deferring slow scan");
       return;
     }
     isScanning = true;
@@ -357,7 +340,15 @@ export function createRewardScannerEngine({
       // is already inside existingQ — using ourQ / existingQ (not + ourQ).
       const state = store.getState();
       const currentConfigs = state.marketConfigs;
-      const currentIds = new Set(Object.keys(currentConfigs));
+      // Slot accounting: FILL_TRIPPED markets are terminal for the session and
+      // do not occupy a slot. Excluding them here makes `currentIds.size` the
+      // true live-slot count, and keeps tripped IDs out of API calls, the
+      // hysteresis swap loop, and the eviction set.
+      const currentIds = new Set(
+        Object.keys(currentConfigs).filter(
+          (id) => state.markets[id]?.phase !== "FILL_TRIPPED",
+        ),
+      );
 
       log.info({}, "Reward scanner: fetching market configs");
 
@@ -398,24 +389,30 @@ export function createRewardScannerEngine({
           .map(([id]) => id),
       );
 
-      // Consume the force-evict set atomically: snapshot it, clear immediately,
-      // then exclude those markets from ranking so the next-best candidate fills
-      // their slot in this scan run. This must happen BEFORE the desired slice
-      // so that force-evicted markets are not counted toward maxActiveMarkets.
-      const forceEvictSnapshot = new Set(forceEvictMarkets);
-      forceEvictMarkets.clear();
-      if (forceEvictSnapshot.size > 0) {
-        for (const id of forceEvictSnapshot) {
-          log.info(
-            { marketId: id, title: currentConfigs[id]?.title },
-            "Reward scanner: force-evicting stuck market from ranking candidates",
-          );
-        }
-      }
+      const nowMs = Date.now();
+      const cooldownMs = rewardScanner.removalCooldownMs ?? 0;
+      const marginPct = rewardScanner.hysteresisMarginPct ?? 0;
+      const deadbandPct = rewardScanner.paramsChangeDeadbandPct ?? 0;
 
-      const rankableConfigs = (trippedIds.size > 0 || forceEvictSnapshot.size > 0)
-        ? allConfigs.filter((m) => !trippedIds.has(m.marketId) && !forceEvictSnapshot.has(m.marketId))
+      // Drop FILL_TRIPPED markets and any non-active market still inside its
+      // post-removal cooldown window. Active markets are never filtered here —
+      // cooldown only blocks *re-entry* after a removal.
+      const preCooldown = trippedIds.size > 0
+        ? allConfigs.filter((m) => !trippedIds.has(m.marketId))
         : allConfigs;
+      const rankableConfigs = cooldownMs > 0
+        ? preCooldown.filter((m) => {
+            if (currentIds.has(m.marketId)) return true;
+            return !isInRemovalCooldown(removedAt.get(m.marketId), cooldownMs, nowMs);
+          })
+        : preCooldown;
+      const cooledOut = preCooldown.length - rankableConfigs.length;
+      if (cooledOut > 0) {
+        log.info(
+          { cooledOut, cooldownMs },
+          "Reward scanner: excluded markets still inside removal cooldown",
+        );
+      }
 
       rankableConfigs.sort((a, b) => b.compositeScore - a.compositeScore);
       // Positive-EV gate: compositeScore = expectedDailyReward − dumpCost − feeCost.
@@ -436,8 +433,103 @@ export function createRewardScannerEngine({
           "Reward scanner: excluded negative-EV markets from desired set",
         );
       }
-      const desired = positiveEvConfigs.slice(0, rewardScanner.maxActiveMarkets);
+      // How many active markets are being force-ejected by safety checks this
+      // scan (thin_dump_book, shield_unsatisfiable, etc.)? Those free real slots.
+      const skippedCurrentIds = new Set(
+        skipped.map((s) => s.conditionId).filter((id) => currentIds.has(id)),
+      );
+      const safeActiveCount = currentIds.size - skippedCurrentIds.size;
+      const openSlots = rewardScanner.maxActiveMarkets - safeActiveCount;
+
+      // When there is free capacity, preserve every safe incumbent regardless
+      // of where it ranks against new candidates, and only fill open slots from
+      // the top of the list. This prevents churning a lower-ranked active market
+      // out of a slot just because a new market scores higher — when the slot was
+      // free anyway, the correct action is to ADD the new market, not replace.
+      //
+      // When all slots are occupied, fall back to normal top-N selection so the
+      // hysteresis loop below can guard against noisy score churn.
+      const desired: LpMarketConfig[] = openSlots > 0
+        ? [
+            ...positiveEvConfigs.filter((m) => currentIds.has(m.marketId)),
+            ...positiveEvConfigs.filter((m) => !currentIds.has(m.marketId)).slice(0, openSlots),
+          ]
+        : positiveEvConfigs.slice(0, rewardScanner.maxActiveMarkets);
       const desiredIds = new Set<string>(desired.map((m) => m.marketId));
+
+      // ── Score-margin hysteresis ─────────────────────────────────
+      // Protect incumbents that fell just below the top-N cutoff but
+      // weren't beaten by enough to justify the round-trip.
+      // `canEvictByScore`: challenger must exceed incumbent by
+      // hysteresisMarginPct % of the incumbent's score. Kills the
+      // 2.75↔2.76 thrash. Safety evictions (FILL_TRIPPED, fast-tick
+      // shield/dump checks) are not score-based and bypass this loop
+      // entirely — they happen on a different code path.
+      //
+      // Algorithm: iteratively pick the strongest orphaned incumbent
+      // and the weakest non-incumbent in desired. If the challenger
+      // can legitimately evict the strongest orphan, all weaker
+      // orphans are even more easily evicted (lower threshold), so
+      // we can stop. Otherwise we protect: swap incumbent in,
+      // challenger out, and try again. Bounded by maxActiveMarkets.
+      if (marginPct > 0 && currentIds.size > 0) {
+        const freshById = new Map<string, LpMarketConfig>(
+          rankableConfigs.map((c) => [c.marketId, c]),
+        );
+        const MAX_SWAPS = rewardScanner.maxActiveMarkets;
+        const protectedIds: string[] = [];
+        for (let swaps = 0; swaps < MAX_SWAPS; swaps++) {
+          // Strongest orphaned incumbent that still has fresh API data
+          // this scan. (Absent incumbents are handled by the grace-
+          // period path, not this loop.)
+          let bestIncumbent: LpMarketConfig | undefined;
+          for (const id of currentIds) {
+            if (desiredIds.has(id)) continue;
+            const fresh = freshById.get(id);
+            if (fresh === undefined) continue;
+            if (bestIncumbent === undefined || fresh.compositeScore > bestIncumbent.compositeScore) {
+              bestIncumbent = fresh;
+            }
+          }
+          if (bestIncumbent === undefined) break;
+
+          // Weakest non-incumbent currently in desired.
+          let weakestIdx = -1;
+          let weakestScore = Infinity;
+          for (let i = 0; i < desired.length; i++) {
+            const d = desired[i]!;
+            if (currentIds.has(d.marketId)) continue;
+            if (d.compositeScore < weakestScore) {
+              weakestScore = d.compositeScore;
+              weakestIdx = i;
+            }
+          }
+          if (weakestIdx === -1) break;
+          const challenger = desired[weakestIdx]!;
+
+          if (canEvictByScore(bestIncumbent.compositeScore, challenger.compositeScore, marginPct)) {
+            // Legitimate rotation. Lower-scored orphans face a smaller
+            // threshold so they're also evictable — done.
+            break;
+          }
+
+          // Protect: swap incumbent in, challenger out.
+          desired[weakestIdx] = bestIncumbent;
+          desiredIds.delete(challenger.marketId);
+          desiredIds.add(bestIncumbent.marketId);
+          protectedIds.push(bestIncumbent.marketId);
+        }
+        if (protectedIds.length > 0) {
+          log.info(
+            {
+              protectedCount: protectedIds.length,
+              protected: protectedIds.map((id) => currentConfigs[id]?.title ?? id),
+              marginPct,
+            },
+            "Hysteresis: protected incumbents from score-margin churn",
+          );
+        }
+      }
 
       // ── Diff ─────────────────────────────────────────────────────
       // apiIds = every market the rewards API returned this scan, regardless of
@@ -466,14 +558,47 @@ export function createRewardScannerEngine({
         }
       }
 
-      const toRemove = [...currentIds].filter((id) => {
-        if (desiredIds.has(id)) return false;          // still desired — keep it
+      // Classify each removal so the emitted market:removed event carries
+      // an accurate reason (vs. the previous blanket "reward_ended"):
+      //   • SkippedMarket.reason — propagated when an active market landed
+      //                            in the skipped list (post-CLOB safety
+      //                            check failed: shield_unsatisfiable,
+      //                            thin_dump_book, zone_too_narrow, …).
+      //                            Symmetric to fast-scan's reason-passthrough.
+      //   • "reward_ended"       — market dropped off the rewards API entirely
+      //                            and survived its grace period
+      //   • "below_threshold"    — still in the API (as a valid config) but
+      //                            outranked by others
+      //   • "disabled"           — force-evicted by the cap-enforcement loop
+      //                            below to keep the active set within
+      //                            maxActiveMarkets despite grace-held actives
+      const skippedReasons = new Map<string, MarketRemovedReason>();
+      for (const sk of skipped) {
+        skippedReasons.set(sk.conditionId, sk.reason);
+      }
+      const removalReasons = new Map<MarketId, MarketRemovedReason>();
+      const toRemove: MarketId[] = [];
+      for (const id of currentIds) {
+        const mid = id as MarketId;
+        if (desiredIds.has(id)) continue;              // still desired — keep it
         if (!apiIds.has(id)) {
           // Absent from API — only remove once tolerance is reached
-          return (absentScanCounts.get(id) ?? 0) >= tolerance;
+          if ((absentScanCounts.get(id) ?? 0) >= tolerance) {
+            toRemove.push(mid);
+            removalReasons.set(mid, "reward_ended");
+          }
+        } else if (skippedReasons.has(id)) {
+          // Present in API but failed a post-CLOB safety/filter check this
+          // scan — propagate the real reason instead of labelling it as a
+          // routine rotation. Matches fast-scan semantics.
+          toRemove.push(mid);
+          removalReasons.set(mid, skippedReasons.get(id)!);
+        } else {
+          // Present in API as a valid config but outranked — routine rotation.
+          toRemove.push(mid);
+          removalReasons.set(mid, "below_threshold");
         }
-        return true; // present in API but outranked — remove immediately
-      }) as MarketId[];
+      }
 
       // Clean up counters for markets that are actually being removed
       for (const id of toRemove) {
@@ -482,7 +607,9 @@ export function createRewardScannerEngine({
 
       const toAdd = desired.filter((m) => !currentIds.has(m.marketId));
       const toUpdate = desired.filter(
-        (m) => currentIds.has(m.marketId) && hasParamsChanged(m, currentConfigs[m.marketId]),
+        (m) =>
+          currentIds.has(m.marketId) &&
+          hasParamsChanged(m, currentConfigs[m.marketId], deadbandPct),
       );
 
       // ── Cap enforcement ───────────────────────────────────────────
@@ -522,7 +649,30 @@ export function createRewardScannerEngine({
             "Reward scanner: force-evicting grace-period markets to stay within cap",
           );
           toRemove.push(...forceEvict);
-          for (const id of forceEvict) absentScanCounts.delete(id);
+          for (const id of forceEvict) {
+            absentScanCounts.delete(id);
+            removalReasons.set(id, "disabled");
+          }
+        }
+      }
+
+      // ── Exclude FILL_TRIPPED from toRemove ───────────────────────
+      // FILL_TRIPPED markets are handled by the dedicated onMarketFillTripped
+      // path: DB status already set to "FILL_TRIPPED", market:fill-tripped
+      // already emitted, WS drop already queued in pendingWsRemovals. Removing
+      // them here would mis-label their removal reason (as reward_ended /
+      // below_threshold / disabled), overwrite their FILL_TRIPPED DB status
+      // back to DISABLED, and emit a redundant market:removed that triggers a
+      // second cancelAllForMarket. Filter after grace-period enforcement so
+      // force-evicts can't sneak one back in.
+      {
+        const stateNow = store.getState();
+        for (let i = toRemove.length - 1; i >= 0; i--) {
+          const id = toRemove[i];
+          if (id !== undefined && stateNow.markets[id]?.phase === "FILL_TRIPPED") {
+            toRemove.splice(i, 1);
+            removalReasons.delete(id);
+          }
         }
       }
 
@@ -561,14 +711,73 @@ export function createRewardScannerEngine({
 
       const now = new Date();
 
+      // ── Hysteresis bookkeeping ──────────────────────────────────
+      // Record removedAt for removals (so removalCooldownMs blocks
+      // re-entry) and clear it for additions in case the market was
+      // previously cooling down and is now legitimately back in.
+      for (const cfg of toAdd) {
+        removedAt.delete(cfg.marketId);
+      }
+      for (const id of toRemove) {
+        removedAt.set(id, now.getTime());
+      }
+
       // ── Write debug candidates (always, even on no-change) ───────
       await writeScannerCandidates(
-        allConfigs, skipped, toAdd, toUpdate,
+        allConfigs, skipped, toAdd, toUpdate, toRemove,
         currentIds, currentConfigs, desiredIds, now, tolerance,
       );
 
       // ── Early exit if nothing changed ────────────────────────────
+      // Before early-exiting, flush any pendingWsRemovals queued by a
+      // prior fast-scan eviction. Without this, a fast-evict that lands
+      // on a "no other changes" slow scan would leave the bot WS-
+      // subscribed to evicted markets until a future scan finds real
+      // diffs (up to pollIntervalMs). The drain is a deferred side-
+      // effect of the fast scan, not a scan result, so we keep
+      // noChange=true to reflect the real rewards API diff.
+      //
+      // SAFETY: only drain IDs that are genuinely absent from
+      // state.marketConfigs. A fastScan that populated pendingWsRemovals
+      // but threw before emitting markets:refreshed would leave the
+      // market in state but queued for WS drop — dropping it would
+      // orphan a still-live market (order manager keeps quoting, but
+      // we'd miss fills). Skip those and they naturally clear on a
+      // later scan once state is consistent.
       if (toRemove.length === 0 && toAdd.length === 0 && toUpdate.length === 0) {
+        if (pendingWsRemovals.size > 0) {
+          const stateNow = store.getState();
+          const drained = [...pendingWsRemovals].filter((id) => {
+            const cfg = stateNow.marketConfigs[id];
+            const phase = stateNow.markets[id]?.phase;
+            // Drain if: config gone (truly evicted) OR phase is FILL_TRIPPED
+            // (dump is HTTP-resolved, no WS needed post-trip).
+            // Keep (don't drain) if: config still present AND phase is not
+            // FILL_TRIPPED — self-heals a fastScan partial failure that
+            // orphaned a still-live marketId into pendingWsRemovals.
+            return cfg === undefined || phase === "FILL_TRIPPED";
+          });
+          pendingWsRemovals.clear();
+          if (drained.length > 0) {
+            const WS_TIMEOUT_MS = 20_000;
+            await Promise.race([
+              wsAdapter.syncMarkets({ remove: drained }),
+              new Promise<void>((_, reject) =>
+                setTimeout(
+                  () => reject(new Error("syncMarkets (drain-only) timed out after 20 s")),
+                  WS_TIMEOUT_MS,
+                ),
+              ),
+            ]).catch((err: unknown) => {
+              // Restore on failure so the next slow scan retries.
+              for (const id of drained) pendingWsRemovals.add(id);
+              log.error(
+                { err, drained },
+                "Reward scanner: failed to drain pending WS removals — will retry",
+              );
+            });
+          }
+        }
         bus.emit("reward:scan-run", {
           configsReturned: allConfigs.length,
           liveSlotsBeforeRun: currentIds.size,
@@ -594,10 +803,8 @@ export function createRewardScannerEngine({
         await db.upsertMarketConfig(cfg, currentPhase, cfg.rewardScore);
       }
       for (const marketId of toRemove) {
-        // Skip FILL_TRIPPED markets — their DB status was already written to
-        // "FILL_TRIPPED" by onMarketFillTripped. Writing "DISABLED" here would
-        // overwrite that and make the market eligible for re-selection.
-        if (store.getState().markets[marketId]?.phase === "FILL_TRIPPED") continue;
+        // toRemove is pre-filtered to exclude FILL_TRIPPED markets, so every
+        // entry here is a routine eviction that should be disabled in the DB.
         await db.updateMarketConfigStatus(marketId, "DISABLED");
       }
 
@@ -618,48 +825,102 @@ export function createRewardScannerEngine({
       // ── Emit events ──────────────────────────────────────────────
 
       // market:removed → order manager cancels orders for each removed market.
-      // Skip FILL_TRIPPED markets: they are already handled by market:fill-tripped
-      // and their orders are being cancelled by onMarketFillTripped. Emitting
-      // market:removed for them would trigger a second cancelAllForMarket, which
-      // could cancel the dump FAK placed by executeDump.
+      // toRemove is pre-filtered to exclude FILL_TRIPPED markets (those go
+      // through market:fill-tripped instead).
       for (const marketId of toRemove) {
         const currentMarket = store.getState().markets[marketId];
-        if (currentMarket?.phase === "FILL_TRIPPED") continue;
+        const reason: MarketRemovedReason = removalReasons.get(marketId) ?? "reward_ended";
         // Emit phase-changed first so market_phase_log captures the transition.
         if (currentMarket !== undefined && currentMarket.phase !== "DISABLED") {
           bus.emit("market:phase-changed", {
             marketId,
             oldPhase: currentMarket.phase,
             newPhase: "DISABLED",
-            reason: "reward_ended",
+            reason,
             timestamp: now,
           });
         }
         bus.emit("market:removed", {
           marketId,
-          reason: "reward_ended",
+          reason,
           timestamp: now,
         });
       }
 
-      // Subscribe new markets on the user WS BEFORE emitting markets:refreshed.
-      // This guarantees the fill handler is already listening for fills by the
-      // time the order manager places orders for the new markets. Without this
-      // await, addMarkets ran fire-and-forget and there was a window where
-      // orders could be live but fills undetected.
+      // Sync user WS subscriptions in a single reconnect BEFORE emitting
+      // markets:refreshed. This guarantees the fill handler is already
+      // listening for fills on newly-added markets by the time the order
+      // manager places orders. Combining add + remove halves the reconnect
+      // window (one close/reopen instead of two) — important because every
+      // reconnect is a small gap in which fills on already-subscribed
+      // markets could be missed.
       //
-      // The 20 s timeout prevents a hung WS reconnect from holding isScanning
-      // = true indefinitely and blocking all future scan cycles.
-      if (toAdd.length > 0) {
-        const newIds = toAdd.map((m) => m.marketId);
-        const WS_SUBSCRIBE_TIMEOUT_MS = 20_000;
+      // `pendingWsRemovals` drains any IDs that fast-scan evicted without
+      // touching the WS, AND any FILL_TRIPPED markets queued by
+      // onMarketFillTripped. That lets a fast-evict → slow-refill or a
+      // fill-trip → slow-refill sequence share a single reconnect.
+      //
+      // The 20 s timeout prevents a hung WS reconnect from holding
+      // isScanning = true indefinitely.
+      const WS_TIMEOUT_MS = 20_000;
+      const addIds: MarketId[] = toAdd.map((m) => m.marketId as MarketId);
+      // Drain pending WS removals. Sources:
+      //   • fast-scan evictions (queued without touching WS so reconnects
+      //     fold into the next slow scan).
+      //   • onMarketFillTripped (FILL_TRIPPED markets no longer need their
+      //     WS subscription; dump resolves via HTTP POST response).
+      //
+      // Self-heal guard: if a marketId is queued but is still ACTIVE in
+      // state (fastScan threw between `pendingWsRemovals.add` and
+      // `markets:refreshed`), leave it subscribed. Dropping WS for a live
+      // market would orphan fills. A later scan cleans up once state is
+      // consistent.
+      const stateBeforeSync = store.getState();
+      const drainedFromPending = [...pendingWsRemovals].filter((id) => {
+        const cfg = stateBeforeSync.marketConfigs[id];
+        const phase = stateBeforeSync.markets[id]?.phase;
+        return cfg === undefined || phase === "FILL_TRIPPED";
+      });
+      pendingWsRemovals.clear();
+      // toRemove is pre-filtered to exclude FILL_TRIPPED markets — their WS
+      // drop is handled via drainedFromPending (queued by onMarketFillTripped).
+      const rawDropIds: MarketId[] = [...toRemove, ...drainedFromPending];
+      // Dedup drops (a fast-evicted market may also appear in toRemove
+      // if it was still in currentIds at the top of this scan).
+      const dropIds: MarketId[] = [...new Set(rawDropIds)];
+
+      if (addIds.length > 0 || dropIds.length > 0) {
         await Promise.race([
-          wsAdapter.addMarkets(newIds),
+          wsAdapter.syncMarkets({ add: addIds, remove: dropIds }),
           new Promise<void>((_, reject) =>
-            setTimeout(() => reject(new Error("addMarkets timed out after 20 s")), WS_SUBSCRIBE_TIMEOUT_MS),
+            setTimeout(
+              () => reject(new Error("syncMarkets timed out after 20 s")),
+              WS_TIMEOUT_MS,
+            ),
           ),
         ]).catch((err: unknown) => {
-          log.error({ err, newIds }, "Reward scanner: failed to update user WS subscriptions — proceeding anyway");
+          // On failure, re-queue ALL drops (fast-scan drains + slow-scan
+          // removals) to pendingWsRemovals so the next slow scan retries
+          // the unsubscribe. Without this, toRemove-derived drops would be
+          // permanently orphaned on the WS: markets:refreshed below drops
+          // them from state so future scans never rebuild them into
+          // toRemove, and the adapter's internal rollback keeps them in
+          // subscribedMarkets. The scanner would have no way to reissue
+          // the drop. Fill handler still ignores fills on removed markets,
+          // so the interim is safe — just wasteful bandwidth.
+          //
+          // Added IDs (addIds) on failure are a different story: those
+          // markets are about to go live (markets:refreshed fires next,
+          // order manager places orders), so we MUST reconnect to receive
+          // their fills. We surface the error by logging; operators should
+          // treat repeated failures as a WS outage. A future improvement
+          // could push addIds into a pendingWsAdds set for the next scan
+          // to retry.
+          for (const id of dropIds) pendingWsRemovals.add(id);
+          log.error(
+            { err, addIds, dropIds },
+            "Reward scanner: failed to sync user WS subscriptions — re-queued drops for retry",
+          );
         });
       }
 
@@ -707,6 +968,176 @@ export function createRewardScannerEngine({
     }
   }
 
+  // ─── Fast scan (30-sec book-only re-evaluate) ─────────────────────
+
+  /**
+   * Fast tick: refresh order books for the active set and re-evaluate
+   * against the cached metadata snapshots. Catches stuck-shield / thin
+   * dump / spread blowout conditions on a 30-sec cadence.
+   *
+   * Strictly an *eviction* path — never adds, never re-ranks. Eviction
+   * here is a SAFETY signal and bypasses score-margin / min-tenure
+   * hysteresis: those guards exist to suppress noisy rotation, not to
+   * keep an unsafe market active. Removed markets still enter the
+   * removal cooldown so they cannot be re-added by the next slow tick
+   * until conditions persist.
+   *
+   * Mutex semantics:
+   *   • If a slow scan is mid-flight, the fast tick is skipped — they
+   *     would race on the snapshot cache and the engine state store.
+   *   • Two fast ticks cannot overlap (isFastScanning).
+   *   • A freed slot from a fast eviction triggers a slow scan via the
+   *     normal market:phase-changed → onMarketPhaseChanged path, so a
+   *     replacement market can fill the gap promptly.
+   */
+  async function fastScan(): Promise<void> {
+    if (isScanning || isFastScanning) return;
+    isFastScanning = true;
+    // Set inside the try block when at least one market is evicted.
+    // Read after the finally clears isFastScanning, so we can fire a
+    // follow-up slow scan to refresh the candidates view and fill the
+    // freed slot. The phase-changed handler's scan() trigger fired
+    // synchronously during eviction emits is intentionally a no-op
+    // because isFastScanning was still true at that moment.
+    let didEvict = false;
+    try {
+      const state = store.getState();
+      const currentConfigs = state.marketConfigs;
+      // See slow-scan equivalent: FILL_TRIPPED markets are not live slots and
+      // must not flow into refreshActiveSnapshots, toRemove, or bookkeeping.
+      const currentIds = new Set(
+        Object.keys(currentConfigs).filter(
+          (id) => state.markets[id]?.phase !== "FILL_TRIPPED",
+        ),
+      );
+      if (currentIds.size === 0) return;
+
+      const { skipped: evictions } = await rewardsAdapter.refreshActiveSnapshots(currentIds);
+      if (evictions.length === 0) return;
+
+      const now = new Date();
+      const toRemove: MarketId[] = [];
+      for (const sk of evictions) {
+        // Sanity: only evict markets actually currently active. The
+        // adapter is keyed by the same id set we passed in, but defending
+        // against a future bug where it leaks a non-active id.
+        if (!currentIds.has(sk.conditionId)) continue;
+        toRemove.push(sk.conditionId as MarketId);
+      }
+      // ── Exclude FILL_TRIPPED from toRemove ───────────────────────
+      // FILL_TRIPPED markets are managed by their own dedicated path
+      // (fill-handler-engine). Never double-evict them here.
+      {
+        const stateNow = store.getState();
+        for (let i = toRemove.length - 1; i >= 0; i--) {
+          const id = toRemove[i];
+          if (id !== undefined && stateNow.markets[id]?.phase === "FILL_TRIPPED") {
+            toRemove.splice(i, 1);
+          }
+        }
+      }
+      if (toRemove.length === 0) return;
+      didEvict = true;
+
+      // Bookkeeping — same as slow path so cooldown stays consistent
+      // across both ticks.
+      const nowMs = now.getTime();
+      for (const id of toRemove) {
+        removedAt.set(id, nowMs);
+        absentScanCounts.delete(id);
+      }
+
+      // DB writes — mirror slow scan removal path.
+      for (const marketId of toRemove) {
+        await db.updateMarketConfigStatus(marketId, "DISABLED");
+      }
+
+      // WS unsubscribe.
+      //
+      // We DEFER the actual close/reopen to the follow-up slow scan
+      // (triggered below via `void scan()` when `didEvict` is true).
+      // The slow scan drains `pendingWsRemovals` and folds them into its
+      // single syncMarkets reconnect, so a fast-evict → slow-refill
+      // sequence shares one reconnect window instead of paying two.
+      //
+      // Interim safety: the bot remains subscribed to the evicted IDs
+      // until the slow scan's syncMarkets runs (order of seconds). That
+      // is harmless — the fill handler already ignores fills on markets
+      // that aren't in marketConfigs, and marketConfigs was updated
+      // below via markets:refreshed.
+      for (const id of toRemove) {
+        pendingWsRemovals.add(id);
+      }
+
+      // Build the reduced marketConfigs map.
+      const toRemoveSet = new Set<string>(toRemove);
+      const newMarketConfigs: Record<string, LpMarketConfig> = {};
+      for (const [id, cfg] of Object.entries(currentConfigs)) {
+        if (!toRemoveSet.has(id)) newMarketConfigs[id] = cfg;
+      }
+
+      // Per-eviction events. FILL_TRIPPED markets were filtered out of
+      // toRemove above so we never double-emit cancels for them.
+      // Pass the actual SkippedMarket.reason through so dashboards can
+      // distinguish a routine slow-scan rotation ("reward_ended") from a
+      // forced safety eviction ("shield_unsatisfiable", "thin_dump_book", …).
+      for (const sk of evictions) {
+        const marketId = sk.conditionId as MarketId;
+        if (!toRemoveSet.has(marketId)) continue;
+        const currentMarket = store.getState().markets[marketId];
+        if (currentMarket !== undefined && currentMarket.phase !== "DISABLED") {
+          bus.emit("market:phase-changed", {
+            marketId,
+            oldPhase: currentMarket.phase,
+            newPhase: "DISABLED",
+            reason: sk.reason,
+            timestamp: now,
+          });
+        }
+        bus.emit("market:removed", {
+          marketId,
+          reason: sk.reason,
+          timestamp: now,
+        });
+      }
+
+      bus.emit("markets:refreshed", { markets: newMarketConfigs, timestamp: now });
+
+      // The dashboard's scanner_candidates view will refresh as part of
+      // the follow-up slow scan triggered after this fast tick releases
+      // the mutex (see the post-finally `void scan()` below). Writing a
+      // candidates snapshot here from fast-scan data alone would be a
+      // regression — it'd lose the broader `not_selected` / skipped
+      // landscape that only the slow scan has visibility into.
+
+      log.info(
+        {
+          evicted: evictions.map((sk) => ({
+            title: sk.title,
+            reason: sk.reason,
+          })),
+          remainingActive: Object.keys(newMarketConfigs).length,
+        },
+        "Fast scan: evicted active markets that became unsafe",
+      );
+    } catch (err: unknown) {
+      log.error({ error: err }, "Fast scan: failed");
+    } finally {
+      isFastScanning = false;
+    }
+
+    // Trigger an immediate slow scan if we evicted anything. The
+    // phase-changed handler's `void scan()` fired synchronously inside
+    // the eviction loop above and was correctly skipped (isFastScanning
+    // was still true), so this is the canonical post-eviction trigger:
+    //   • refreshes the scanner_candidates dashboard view
+    //   • lets a replacement market fill the freed slot promptly
+    //     instead of waiting up to pollIntervalMs
+    if (didEvict) {
+      void scan();
+    }
+  }
+
   // ─── Phase Change Handler ─────────────────────────────────────────
 
   function onMarketPhaseChanged(event: MarketPhaseChangedEvent): void {
@@ -741,10 +1172,23 @@ export function createRewardScannerEngine({
       );
     });
 
+    // Queue the FILL_TRIPPED market for WS unsubscribe. The dump outcome is
+    // resolved via HTTP POST response (not WS trades), and subsequent partial
+    // fills from the same sweep arrive synchronously in the same WS event —
+    // so once this reducer runs, the WS subscription is no longer needed.
+    //
+    // The drain happens inside the next scan's syncMarkets reconnect, folded
+    // together with the replacement market's add: one close+reopen covers
+    // both the free-slot-fill and the tripped-market-drop.
+    pendingWsRemovals.add(event.marketId);
+
     // The slot is now permanently free — trigger an immediate scan to fill it
     // rather than waiting up to pollIntervalMs. The scan will never re-select
     // this market (filtered by trippedIds + reduceMarketsRefreshed guard).
-    log.info({ marketId: event.marketId }, "Market fill-tripped — slot freed, triggering immediate scan");
+    log.info(
+      { marketId: event.marketId },
+      "Market fill-tripped — slot freed, WS drain queued, triggering immediate scan",
+    );
     void scan();
   }
 
@@ -764,11 +1208,13 @@ export function createRewardScannerEngine({
       pollTimer = setInterval(() => {
         void scan();
       }, config.rewardScanner.pollIntervalMs);
-
-      // Stuck-market watchdog: check every 10 s for ACTIVE markets with 0 orders.
-      stuckCheckTimer = setInterval(() => {
-        checkStuckMarkets();
-      }, 10_000);
+      const fastIntervalMs = config.rewardScanner.fastScanIntervalMs ?? 0;
+      if (fastIntervalMs > 0) {
+        fastTimer = setInterval(() => {
+          void fastScan();
+        }, fastIntervalMs);
+        log.info({ fastIntervalMs }, "Fast scan tick enabled");
+      }
     },
 
     async stop(): Promise<void> {
@@ -778,12 +1224,10 @@ export function createRewardScannerEngine({
         clearInterval(pollTimer);
         pollTimer = null;
       }
-      if (stuckCheckTimer !== null) {
-        clearInterval(stuckCheckTimer);
-        stuckCheckTimer = null;
+      if (fastTimer !== null) {
+        clearInterval(fastTimer);
+        fastTimer = null;
       }
-      zeroOrderSince.clear();
-      forceEvictMarkets.clear();
       log.info({}, "Reward scanner engine stopped");
     },
   };

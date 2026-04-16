@@ -118,3 +118,100 @@ export function isMakerFeeAcceptable(
   if (maxBps === undefined) return true;
   return makerFeeRate <= maxBps;
 }
+
+// ── Hysteresis predicates (scan-time anti-churn guards) ──────────────────────
+// Used by the scanner engine to avoid rotating actives on noisy score changes.
+// Each predicate is a tiny pure decision; the engine composes them around its
+// own record-keeping (removal timestamps, activation timestamps).
+
+/**
+ * Returns true when `challengerScore` beats `incumbentScore` by at least
+ * `marginPct` percent of the incumbent's score.
+ *
+ * Threshold: challenger must exceed `incumbent × (1 + marginPct/100)`.
+ * Boundary cases:
+ *   • Non-positive incumbent (≤0) → any strictly greater challenger evicts.
+ *     A non-positive incumbent is never worth defending with a margin.
+ *   • `marginPct = 0` → degenerates to strict `>` (no hysteresis).
+ *   • Non-finite inputs → returns false (conservative — never evict on NaN).
+ */
+export function canEvictByScore(
+  incumbentScore: number,
+  challengerScore: number,
+  marginPct: number,
+): boolean {
+  if (!Number.isFinite(incumbentScore) || !Number.isFinite(challengerScore)) return false;
+  if (!Number.isFinite(marginPct) || marginPct < 0) return false;
+  if (incumbentScore <= 0) return challengerScore > incumbentScore;
+  return challengerScore > incumbentScore * (1 + marginPct / 100);
+}
+
+/**
+ * Returns true when a market is still inside its post-removal cooldown
+ * window and must not be re-added yet.
+ *
+ * Boundary cases:
+ *   • `removedAt === undefined` → never removed (or engine restarted) → false.
+ *   • `cooldownMs <= 0` → no cooldown configured → false.
+ *   • `now - removedAt < cooldownMs` → still cooling down → true.
+ *   • `now - removedAt >= cooldownMs` → cooldown expired → false.
+ *
+ * `now` defaults to `Date.now()` and can be injected for deterministic tests.
+ */
+export function isInRemovalCooldown(
+  removedAt: number | undefined,
+  cooldownMs: number,
+  now: number = Date.now(),
+): boolean {
+  if (removedAt === undefined) return false;
+  if (!Number.isFinite(cooldownMs) || cooldownMs <= 0) return false;
+  return now - removedAt < cooldownMs;
+}
+
+/**
+ * Per-field reward parameters compared by the update-deadband predicate.
+ */
+export type RewardParams = Readonly<{
+  ratePerDay: number;
+  competitiveness: number;
+  rewardsMaxSpread: number;
+}>;
+
+/**
+ * Returns true when any of the tracked reward params changed by more than
+ * `deadbandPct` percent relative to its current value. Used to suppress
+ * `toUpdate` noise — tiny API ticks (e.g. a 0.1% competitiveness wiggle)
+ * shouldn't cascade into order-manager re-quotes.
+ *
+ * A field comparison uses `|proposed - current| / max(|current|, epsilon)`
+ * where epsilon prevents divide-by-zero when the current value is zero.
+ * When current is exactly 0 and proposed is non-zero, the field is treated
+ * as changed (any departure from zero is meaningful).
+ *
+ * Boundary cases:
+ *   • `deadbandPct <= 0` → any inequality counts as changed (no deadband).
+ *   • Non-finite `deadbandPct` → treated as 0 (no deadband).
+ *   • Non-finite field values → treated as changed (conservative).
+ */
+export function hasParamsChangedBeyondDeadband(
+  current: RewardParams,
+  proposed: RewardParams,
+  deadbandPct: number,
+): boolean {
+  const band = Number.isFinite(deadbandPct) && deadbandPct > 0 ? deadbandPct : 0;
+  const fields: ReadonlyArray<keyof RewardParams> = [
+    "ratePerDay",
+    "competitiveness",
+    "rewardsMaxSpread",
+  ];
+  for (const f of fields) {
+    const c = current[f];
+    const p = proposed[f];
+    if (!Number.isFinite(c) || !Number.isFinite(p)) return true;
+    if (c === p) continue;
+    if (c === 0) return true; // any departure from zero is meaningful
+    const pctChange = (Math.abs(p - c) / Math.abs(c)) * 100;
+    if (pctChange > band) return true;
+  }
+  return false;
+}

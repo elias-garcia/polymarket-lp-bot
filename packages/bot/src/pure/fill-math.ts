@@ -74,8 +74,10 @@ export function computeFillCost(
  * Compute the total USDC cost of the fill + dump round-trip.
  *
  * This is the dollar loss (or gain, if negative) incurred by getting filled at
- * `fillPrice` and immediately unwinding at `dumpPrice`.  It is the value
- * subtracted from `realizedPnl` on `lp:dump-completed`.
+ * `fillPrice` and immediately unwinding at `dumpPrice`. Emitted on
+ * `lp:dump-completed` for event logging and notifier output (no longer
+ * tracked as running P&L — the LP bot is BUY-only and fill-trips the market
+ * on every fill, so per-fill spread cost is a one-shot report).
  *
  * Formula: |fillPrice − dumpPrice| × size
  *
