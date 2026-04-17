@@ -83,10 +83,11 @@ async function main(): Promise<void> {
     log: log.child("dry-run-clob"),
   });
 
-  // 3. Reconcile state from DB + CLOB
-  // (No virtual token-balance seeding — the LP bot is BUY-only and dumps
-  // acquired YES immediately via FAK, so no inventory persists across runs.)
-  const { state: reconciledState } = await reconcile({
+  // 3. Reconcile state from DB + CLOB (side effects only — caps excess markets in DB)
+  // Market state is intentionally discarded: same reasoning as live mode — the
+  // reward scanner's first scan populates markets with fresh configs so paper
+  // trading sessions always start from a clean, consistent state.
+  await reconcile({
     clob: dryRunClob,
     db,
     log: log.child("reconciler"),
@@ -96,8 +97,8 @@ async function main(): Promise<void> {
   // 5. Event logger (writes to DB)
   const eventLogger = createEventLogger({ db, bus, log: log.child("event-logger") });
 
-  // 6. Wire state store
-  const store = createStateStore(bus, config, reconciledState);
+  // 6. Wire state store — empty markets; scanner populates on first scan
+  const store = createStateStore(bus, config, { markets: {}, marketConfigs: {}, openPositions: {} });
 
   // 6b. Event notifier (Telegram, optional)
   const notifier = createNotifierFromEnv(log.child("notifier"));
@@ -216,20 +217,6 @@ async function main(): Promise<void> {
   // All engines are listening — run onReady hooks (e.g. spread startup sweep)
   for (const engine of engines) {
     engine.onReady?.();
-  }
-
-  // Subscribe user WS to receive fill events (used by fill simulator).
-  // Exclude FILL_TRIPPED markets — tripped is session-only so this is
-  // defensive, but keeps behavior consistent with other subscribers.
-  const startState = store.getState();
-  const tokenIds = Object.entries(startState.marketConfigs)
-    .filter(([id]) => startState.markets[id]?.phase !== "FILL_TRIPPED")
-    .flatMap(([, m]) => [m.yesTokenId, m.noTokenId]);
-  if (tokenIds.length > 0) {
-    await userWs.connect(
-      { credentials: realClob.credentials, markets: tokenIds },
-      (_msg) => {/* fills come from simulator, not WS in dry-run */},
-    );
   }
 
   log.info({}, "LP Paper trading bot is running — watching live reward markets");
