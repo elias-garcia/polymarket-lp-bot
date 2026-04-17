@@ -103,6 +103,10 @@ export const createManagedConnection = (
         { channel: opts.label, attempts: reconnectAttempt },
         "Max reconnect attempts reached — triggering graceful shutdown.",
       );
+      // Set isCloseIntentional so any pending doConnect().catch() callbacks
+      // that call scheduleReconnect() again bail out immediately, preventing
+      // the uncaughtException from firing multiple times.
+      isCloseIntentional = true;
       // Throw via nextTick so the process uncaughtException handler fires,
       // triggering the graceful shutdown path (cancel all orders, stop engines).
       // A bot that can't receive fill events must not keep running silently.

@@ -73,38 +73,83 @@ async function main(): Promise<void> {
     log.info({ signal }, "Shutting down...");
 
     // Force-exit watchdog: if shutdown hangs for any reason (stuck fetch,
-    // engine deadlock, pino flush blocking), kill the process after 15s
+    // engine deadlock, pino flush blocking), kill the process after 45s
     // with a non-zero code so the operator knows something went wrong.
+    // 45s allows up to 3 cancel attempts (each up to 8s) + 2 retry delays
+    // (3s each) + engine/DB teardown headroom.
     // unref() so the timer itself doesn't keep the event loop alive.
     const forceExitTimer = setTimeout(() => {
       process.exit(1);
-    }, 15_000);
+    }, 45_000);
     forceExitTimer.unref();
 
-    // Cancel orders FIRST, with a hard timeout. This is the single most
-    // important shutdown step — everything else is best-effort.
+    // Cancel orders FIRST — this is the most critical shutdown step.
+    // When the bot loses its WS connection and shuts down, the network may
+    // be degraded. Retry up to 3 times with a short delay so transient
+    // outages don't leave live orders unattended on the book.
+    const MAX_CANCEL_ATTEMPTS = 3;
+    const CANCEL_TIMEOUT_MS  = 8_000;
+    const CANCEL_RETRY_DELAY_MS = 3_000;
+    let cancelledSuccessfully = false;
+
     if (clobAdapterRef !== undefined) {
-      try {
-        const result = await Promise.race([
-          clobAdapterRef.cancelAll(),
-          new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error("cancelAll timed out after 8s")), 8_000),
-          ),
-        ]);
-        if (result.failed.length === 0) {
-          log.info({}, "All open orders cancelled");
-        } else {
-          log.warn({ failed: result.failed }, `${result.failed.length.toString()} order(s) failed to cancel`);
+      for (let attempt = 1; attempt <= MAX_CANCEL_ATTEMPTS; attempt++) {
+        try {
+          const result = await Promise.race([
+            clobAdapterRef.cancelAll(),
+            new Promise<never>((_, reject) =>
+              setTimeout(
+                () => reject(new Error(`cancelAll timed out after ${(CANCEL_TIMEOUT_MS / 1000).toString()}s`)),
+                CANCEL_TIMEOUT_MS,
+              ),
+            ),
+          ]);
+          if (result.failed.length === 0) {
+            log.info({ attempt }, "All open orders cancelled");
+          } else {
+            log.warn(
+              { failed: result.failed, attempt },
+              `${result.failed.length.toString()} order(s) failed to cancel`,
+            );
+          }
+          cancelledSuccessfully = true;
+          break;
+        } catch (err: unknown) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (attempt < MAX_CANCEL_ATTEMPTS) {
+            log.warn(
+              { err: msg, attempt, nextAttemptInMs: CANCEL_RETRY_DELAY_MS },
+              "Cancel orders failed — will retry",
+            );
+            await new Promise<void>((resolve) => setTimeout(resolve, CANCEL_RETRY_DELAY_MS));
+          } else {
+            log.error(
+              { err: msg, attempt },
+              "Failed to cancel orders after all attempts — MANUAL CANCELLATION REQUIRED",
+            );
+          }
         }
-      } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        log.error({ err: msg }, "Failed to cancel orders");
       }
     }
 
-    // Notify Telegram after the critical cancel step — no point bailing if
-    // the notifier is slow or unreachable.
+    // Telegram notification — different messages depending on whether cancel
+    // succeeded. If cancel failed entirely, fire a critical alert first.
     if (notifierRef !== undefined) {
+      if (!cancelledSuccessfully && clobAdapterRef !== undefined) {
+        // Critical: orders still live on the book. Attempt this even if the
+        // network is still down — it may have recovered by now.
+        try {
+          await Promise.race([
+            notifierRef.notify(
+              `🚨 <b>CRITICAL — Polymarket LP bot stopped but orders could NOT be cancelled.</b>\n` +
+              `Open orders are still resting on the book. <b>Manual cancellation required!</b>`,
+            ),
+            new Promise<void>((resolve) => setTimeout(resolve, 5_000)),
+          ]);
+        } catch {
+          // If the notifier also fails the network is truly gone — nothing more we can do.
+        }
+      }
       try {
         await Promise.race([
           notifierRef.notify(`🛑 <b>Polymarket LP bot</b> stopped`),

@@ -770,7 +770,7 @@ export async function createHttpClobAdapter({
         };
       },
       (error, batch) => {
-        log.error({ error, batchSize: batch.length }, "Cancel orders batch failed");
+        log.error({ err: error, batchSize: batch.length }, "Cancel orders batch failed");
         return { cancelled: [], failed: [...batch] };
       },
     );
@@ -825,7 +825,7 @@ export async function createHttpClobAdapter({
       }
       return { cancelled: alreadyGone, failed: trueFailures };
     } catch (error: unknown) {
-      log.error({ error, marketId, tokenId }, "Cancel market orders failed");
+      log.error({ err: error, marketId, tokenId }, "Cancel market orders failed");
       return { cancelled: [], failed: [] };
     }
   }
@@ -1000,7 +1000,7 @@ export async function createHttpClobAdapter({
         cursor = page.data.next_cursor === END_CURSOR ? undefined : page.data.next_cursor;
       } while (cursor !== undefined);
     } catch (err: unknown) {
-      log.error({ error: err, date }, "fetchUserEarnings: request failed");
+      log.error({ err, date }, "fetchUserEarnings: request failed");
     }
 
     return allEarnings;

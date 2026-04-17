@@ -339,7 +339,7 @@ export function createDataFeedEngine({
 
       log.info({}, "WebSocket connected and subscribed");
     } catch (error: unknown) {
-      log.error({ error }, "WebSocket connect failed");
+      log.error({ err: error }, "WebSocket connect failed");
     }
   }
 

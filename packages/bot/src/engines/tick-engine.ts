@@ -132,7 +132,7 @@ export function createTickEngine({
 
       tickCount++;
     } catch (error: unknown) {
-      log.error({ error }, "Tick loop error");
+      log.error({ err: error }, "Tick loop error");
     }
   }
 
