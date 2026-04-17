@@ -52,13 +52,14 @@ function createDb(databaseUrl: string) {
 
 type DbHandle = ReturnType<typeof createDb>;
 
-async function readPendingCommand(
+async function readControlRow(
   db: DbHandle["db"],
-): Promise<{ pendingCommand: string | null; activeConfigId: number | null }> {
+): Promise<{ pendingCommand: string | null; activeConfigId: number | null; status: string | null }> {
   const rows = await db
     .select({
       pendingCommand: schema.botControl.pendingCommand,
       activeConfigId: schema.botControl.activeConfigId,
+      status: schema.botControl.status,
     })
     .from(schema.botControl)
     .where(eq(schema.botControl.id, "singleton"))
@@ -67,6 +68,7 @@ async function readPendingCommand(
   return {
     pendingCommand: row?.pendingCommand ?? null,
     activeConfigId: row?.activeConfigId ?? null,
+    status: row?.status ?? null,
   };
 }
 
@@ -202,18 +204,31 @@ async function main(): Promise<void> {
   process.on("SIGTERM", () => void shutdownSupervisor("SIGTERM"));
   process.on("SIGINT", () => void shutdownSupervisor("SIGINT"));
 
-  // ── Start the bot initially ──────────────────────────────────────
-  const configId = await getLatestConfigId(db);
-  child = spawnBot();
-  await setStatus(db, {
-    status: "running",
-    activeConfigId: configId,
-    lastStartedAt: new Date(),
-    crashReason: null,
-    pendingCommand: null,
-  });
+  // ── Start the bot initially — honour persisted pause state ─────
+  // If the supervisor process was killed while the bot was paused (e.g. a
+  // Railway redeploy, OS reboot, or OOM kill), the DB still holds
+  // status="paused". Re-spawning unconditionally would silently override that,
+  // defeating the pause. We read the current status first and only start if it
+  // was running/crashed/stopped — not if it was explicitly paused.
+  const controlRow = await readControlRow(db);
+  const wasPaused = controlRow.status === "paused";
 
-  attachCrashHandler(child);
+  if (wasPaused) {
+    console.log("[supervisor] Bot was paused before supervisor exited — staying paused. Send 'resume' to start.");
+    // Leave status as "paused" and pendingCommand unchanged; the poll loop
+    // will start the bot when it sees a "resume" command.
+  } else {
+    const configId = await getLatestConfigId(db);
+    child = spawnBot();
+    await setStatus(db, {
+      status: "running",
+      activeConfigId: configId,
+      lastStartedAt: new Date(),
+      crashReason: null,
+      pendingCommand: null,
+    });
+    attachCrashHandler(child);
+  }
 
   // ── Poll loop ────────────────────────────────────────────────────
   console.log(`[supervisor] Poll interval: ${POLL_INTERVAL_MS}ms`);
@@ -222,7 +237,7 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
 
     try {
-      const { pendingCommand } = await readPendingCommand(db);
+      const { pendingCommand } = await readControlRow(db);
 
       if (pendingCommand === "pause") {
         console.log("[supervisor] Command: pause — stopping bot");

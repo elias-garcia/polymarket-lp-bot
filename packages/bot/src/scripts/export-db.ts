@@ -51,43 +51,52 @@ const sql_client = postgres(DATABASE_URL);
 // Ordered from most useful for analysis to least.
 
 const tables = [
-  // ── State snapshots ──────────────────────────────────────────
+  // ── Bot config / control ──────────────────────────────────────
+  { name: "bot_config", orderBy: "id" },
+  { name: "bot_control", orderBy: "id" },
+
+  // ── State snapshots ───────────────────────────────────────────
   { name: "market_configs", orderBy: "market_id" },
   { name: "market_runtime_state", orderBy: "market_id" },
 
-  // ── Market lifecycle ─────────────────────────────────────────
+  // ── Market lifecycle ──────────────────────────────────────────
   { name: "market_phase_log", orderBy: "id" },
   { name: "market_removed_events", orderBy: "id" },
 
-  // ── Reward scanner ───────────────────────────────────────────
+  // ── Reward scanner ────────────────────────────────────────────
   { name: "scanner_run_events", orderBy: "id" },
   { name: "scanner_candidates", orderBy: "id" },
   { name: "reward_earnings", orderBy: "id" },
   { name: "reward_earnings_fetched_events", orderBy: "id" },
 
-  // ── LP quoting ───────────────────────────────────────────────
+  // ── LP quoting & position management ─────────────────────────
   { name: "lp_spread_events", orderBy: "id" },
-  { name: "lp_dump_requested_events", orderBy: "id" },
   { name: "lp_dump_completed_events", orderBy: "id" },
+  { name: "position_opened_events", orderBy: "id" },
+  { name: "position_dumped_events", orderBy: "id" },
 
-  // ── Core trading events ──────────────────────────────────────
+  // ── Core trading events ───────────────────────────────────────
   { name: "fill_events", orderBy: "id" },
   { name: "order_placed_events", orderBy: "id" },
   { name: "order_cancelled_events", orderBy: "id" },
 
-  // ── Risk / circuit breaker ───────────────────────────────────
+  // ── Risk / circuit breaker ────────────────────────────────────
   { name: "circuit_tripped_events", orderBy: "id" },
   { name: "circuit_reset_events", orderBy: "id" },
 
-  // ── Market data ──────────────────────────────────────────────
+  // ── Schedule / timing ─────────────────────────────────────────
+  { name: "schedule_event_started_events", orderBy: "id" },
+  { name: "schedule_pre_game_exit_events", orderBy: "id" },
+
+  // ── Market data ───────────────────────────────────────────────
   { name: "midpoint_events", orderBy: "id" },
 
-  // ── Daily tracking ───────────────────────────────────────────
-  { name: "daily_resets", orderBy: "id" },
-
-  // ── Tick events (can be large — included for completeness) ───
+  // ── Tick events (can be large — included for completeness) ────
   { name: "tick_spread_events", orderBy: "id" },
   { name: "tick_risk_events", orderBy: "id" },
+
+  // NOTE: wallet_credentials is intentionally excluded — it contains
+  // raw API keys and credentials that must never be exported to a file.
 ] as const;
 
 // ─── Export ──────────────────────────────────────────────────────
@@ -118,20 +127,26 @@ async function main(): Promise<void> {
   const lpSpreads = result["lp_spread_events"] ?? [];
   const midpoints = result["midpoint_events"] ?? [];
   const scannerRuns = result["scanner_run_events"] ?? [];
-  const dumps = result["lp_dump_completed_events"] ?? [];
+  const positionsOpened = result["position_opened_events"] ?? [];
+  const positionsDumped = result["position_dumped_events"] ?? [];
   const phaseChanges = result["market_phase_log"] ?? [];
   const rewardFetches = result["reward_earnings_fetched_events"] ?? [];
+  const scheduleStarts = result["schedule_event_started_events"] ?? [];
+  const preGameExits = result["schedule_pre_game_exit_events"] ?? [];
   console.log("\n── Summary ──");
   console.log(`  Midpoint updates:     ${String(midpoints.length)}`);
   console.log(`  LP spreads calc'd:    ${String(lpSpreads.length)}`);
   console.log(`  Orders placed:        ${String(placed.length)}`);
   console.log(`  Orders filled:        ${String(fills.length)}`);
   console.log(`  Orders cancelled:     ${String(cancelled.length)}`);
-  console.log(`  Inventory dumps:      ${String(dumps.length)}`);
+  console.log(`  Positions opened:     ${String(positionsOpened.length)}`);
+  console.log(`  Positions dumped:     ${String(positionsDumped.length)}`);
   console.log(`  Circuit trips:        ${String(circuits.length)}`);
   console.log(`  Scanner runs:         ${String(scannerRuns.length)}`);
   console.log(`  Phase transitions:    ${String(phaseChanges.length)}`);
   console.log(`  Reward fetches:       ${String(rewardFetches.length)}`);
+  console.log(`  Schedule starts:      ${String(scheduleStarts.length)}`);
+  console.log(`  Pre-game exits:       ${String(preGameExits.length)}`);
 
   // ── Write JSON ───────────────────────────────────────────────
 
