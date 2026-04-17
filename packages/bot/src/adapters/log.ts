@@ -34,14 +34,15 @@ export const createLogAdapter = ({ level, nodeEnv }: LogAdapterDeps): LogAdapter
     //
     // Useful jq queries:
     //   jq 'select(.scope == "order-manager")' logs.ndjson
-    //   jq 'select(.level >= 40)' logs.ndjson   # warn+
+    //   jq 'select(.level == "warn" or .level == "error" or .level == "fatal")' logs.ndjson
+    //   jq 'select(.time >= "2025-04-17T10:00:00Z")' logs.ndjson
     const targets: TransportTargetOptions[] = [
       { target: "pino/file", level, options: { destination: 1 } },
       { target: "pino/file", level, options: { destination: LOG_FILE, append: false } },
     ];
-    return wrapPino(pino({ level, transport: { targets } }));
+    return wrapPino(pino({ level, timestamp: pino.stdTimeFunctions.isoTime, base: { pid: process.pid }, formatters: { level: (label) => ({ level: label }) }, transport: { targets } }));
   }
 
   // Prod: stdout only.
-  return wrapPino(pino({ level, transport: { target: "pino/file", options: { destination: 1 } } }));
+  return wrapPino(pino({ level, timestamp: pino.stdTimeFunctions.isoTime, base: { pid: process.pid }, formatters: { level: (label) => ({ level: label }) }, transport: { target: "pino/file", options: { destination: 1 } } }));
 };
