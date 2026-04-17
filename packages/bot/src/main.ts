@@ -12,7 +12,7 @@
 import { env } from "./env";
 
 if (env.TRADING_MODE === "paper") {
-  await import("./dry-run/index");
+  require("./dry-run/index");
 } else {
-  await import("./index");
+  require("./index");
 }

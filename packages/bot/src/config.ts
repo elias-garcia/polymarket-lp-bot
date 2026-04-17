@@ -40,7 +40,7 @@ export const config: Config = {
     pollIntervalMs: 5 * 60 * 1_000, // 5 min — full refresh
     fastScanIntervalMs: 30_000,     // 30 s — book-only re-evaluate of active set
     minRatePerDay: 50,              // skip micro-reward markets
-    maxActiveMarkets: 10,
+    maxActiveMarkets: 15,
 
     // Category filter: one API call is made per slug (results are rate-sorted
     // per slug — combining them in a single request breaks the sort order).

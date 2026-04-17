@@ -2,15 +2,14 @@
   "name": "@polymarket/bot",
   "version": "0.1.0",
   "description": "Polymarket LP bot — liquidity rewards farming with fixed-ratio spread",
-  "type": "module",
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
-    "build": "tsup",
-    "prestart": "npm run db:migrate",
-    "start": "npm run build && exec node dist/main.js",
-    "dev": "exec tsx src/main.ts",
+    "build": "tsc -p tsconfig.build.json",
+    "prebuild": "rm -rf dist",
+    "prestart": "npm run build && npm run db:migrate",
+    "start": "node dist/main.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -21,7 +20,7 @@
     "format:check": "prettier --check .",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
-    "export-db": "tsx src/scripts/export-db.ts"
+    "db:export": "node dist/scripts/export-db.js"
   },
   "dependencies": {
     "dotenv": "^16.4.0",
@@ -30,24 +29,9 @@
     "eventemitter3": "^5.0.1",
     "pino": "^9.6.0",
     "postgres": "^3.4.5",
-    "tsx": "^4.19.0",
     "viem": "^2.46.3",
     "ws": "^8.19.0",
     "zod": "^3.24.0"
-  },
-  "tsup": {
-    "entry": ["src/main.ts"],
-    "format": ["esm"],
-    "target": "node24",
-    "outDir": "dist",
-    "minify": false,
-    "sourcemap": true,
-    "clean": true,
-    "bundle": true,
-    "external": ["postgres", "ws", "pino", "drizzle-orm", "drizzle-kit", "dotenv"],
-    "banner": {
-      "js": "import \"dotenv/config\";"
-    }
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
@@ -55,7 +39,6 @@
     "eslint": "^9.0.0",
     "jiti": "^2.4.0",
     "prettier": "^3.4.0",
-    "tsup": "^8.5.1",
     "typescript": "^5.7.0",
     "typescript-eslint": "^8.0.0",
     "vitest": "^3.0.0"

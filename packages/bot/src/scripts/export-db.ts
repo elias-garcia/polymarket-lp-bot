@@ -1,9 +1,9 @@
 /**
  * export-db.ts — Export all event data from Postgres to a single JSON file.
  *
- * Usage:
- *   npx tsx src/scripts/export-db.ts --db-url <url>
- *   npx tsx src/scripts/export-db.ts --db-url <url> --out out.json
+ * Usage (after npm run build):
+ *   node dist/scripts/export-db.js --db-url <url>
+ *   node dist/scripts/export-db.js --db-url <url> --out out.json
  */
 
 import { writeFileSync } from "node:fs";
@@ -19,7 +19,7 @@ function getArg(name: string): string | undefined {
 }
 
 const outPath = resolve(
-  import.meta.dirname,
+  __dirname,
   "..",
   "..",
   getArg("--out") ?? "db-export.json",

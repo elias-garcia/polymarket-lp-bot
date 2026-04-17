@@ -1,5 +1,4 @@
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import pino from "pino";
 import type { TransportTargetOptions } from "pino";
 import type { LogAdapter, LogContext } from "../domain/log";
@@ -7,16 +6,8 @@ import type { LogLevel, NodeEnv } from "../domain/env";
 
 // Absolute path to logs.ndjson — always in packages/bot/ regardless of the
 // working directory the process was started from.
-//
-// import.meta.url points to different directories depending on how the bot runs:
-//   tsx (dev):     packages/bot/src/adapters/log.ts  → need ../..
-//   node (built):  packages/bot/dist/main.js          → need ..
-// Detect which case we're in by checking the containing directory name.
-const _fileDir = path.dirname(fileURLToPath(import.meta.url));
-const _packageRoot = path.basename(_fileDir) === "dist"
-  ? path.resolve(_fileDir, "..")          // compiled: dist/ → packages/bot/
-  : path.resolve(_fileDir, "../..");      // dev:      src/adapters/ → packages/bot/
-const LOG_FILE = path.join(_packageRoot, "logs.ndjson");
+// __dirname is dist/adapters/ in compiled output — ../.. reaches packages/bot/.
+const LOG_FILE = path.join(__dirname, "../..", "logs.ndjson");
 
 // ─── Dependencies ─────────────────────────────────────────────────
 
