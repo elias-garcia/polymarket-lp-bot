@@ -1,5 +1,6 @@
 import { env } from "./env";
-import { config } from "./config";
+import { config as defaultConfig } from "./config";
+import { mergeDbConfig, configToDbInsert } from "./core/config-loader";
 import { bus } from "./core/event-bus";
 import { createStateStore } from "./core/state";
 import { reconcile } from "./core/reconciler";
@@ -52,6 +53,9 @@ import type { Engine } from "./engines";
 async function main(): Promise<void> {
   const log = createLogAdapter({ level: env.LOG_LEVEL, nodeEnv: env.NODE_ENV });
 
+  // Start with hardcoded defaults; overwritten below once the DB is available.
+  let config = defaultConfig;
+
   log.info({ tickIntervalMs: config.tickIntervalMs }, "Starting Polymarket LP Bot");
 
   // ── Shutdown handler — registered immediately so Ctrl+C is caught at any
@@ -63,7 +67,7 @@ async function main(): Promise<void> {
   let eventNotifierRef: { destroy(): void } | undefined;
   let notifierRef: import("./adapters/notifier").NotifierAdapter | undefined;
   let storeRef: { destroy(): void } | undefined;
-  let dbRef: { close(): Promise<void> } | undefined;
+  let dbRef: Awaited<ReturnType<typeof createDbAdapter>> | undefined;
   let shuttingDown = false;
 
   const shutdown = async (signal: string): Promise<void> => {
@@ -174,6 +178,10 @@ async function main(): Promise<void> {
     try { eventNotifierRef?.destroy(); } catch { /* noop */ }
     try { eventLoggerRef?.destroy(); } catch { /* noop */ }
     try { storeRef?.destroy(); } catch { /* noop */ }
+
+    // Status is written exclusively by the supervisor — the bot never touches it.
+    // The supervisor's exit handler will set status to "paused" or "crashed"
+    // depending on whether the exit was intentional.
     try { await dbRef?.close(); } catch { /* noop */ }
 
     log.info({}, "LP Bot shutdown complete. Goodbye.");
@@ -207,16 +215,36 @@ async function main(): Promise<void> {
   });
   clobAdapterRef = clobAdapter;
 
+  // ── 1a. Load config from DB (overlays hardcoded defaults) ─────────
+  // Must happen BEFORE rewardsAdapter is created so it receives the
+  // user-configured values (minRatePerDay, allowedTagSlugs, capital, etc.)
+  // rather than the hardcoded defaults.
+  // Chain and API config are infrastructure-only and never stored in the DB,
+  // so chainAdapter and clobAdapter above are unaffected by this merge.
+  const db = createDbAdapter(env.DATABASE_URL);
+  dbRef = db;
+
+  const dbConfigRow = await db.loadLatestBotConfig();
+  config = mergeDbConfig(defaultConfig, dbConfigRow);
+  if (dbConfigRow !== null) {
+    log.info(
+      { configId: dbConfigRow.id, createdAt: dbConfigRow.createdAt },
+      "Loaded config from DB",
+    );
+  } else {
+    // First run — persist the hardcoded defaults so the dashboard has a row to
+    // display immediately (instead of showing an empty form until the user saves).
+    const seedId = await db.insertBotConfig(configToDbInsert(defaultConfig));
+    log.info({ configId: seedId }, "Seeded bot_config with hardcoded defaults");
+  }
+
   const rewardsAdapter = createHttpRewardsAdapter({
     apiConfig: config.api,
     clobAdapter,
     capitalPerMarket: config.orderSizing.totalCapital / config.rewardScanner.maxActiveMarkets,
     minRatePerDay: config.rewardScanner.minRatePerDay,
     allowedTagSlugs: config.rewardScanner.allowedTagSlugs,
-    skipMarketsStartingWithinMs:
-      config.rewardScanner.skipMarketsStartingWithinHours !== undefined
-        ? config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000
-        : undefined,
+    skipMarketsStartingWithinMs: config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,
     bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
     depthShieldMultiplier: config.lp.depthShieldMultiplier,
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
@@ -224,9 +252,6 @@ async function main(): Promise<void> {
     maxDumpSlippage: config.lp.maxDumpSlippage,
     log: log.child("rewards"),
   });
-
-  const db = createDbAdapter(env.DATABASE_URL);
-  dbRef = db;
 
   // ── 1b. Startup prerequisite checks (live mode only) ──────────────
   // Fail fast before touching any state if the wallet isn't ready.
@@ -302,7 +327,7 @@ async function main(): Promise<void> {
   // ── 2. Reconcile State ─────────────────────────────────────────────
   // Note: on first run, marketConfigs will be empty — the reward scanner
   // will populate them after starting. Reconcile handles this gracefully.
-  const { state: reconciledState } = await reconcile({
+  await reconcile({
     clob: clobAdapter,
     chain: chainAdapter,
     db,
@@ -325,7 +350,21 @@ async function main(): Promise<void> {
     log: log.child("position-reconciler"),
     walletAddress: positionWallet,
   });
-  const seededState = { ...reconciledState, openPositions };
+  // Start with an empty market set so the tick engine has nothing to act on
+  // until the reward scanner's first poll completes with fresh configs.
+  //
+  // Why: without this, reconcile() restores DB market configs (which contain
+  // stale computed values like shieldUsdc) directly into state. The tick engine
+  // fires within milliseconds of startup and could place orders with the old
+  // config before the scanner's first HTTP fetch returns. For example, if the
+  // user increased depthShieldMultiplier before restarting, the new shield
+  // wouldn't take effect until the scanner's second scan at the earliest.
+  //
+  // The scanner's onReady() fires its first scan() immediately after engines
+  // start, so the blank window is only as long as a single rewards-API round
+  // trip (~1-2 s). openPositions is kept so the unwind engine can drain any
+  // carried-over positions right away without waiting for the scanner.
+  const seededState = { markets: {}, marketConfigs: {}, openPositions };
 
   // ── 3. Start Event Logger ──────────────────────────────────────────
   const eventLogger = createEventLogger({
@@ -425,6 +464,7 @@ async function main(): Promise<void> {
       wsAdapter: userWs,
       db,
       log: log.child("reward-scanner"),
+      getBook: (marketId) => dataFeedEngine.getBook(marketId),
     }),
     createEventScheduleEngine({
       bus,

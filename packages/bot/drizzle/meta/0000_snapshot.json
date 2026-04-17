@@ -1,9 +1,211 @@
 {
-  "id": "260e73cc-2a16-481d-af12-cec9aff1e4a2",
+  "id": "c7c1e22d-3bf9-4d3b-a847-c9e1d51ce88e",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
+    "public.bot_config": {
+      "name": "bot_config",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "serial",
+          "primaryKey": true,
+          "notNull": true
+        },
+        "created_at": {
+          "name": "created_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "depth_shield_multiplier": {
+          "name": "depth_shield_multiplier",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "depth_shield_min_usdc": {
+          "name": "depth_shield_min_usdc",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "max_dump_slippage": {
+          "name": "max_dump_slippage",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "total_capital": {
+          "name": "total_capital",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "bypass_min_order_size_check": {
+          "name": "bypass_min_order_size_check",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "poll_interval_ms": {
+          "name": "poll_interval_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "fast_scan_interval_ms": {
+          "name": "fast_scan_interval_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "min_rate_per_day": {
+          "name": "min_rate_per_day",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "max_active_markets": {
+          "name": "max_active_markets",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "allowed_tag_slugs": {
+          "name": "allowed_tag_slugs",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "skip_markets_starting_within_hours": {
+          "name": "skip_markets_starting_within_hours",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "absent_scan_tolerance": {
+          "name": "absent_scan_tolerance",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "max_maker_fee_bps": {
+          "name": "max_maker_fee_bps",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "hysteresis_margin_pct": {
+          "name": "hysteresis_margin_pct",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "params_change_deadband_pct": {
+          "name": "params_change_deadband_pct",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "anomaly_cooldown_ms": {
+          "name": "anomaly_cooldown_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "anomaly_threshold": {
+          "name": "anomaly_threshold",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "tick_interval_ms": {
+          "name": "tick_interval_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "unwind_interval_ms": {
+          "name": "unwind_interval_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
+    "public.bot_control": {
+      "name": "bot_control",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "text",
+          "primaryKey": true,
+          "notNull": true,
+          "default": "'singleton'"
+        },
+        "status": {
+          "name": "status",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'stopped'"
+        },
+        "pending_command": {
+          "name": "pending_command",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "active_config_id": {
+          "name": "active_config_id",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_started_at": {
+          "name": "last_started_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "last_stopped_at": {
+          "name": "last_stopped_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "crash_reason": {
+          "name": "crash_reason",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "updated_at": {
+          "name": "updated_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": true
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {},
+      "isRLSEnabled": false
+    },
     "public.circuit_reset_events": {
       "name": "circuit_reset_events",
       "schema": "",
@@ -220,6 +422,12 @@
           "type": "numeric",
           "primaryKey": false,
           "notNull": true
+        },
+        "transaction_hash": {
+          "name": "transaction_hash",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
         },
         "timestamp": {
           "name": "timestamp",

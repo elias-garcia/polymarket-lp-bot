@@ -209,11 +209,11 @@ function MarketStatusBadge({
   config: MarketConfig;
   state: MarketState;
 }): React.JSX.Element {
-  if (state?.tripped) return <Badge variant="warning">Tripped</Badge>;
-  if (config.status === "ACTIVE") return <Badge variant="success">Active</Badge>;
-  if (config.status === "DISABLED") return <Badge variant="danger">Disabled</Badge>;
-  if (config.status === "ELIGIBLE") return <Badge variant="secondary">Eligible</Badge>;
-  return <Badge variant="secondary">{config.status}</Badge>;
+  if (state?.tripped) return <Badge variant="warning" className="text-xs">Tripped</Badge>;
+  if (config.status === "ACTIVE") return <Badge variant="success" className="text-xs">Active</Badge>;
+  if (config.status === "DISABLED") return <Badge variant="danger" className="text-xs">Disabled</Badge>;
+  if (config.status === "ELIGIBLE") return <Badge variant="secondary" className="text-xs">Eligible</Badge>;
+  return <Badge variant="secondary" className="text-xs">{config.status}</Badge>;
 }
 
 // ─── Live Depth Ladder ────────────────────────────────────────────
@@ -513,67 +513,53 @@ function ActivityPanel({
     return n < 1 ? `${(n * 100).toFixed(0)}¢` : fmtUsdc(n);
   }
 
+  const fillRate = queueAheadUsdc > 0 ? bidVol24h / 24 / queueAheadUsdc : null;
+  const fillRateStr = fillRate === null ? null
+    : fillRate < 0.1 ? "<0.1"
+    : fillRate < 10 ? fillRate.toFixed(1)
+    : fillRate.toFixed(0);
+
   return (
     <div className="flex flex-col gap-2 min-h-0">
-      {/* ── Header row: label · totals · badges ──────────────────── */}
-      <div className="flex items-center gap-2">
-        {/* Section label — same visual weight as sibling panels */}
+      {/* ── Header row: label · buys/sells ───────────────────────── */}
+      <div className="flex items-center justify-between">
         <span className="text-xs font-medium text-muted-foreground uppercase tracking-wide shrink-0">
           Market activity
         </span>
-        <span className="text-border text-xs">·</span>
-        {/* Totals */}
-        <span className="font-mono text-sm font-semibold text-foreground">
-          {fmtNotional(totalNotional)}
-        </span>
-        <span className={cn("text-sm font-semibold", buyCount >= sellCount ? "text-emerald-500" : "text-muted-foreground")}>
-          {buyCount} buys
-        </span>
-        <span className="text-xs text-border">/</span>
-        <span className={cn("text-sm font-semibold", sellCount > buyCount ? "text-rose-500" : "text-muted-foreground")}>
-          {sellCount} sells
-        </span>
-        {/* Shield badge pushed to the right */}
-        <div
-          className={cn(
-            "ml-auto inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs font-semibold leading-none",
-            maxPct >= 100 ? "bg-rose-100 dark:bg-rose-900/40 text-rose-600 dark:text-rose-400"
-              : maxPct >= 50 ? "bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400"
-              : "bg-emerald-100 dark:bg-emerald-900/40 text-emerald-600 dark:text-emerald-400",
-          )}
-          title="Depth shield threshold — minimum queue required before placing"
-        >
-          <span>🛡</span>
-          <span>{fmtUsdc(shieldUsdc)}</span>
+        <div className="flex items-center gap-1.5 text-xs font-mono">
+          <span className={cn("font-semibold", buyCount > 0 ? "text-emerald-500" : "text-muted-foreground")}>
+            {buyCount} buys
+          </span>
+          <span className="text-border">·</span>
+          <span className={cn("font-semibold", sellCount > 0 ? "text-rose-500" : "text-muted-foreground")}>
+            {sellCount} sells
+          </span>
         </div>
       </div>
 
-      {/* 24h bid-consuming volume — always visible */}
-      <div className="flex items-center gap-1.5 text-sm text-muted-foreground">
-        <span>Bid vol 24h</span>
-        <span className="font-mono font-medium text-foreground">
-          ${fmtTokenSize(bidVol24h)}
-        </span>
-        {queueAheadUsdc > 0 && (() => {
-          const rate = bidVol24h / 24 / queueAheadUsdc;
-          const rateStr = rate < 0.1 ? "<0.1" : rate < 10 ? rate.toFixed(1) : rate.toFixed(0);
-          return (
-            <>
-              <span className="text-border">·</span>
-              <span
-                className={cn(
-                  "font-mono",
-                  rate >= 2 ? "text-rose-500"
-                    : rate >= 0.5 ? "text-amber-500"
-                    : "text-emerald-600 dark:text-emerald-400",
-                )}
-                title="Estimated queue-eats per hour: (bid vol / 24h) ÷ queue ahead"
-              >
-                ≈{rateStr}×/hr
-              </span>
-            </>
-          );
-        })()}
+      {/* ── Stats row: traded · bid/24h · fill rate ───────────────── */}
+      <div className="flex items-center gap-1.5 text-xs font-mono text-muted-foreground">
+        <span className="text-foreground font-semibold">{fmtNotional(totalNotional)}</span>
+        <span>traded</span>
+        <span className="text-border">·</span>
+        <span className="text-foreground font-medium">${fmtTokenSize(bidVol24h)}</span>
+        <span>bid/24h</span>
+        {fillRateStr !== null && (
+          <>
+            <span className="text-border">·</span>
+            <span
+              className={cn(
+                "font-semibold",
+                fillRate! >= 2 ? "text-rose-500"
+                  : fillRate! >= 0.5 ? "text-amber-500"
+                  : "text-emerald-600 dark:text-emerald-400",
+              )}
+              title="Estimated queue-eats per hour: (bid vol / 24h) ÷ queue ahead"
+            >
+              {fillRateStr}×/hr
+            </span>
+          </>
+        )}
       </div>
 
       {/* Trade list */}
@@ -669,6 +655,12 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
 
   const [activityOpen, setActivityOpen] = useState(false);
 
+  // Shield badge colour: largest recent trade as % of queue protection
+  const tradeNotionals = recentTrades.map((t) => t.size * t.price);
+  const shieldScaleMax = queueAheadUsdc > 0 ? queueAheadUsdc : shieldUsdc > 0 ? shieldUsdc : Math.max(...tradeNotionals, 1);
+  const maxTradeNotional = tradeNotionals.length > 0 ? Math.max(...tradeNotionals) : 0;
+  const shieldMaxPct = shieldScaleMax > 0 ? (maxTradeNotional / shieldScaleMax) * 100 : 0;
+
   return (
     <Card className={cn("transition-all", isTripped && "border-rose-300 dark:border-rose-800")}>
 
@@ -677,6 +669,19 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
         <div className="flex items-start justify-between gap-2">
           <CardTitle className="text-base leading-tight">{config.title}</CardTitle>
           <div className="flex items-center gap-1.5 shrink-0">
+            {shieldUsdc > 0 && (
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-semibold",
+                  shieldMaxPct >= 100 ? "bg-rose-100 dark:bg-rose-900/40 text-rose-600 dark:text-rose-400"
+                    : shieldMaxPct >= 50 ? "bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400"
+                    : "bg-secondary text-muted-foreground",
+                )}
+                title="Depth shield — minimum queue ahead required before placing"
+              >
+                🛡 {fmtUsdc(shieldUsdc)}
+              </span>
+            )}
             {config.eventStartTime !== null && (
               <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400">
                 <Clock className="h-3 w-3 shrink-0" />

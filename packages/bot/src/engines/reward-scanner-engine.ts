@@ -18,7 +18,6 @@ import type { LogAdapter } from "../domain/log";
 import type { Engine } from "./index";
 import {
   canEvictByScore,
-  isInRemovalCooldown,
   hasParamsChangedBeyondDeadband,
 } from "../pure/market-filter";
 
@@ -54,6 +53,14 @@ export type RewardScannerEngineDeps = {
   wsAdapter: WsClobUserAdapter;
   db: DbAdapter;
   log: LogAdapter;
+  /**
+   * Live WS book accessor from the data-feed engine.
+   * Passed to refreshActiveSnapshots so the fast scan evaluates the same
+   * book the order-manager sees, eliminating HTTP-vs-WS discrepancies that
+   * could keep a zone_too_narrow market active indefinitely.
+   * Optional for backwards compatibility (tests, dry-run stubs).
+   */
+  getBook?: (marketId: MarketId) => { bids: ReadonlyMap<number, number>; asks: ReadonlyMap<number, number> } | undefined;
 };
 
 // Phases that free a quoting slot and should trigger an immediate re-scan.
@@ -69,6 +76,7 @@ export function createRewardScannerEngine({
   wsAdapter,
   db,
   log,
+  getBook,
 }: RewardScannerEngineDeps): Engine {
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let fastTimer: ReturnType<typeof setInterval> | null = null;
@@ -79,11 +87,6 @@ export function createRewardScannerEngine({
   // absent from the rewards API. Reset to 0 when the market reappears.
   // A market is only removed once this count reaches absentScanTolerance.
   const absentScanCounts = new Map<string, number>();
-
-  // ─── Hysteresis bookkeeping ────────────────────────────────────────
-  // removedAt[mid]: wall-clock ms when the market was most recently removed.
-  // Used with removalCooldownMs to block re-entry and stop flip-flopping.
-  const removedAt = new Map<string, number>();
 
   // ─── Deferred WS unsubscribes (fast-scan → slow-scan handoff) ──────
   // Fast-scan evictions skip the WS close/reopen and instead stash the
@@ -389,30 +392,13 @@ export function createRewardScannerEngine({
           .map(([id]) => id),
       );
 
-      const nowMs = Date.now();
-      const cooldownMs = rewardScanner.removalCooldownMs ?? 0;
-      const marginPct = rewardScanner.hysteresisMarginPct ?? 0;
-      const deadbandPct = rewardScanner.paramsChangeDeadbandPct ?? 0;
+      const marginPct = rewardScanner.hysteresisMarginPct;
+      const deadbandPct = rewardScanner.paramsChangeDeadbandPct;
 
-      // Drop FILL_TRIPPED markets and any non-active market still inside its
-      // post-removal cooldown window. Active markets are never filtered here —
-      // cooldown only blocks *re-entry* after a removal.
-      const preCooldown = trippedIds.size > 0
+      // Drop FILL_TRIPPED markets before ranking.
+      const rankableConfigs = trippedIds.size > 0
         ? allConfigs.filter((m) => !trippedIds.has(m.marketId))
         : allConfigs;
-      const rankableConfigs = cooldownMs > 0
-        ? preCooldown.filter((m) => {
-            if (currentIds.has(m.marketId)) return true;
-            return !isInRemovalCooldown(removedAt.get(m.marketId), cooldownMs, nowMs);
-          })
-        : preCooldown;
-      const cooledOut = preCooldown.length - rankableConfigs.length;
-      if (cooledOut > 0) {
-        log.info(
-          { cooledOut, cooldownMs },
-          "Reward scanner: excluded markets still inside removal cooldown",
-        );
-      }
 
       rankableConfigs.sort((a, b) => b.compositeScore - a.compositeScore);
       // Positive-EV gate: compositeScore = expectedDailyReward − dumpCost − feeCost.
@@ -472,7 +458,7 @@ export function createRewardScannerEngine({
       // orphans are even more easily evicted (lower threshold), so
       // we can stop. Otherwise we protect: swap incumbent in,
       // challenger out, and try again. Bounded by maxActiveMarkets.
-      if (marginPct > 0 && currentIds.size > 0) {
+      if (currentIds.size > 0) {
         const freshById = new Map<string, LpMarketConfig>(
           rankableConfigs.map((c) => [c.marketId, c]),
         );
@@ -539,7 +525,7 @@ export function createRewardScannerEngine({
         ...allConfigs.map((m) => m.marketId),
         ...skipped.map((s) => s.conditionId),
       ]);
-      const tolerance = rewardScanner.absentScanTolerance ?? 2;
+      const tolerance = rewardScanner.absentScanTolerance;
 
       // Update absent-scan counters for currently-active markets.
       // Markets present in the API reset to 0; absent ones increment.
@@ -710,17 +696,6 @@ export function createRewardScannerEngine({
       );
 
       const now = new Date();
-
-      // ── Hysteresis bookkeeping ──────────────────────────────────
-      // Record removedAt for removals (so removalCooldownMs blocks
-      // re-entry) and clear it for additions in case the market was
-      // previously cooling down and is now legitimately back in.
-      for (const cfg of toAdd) {
-        removedAt.delete(cfg.marketId);
-      }
-      for (const id of toRemove) {
-        removedAt.set(id, now.getTime());
-      }
 
       // ── Write debug candidates (always, even on no-change) ───────
       await writeScannerCandidates(
@@ -978,9 +953,7 @@ export function createRewardScannerEngine({
    * Strictly an *eviction* path — never adds, never re-ranks. Eviction
    * here is a SAFETY signal and bypasses score-margin / min-tenure
    * hysteresis: those guards exist to suppress noisy rotation, not to
-   * keep an unsafe market active. Removed markets still enter the
-   * removal cooldown so they cannot be re-added by the next slow tick
-   * until conditions persist.
+   * keep an unsafe market active.
    *
    * Mutex semantics:
    *   • If a slow scan is mid-flight, the fast tick is skipped — they
@@ -1012,7 +985,7 @@ export function createRewardScannerEngine({
       );
       if (currentIds.size === 0) return;
 
-      const { skipped: evictions } = await rewardsAdapter.refreshActiveSnapshots(currentIds);
+      const { skipped: evictions } = await rewardsAdapter.refreshActiveSnapshots(currentIds, getBook);
       if (evictions.length === 0) return;
 
       const now = new Date();
@@ -1039,11 +1012,8 @@ export function createRewardScannerEngine({
       if (toRemove.length === 0) return;
       didEvict = true;
 
-      // Bookkeeping — same as slow path so cooldown stays consistent
-      // across both ticks.
-      const nowMs = now.getTime();
+      // Bookkeeping — clear absent scan counts for removed markets.
       for (const id of toRemove) {
-        removedAt.set(id, nowMs);
         absentScanCounts.delete(id);
       }
 
@@ -1208,13 +1178,11 @@ export function createRewardScannerEngine({
       pollTimer = setInterval(() => {
         void scan();
       }, config.rewardScanner.pollIntervalMs);
-      const fastIntervalMs = config.rewardScanner.fastScanIntervalMs ?? 0;
-      if (fastIntervalMs > 0) {
-        fastTimer = setInterval(() => {
-          void fastScan();
-        }, fastIntervalMs);
-        log.info({ fastIntervalMs }, "Fast scan tick enabled");
-      }
+      const fastIntervalMs = config.rewardScanner.fastScanIntervalMs;
+      fastTimer = setInterval(() => {
+        void fastScan();
+      }, fastIntervalMs);
+      log.info({ fastIntervalMs }, "Fast scan tick enabled");
     },
 
     async stop(): Promise<void> {

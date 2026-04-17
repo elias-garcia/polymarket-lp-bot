@@ -32,15 +32,19 @@ export const createLogAdapter = ({ level, nodeEnv }: LogAdapterDeps): LogAdapter
   if (nodeEnv === "development") {
     // Dev: stdout + single log file, truncated on each restart.
     //
+    // NOTE: pino does not allow formatters.level with transport.targets (worker
+    // thread restriction), so level is emitted as a number here:
+    //   10=trace  20=debug  30=info  40=warn  50=error  60=fatal
+    //
     // Useful jq queries:
     //   jq 'select(.scope == "order-manager")' logs.ndjson
-    //   jq 'select(.level == "warn" or .level == "error" or .level == "fatal")' logs.ndjson
+    //   jq 'select(.level >= 40)' logs.ndjson          # warn / error / fatal
     //   jq 'select(.time >= "2025-04-17T10:00:00Z")' logs.ndjson
     const targets: TransportTargetOptions[] = [
       { target: "pino/file", level, options: { destination: 1 } },
       { target: "pino/file", level, options: { destination: LOG_FILE, append: false } },
     ];
-    return wrapPino(pino({ level, timestamp: pino.stdTimeFunctions.isoTime, base: { pid: process.pid }, formatters: { level: (label) => ({ level: label }) }, transport: { targets } }));
+    return wrapPino(pino({ level, timestamp: pino.stdTimeFunctions.isoTime, base: { pid: process.pid }, transport: { targets } }));
   }
 
   // Prod: stdout only.

@@ -117,14 +117,12 @@ async function main(): Promise<void> {
     capitalPerMarket: config.orderSizing.totalCapital / config.rewardScanner.maxActiveMarkets,
     minRatePerDay: config.rewardScanner.minRatePerDay,
     allowedTagSlugs: config.rewardScanner.allowedTagSlugs,
-    skipMarketsStartingWithinMs:
-      config.rewardScanner.skipMarketsStartingWithinHours !== undefined
-        ? config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000
-        : undefined,
+    skipMarketsStartingWithinMs: config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,
     bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
     depthShieldMultiplier: config.lp.depthShieldMultiplier,
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
     maxMakerFeeBps: config.rewardScanner.maxMakerFeeBps,
+    maxDumpSlippage: config.lp.maxDumpSlippage,
     log: log.child("rewards"),
   });
 
@@ -186,6 +184,7 @@ async function main(): Promise<void> {
       wsAdapter: userWs,
       db,
       log: log.child("reward-scanner"),
+      getBook: (marketId) => dryRunDataFeedEngine.getBook(marketId),
     }),
     createEventScheduleEngine({ bus, store, log: log.child("event-schedule") }),
     createLpSpreadEngine({ bus, store, getBook: (id) => dryRunDataFeedEngine.getBook(id), log: log.child("lp-spread") }),

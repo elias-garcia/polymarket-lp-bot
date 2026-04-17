@@ -5,6 +5,7 @@ import {
   timestamp,
   integer,
   boolean,
+  serial,
   index,
   unique,
 } from "drizzle-orm/pg-core";
@@ -44,6 +45,8 @@ export const fillEvents = pgTable(
     side: text("side").notNull(),
     price: numeric("price").notNull(),
     filledSize: numeric("filled_size").notNull(),
+    /** On-chain tx hash from the MINED WS event. Null for pre-migration rows. */
+    transactionHash: text("transaction_hash"),
     timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -559,6 +562,78 @@ export const scannerCandidates = pgTable(
     index("idx_scanner_candidates_market").on(table.marketId),
   ],
 );
+
+// ─── Bot config (versioned, dashboard-editable) ───────────────────────────
+//
+// One row per save. The bot reads the latest row on startup
+// (SELECT … ORDER BY created_at DESC LIMIT 1). If the table is empty the bot
+// falls back to the hardcoded defaults in src/config.ts.
+//
+// Only tunable strategy parameters live here — infrastructure fields (API URLs,
+// chain addresses) are intentionally excluded; changing them requires a code
+// deploy, not a dashboard edit.
+
+export const botConfig = pgTable("bot_config", {
+  id: serial("id").primaryKey(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+
+  // ── LP Strategy ──────────────────────────────────────────────────
+  depthShieldMultiplier: numeric("depth_shield_multiplier").notNull(),
+  depthShieldMinUsdc: numeric("depth_shield_min_usdc").notNull(),
+  maxDumpSlippage: numeric("max_dump_slippage").notNull(),
+
+  // ── Order Sizing ─────────────────────────────────────────────────
+  totalCapital: numeric("total_capital").notNull(),
+  bypassMinOrderSizeCheck: boolean("bypass_min_order_size_check").notNull(),
+
+  // ── Reward Scanner ───────────────────────────────────────────────
+  pollIntervalMs: integer("poll_interval_ms").notNull(),
+  fastScanIntervalMs: integer("fast_scan_interval_ms"),
+  minRatePerDay: numeric("min_rate_per_day").notNull(),
+  maxActiveMarkets: integer("max_active_markets").notNull(),
+  /** JSON array of tag slug strings, e.g. ["sports","esports"]. Null = no filter. */
+  allowedTagSlugs: text("allowed_tag_slugs"),
+  skipMarketsStartingWithinHours: numeric("skip_markets_starting_within_hours"),
+  absentScanTolerance: integer("absent_scan_tolerance"),
+  maxMakerFeeBps: integer("max_maker_fee_bps"),
+  hysteresisMarginPct: numeric("hysteresis_margin_pct"),
+  paramsChangeDeadbandPct: numeric("params_change_deadband_pct"),
+
+  // ── Risk ─────────────────────────────────────────────────────────
+  anomalyCooldownMs: integer("anomaly_cooldown_ms").notNull(),
+  anomalyThreshold: numeric("anomaly_threshold").notNull(),
+
+  // ── Timing ───────────────────────────────────────────────────────
+  tickIntervalMs: integer("tick_interval_ms").notNull(),
+  unwindIntervalMs: integer("unwind_interval_ms").notNull(),
+});
+
+// ─── Bot control (supervisor singleton) ──────────────────────────────────
+//
+// One row (id = 'singleton') written by the supervisor, read by both the
+// supervisor and the dashboard. The supervisor is the ONLY writer of `status`;
+// the dashboard is the ONLY writer of `pendingCommand`.
+
+export const botControl = pgTable("bot_control", {
+  id: text("id").primaryKey().default("singleton"),
+  /**
+   * Current process state as known to the supervisor.
+   * running | paused | restarting | crashed | stopped
+   */
+  status: text("status").notNull().default("stopped"),
+  /**
+   * Command written by the dashboard, cleared by the supervisor after acting.
+   * null | pause | resume | restart
+   */
+  pendingCommand: text("pending_command"),
+  /** FK to bot_config.id — which config the bot is currently running. */
+  activeConfigId: integer("active_config_id"),
+  lastStartedAt: timestamp("last_started_at", { withTimezone: true }),
+  lastStoppedAt: timestamp("last_stopped_at", { withTimezone: true }),
+  /** Populated when status = 'crashed'. Null otherwise. */
+  crashReason: text("crash_reason"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+});
 
 // ─── Wallet credentials ───────────────────────────────────────────────────
 //

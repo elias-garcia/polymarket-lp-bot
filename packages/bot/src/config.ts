@@ -67,8 +67,6 @@ export const config: Config = {
     // ─── Hysteresis (anti-churn guards) ────────────────────────────
     // Challenger must beat incumbent by 15% of score to evict it.
     hysteresisMarginPct: 15,
-    // A removed market sits out 10 min before it can re-enter.
-    removalCooldownMs: 10 * 60_000,
     // Suppress `toUpdate` noise when every tracked param moved <2%.
     paramsChangeDeadbandPct: 2,
   },

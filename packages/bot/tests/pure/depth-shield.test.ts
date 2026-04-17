@@ -1065,104 +1065,92 @@ describe("scanner path (lookupFromArray → canSatisfyBidShield)", () => {
 
 // ─── computeQueueAheadUsdc ────────────────────────────────────────────
 //
-// Returns the USDC depth queued ahead of (and at) our placement tick in
-// the rewards zone — i.e. the FIFO protection actually shielding our order.
-// Placement tick is where `walkBidsForShield` first reaches `shieldUsdc`.
+// Sums USDC depth at bid prices ≥ ourPrice from the stripped book.
+// Orders above ourPrice fill before ours; orders at ourPrice arrived before
+// ours in FIFO (bot's order was already stripped). Orders below ourPrice
+// fill after ours and must NOT be counted.
 
 describe("computeQueueAheadUsdc", () => {
   const tick = 0.01;
-  const rewardsMax = 0.05;
 
   it("returns 0 on an empty book", () => {
     const lookup = lookupFromMap(bidMap([]), tick);
-    // walkBidsForShield returns cumulativeUsdc = 0 when bestBid level has no depth
-    expect(computeQueueAheadUsdc(0.50, 0.51, tick, rewardsMax, 100, lookup)).toBe(0);
+    expect(computeQueueAheadUsdc(0.50, 0.50, tick, lookup)).toBe(0);
   });
 
-  it("stops accumulating at the placement tick (shield satisfied at bestBid)", () => {
-    // bestBid has plenty of size to satisfy the shield alone — placement is at bestBid,
-    // and queueAhead = size @ bestBid × bestBid price. Deeper levels are NOT counted.
+  it("returns 0 when bestBid is below ourPrice (nothing ahead)", () => {
+    // After stripping our order, the best bid dropped below our placement price.
+    const lookup = lookupFromMap(bidMap([[0.49, 1000]]), tick);
+    expect(computeQueueAheadUsdc(0.49, 0.50, tick, lookup)).toBe(0);
+  });
+
+  it("counts only bestBid when ourPrice equals bestBid", () => {
+    // Our order is at the top of book (after stripping). Only the residual depth
+    // at that same tick (other resting orders at our price) counts as ahead.
     const lookup = lookupFromMap(bidMap([
-      [0.50, 2000], // $1000 at bestBid — enough for a $500 shield
-      [0.49, 5000], // $2450 deeper — must NOT be counted
+      [0.50, 2000], // $1000 — resting orders at our tick that arrived before us
+      [0.49, 5000], // $2450 — below our price, must NOT be counted
     ]), tick);
-    const queueAhead = computeQueueAheadUsdc(0.50, 0.51, tick, rewardsMax, 500, lookup);
-    expect(queueAhead).toBeCloseTo(1000, 6); // 2000 × 0.50
+    const queueAhead = computeQueueAheadUsdc(0.50, 0.50, tick, lookup);
+    expect(queueAhead).toBeCloseTo(1000, 6); // 2000 × 0.50 only
   });
 
-  it("includes all levels from bestBid through the placement tick", () => {
-    // Walk: $10 at 0.50 → $4.95 at 0.49 → $9.80 at 0.48 → cumulative $24.75 ≥ $20 shield.
-    // Placement is at 0.48; queueAhead = all three levels combined.
+  it("includes all levels from bestBid down through ourPrice (inclusive)", () => {
+    // Our order is at 0.48; levels at 0.50, 0.49, 0.48 all have fill priority.
+    // Level at 0.47 is below our price and must be excluded.
     const lookup = lookupFromMap(bidMap([
       [0.50, 20],   // $10
       [0.49, 10],   // $4.90
-      [0.48, 25],   // $12.00
-      [0.47, 9999], // way deeper — excluded
+      [0.48, 25],   // $12.00 ← our price (others at same tick arrived first)
+      [0.47, 9999], // below our price — excluded
     ]), tick);
-    const queueAhead = computeQueueAheadUsdc(0.50, 0.51, tick, rewardsMax, 20, lookup);
+    const queueAhead = computeQueueAheadUsdc(0.50, 0.48, tick, lookup);
     expect(queueAhead).toBeCloseTo(10 + 4.9 + 12.0, 6);
   });
 
-  it("is strictly less than total zone depth when placement is above the zone boundary", () => {
-    // 5% zone at bestBid=0.50/bestAsk=0.51 → rewardsBoundaryTicks = 4, so levels
-    // 0.46..0.50 are in-zone. Shield satisfied at 0.49 so queueAhead excludes
-    // the 0.48, 0.47, 0.46 levels — which computeZoneBidDepthUsdc would include.
+  it("is strictly less than total zone depth when our order is mid-book", () => {
+    // Our order is at 0.49. Levels at 0.48 and 0.47 are below and must not count.
     const bids = [
-      { price: 0.50, size: 800 },  // $400
-      { price: 0.49, size: 1500 }, // $735 → cumulative $1135 ≥ $1000 shield
-      { price: 0.48, size: 1000 }, // in-zone but beneath our order
-      { price: 0.47, size: 1000 }, // in-zone but beneath our order
+      { price: 0.50, size: 800 },  // $400  — ahead
+      { price: 0.49, size: 1500 }, // $735  — ahead (same tick, FIFO before us)
+      { price: 0.48, size: 1000 }, // $480  — below our price, excluded
+      { price: 0.47, size: 1000 }, // $470  — below our price, excluded
     ];
     const lookup = lookupFromArray(bids, tick);
-    const queueAhead = computeQueueAheadUsdc(0.50, 0.51, tick, rewardsMax, 1000, lookup);
-    const zoneDepth = computeZoneBidDepthUsdc(bids, [{ price: 0.51, size: 1 }], rewardsMax, tick);
+    const queueAhead = computeQueueAheadUsdc(0.50, 0.49, tick, lookup);
+    const zoneDepth = computeZoneBidDepthUsdc(bids, [{ price: 0.51, size: 1 }], 0.05, tick);
     expect(queueAhead).toBeLessThan(zoneDepth);
     expect(queueAhead).toBeCloseTo(400 + 735, 6);
   });
 
-  it("equals total zone depth when shield cannot be satisfied (fallback)", () => {
-    // Shield $10k unreachable within the zone — return the full in-zone depth
-    // as the best available protection, matching walkBidsForShield's cumulative.
-    const bids = [
-      { price: 0.50, size: 100 }, // $50
-      { price: 0.49, size: 200 }, // $98
-    ];
-    const lookup = lookupFromArray(bids, tick);
-    const queueAhead = computeQueueAheadUsdc(0.50, 0.51, tick, rewardsMax, 10_000, lookup);
-    expect(queueAhead).toBeCloseTo(50 + 98, 6);
-  });
-
-  it("returns 0 when the rewards zone is closed and bestBid itself has no depth", () => {
-    // Very wide spread collapses boundaryTicks to 0 — only bestBid is walked.
-    // No depth at bestBid → cumulative 0.
+  it("returns 0 when bestBid level has no depth and no better bids exist", () => {
     const lookup = lookupFromMap(bidMap([[0.30, 0], [0.29, 1000]]), tick);
-    expect(computeQueueAheadUsdc(0.30, 0.60, tick, rewardsMax, 500, lookup)).toBe(0);
+    // bestBid=0.30, ourPrice=0.30 → depth at 0.30 is 0 → returns 0
+    expect(computeQueueAheadUsdc(0.30, 0.30, tick, lookup)).toBe(0);
   });
 
-  it("respects the rewards zone boundary (walk stops at boundary tick)", () => {
-    // 2.5% zone, 1¢ spread → boundaryTicks = 1 (bestBid and 1 tick below).
-    // Deeper ticks are out-of-zone and must not be walked even if shield unreached.
+  it("does not count depth below ourPrice even with many ticks of depth", () => {
+    // Book has depth spread across many ticks. Our order is at 0.69.
+    // Only 0.70 and 0.69 are counted; 0.68 and below are excluded regardless of size.
     const lookup = lookupFromMap(bidMap([
       [0.70, 100], // $70
-      [0.69, 100], // $69  — in zone
-      [0.68, 9999], // out of zone — must be excluded
+      [0.69, 100], // $69 ← ourPrice
+      [0.68, 9999], // must be excluded
     ]), tick);
-    const queueAhead = computeQueueAheadUsdc(0.70, 0.71, tick, 0.025, 1_000_000, lookup);
-    // Shield unreached; cumulative = in-zone only
+    const queueAhead = computeQueueAheadUsdc(0.70, 0.69, tick, lookup);
     expect(queueAhead).toBeCloseTo(70 + 69, 6);
   });
 
   it("scanner-path smoke test (flat CLOB array via lookupFromArray)", () => {
-    // Typical scanner input: raw {price,size}[] snapshot. Ensures the function
-    // composes correctly with the array-based lookup used by http-rewards.
+    // Typical scanner input: raw {price,size}[] snapshot. Our order is at 0.64.
+    // Levels at 0.65 and 0.64 are ahead; 0.63 is below our price and excluded.
     const clobBids = [
       { price: 0.65, size: 300 },
       { price: 0.64, size: 500 },
       { price: 0.63, size: 1000 },
     ];
     const lookup = lookupFromArray(clobBids, tick);
-    const queueAhead = computeQueueAheadUsdc(0.65, 0.66, tick, 0.05, 400, lookup);
-    // $195 at 0.65 alone is < $400; +$320 at 0.64 → $515 ≥ shield. Placement at 0.64.
-    expect(queueAhead).toBeCloseTo(195 + 320, 6);
+    const queueAhead = computeQueueAheadUsdc(0.65, 0.64, tick, lookup);
+    expect(queueAhead).toBeCloseTo(195 + 320, 6); // 300×0.65 + 500×0.64
   });
 });

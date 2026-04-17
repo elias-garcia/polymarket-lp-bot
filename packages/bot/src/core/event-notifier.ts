@@ -26,7 +26,8 @@ function esc(s: string): string {
  * itself never throws, but we still wrap in a try/catch defensively.
  *
  * Events covered:
- *   - order:filled       → "🔔 Fill — <title> BUY 11 @ $0.43"
+ *   - order:filled       → "🔔 Fill — <title> BUY 11 @ $0.43 · <tx link>"
+ *                          (only emitted on MINED, so always has a tx hash)
  *   - lp:dump-completed  (with tx hash) →
  *       "✅ Dump done — <title> SELL 11 @ $0.42 · cost $0.11 · <tx link>"
  *   - lp:dump-completed  (no tx hash yet) →
@@ -66,10 +67,15 @@ export function createEventNotifier({
   const onFilled = (e: BotEvents["order:filled"][0]): void => {
     const title = titleFor(e.marketId);
     const total = e.filledSize * e.price;
+    // order:filled is only emitted on MINED, so transactionHash is always present.
+    const txLink = e.transactionHash
+      ? `\n<a href="${explorerTxBaseUrl}${e.transactionHash}">View on Polygonscan</a>`
+      : "";
     const msg =
       `🔔 <b>Fill</b>\n` +
       `${esc(title)}\n` +
-      `${e.side} ${e.filledSize} YES @ $${e.price.toFixed(2)} = $${total.toFixed(2)}`;
+      `${e.side} ${e.filledSize} YES @ $${e.price.toFixed(2)} = $${total.toFixed(2)}` +
+      txLink;
     send(msg);
   };
 

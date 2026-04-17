@@ -37,6 +37,7 @@ const MARKET_CONFIG = {
   noTokenId: "token_no_222",
   negRisk: false,
   title: "Test market",
+  tickSize: 0.01,
   minOrderSize: 5,
   clobMinOrderSize: 5,
   rewardsMaxSpread: 0.05,

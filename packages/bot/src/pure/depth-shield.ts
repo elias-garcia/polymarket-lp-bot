@@ -239,39 +239,52 @@ export function shieldedAskPrice(
 }
 
 /**
- * USDC liquidity queued **strictly ahead of our resting BUY order** in the
- * rewards zone.
+ * USDC liquidity queued **strictly ahead of our resting BUY order** in FIFO
+ * fill priority.
  *
- *   queueAhead = Σ (size × price) over every bid level from bestBid down to
- *                (and including) our placement tick.
+ *   queueAhead = Σ (size × price) for every bid level at price ≥ ourPrice
+ *                in the stripped book (bot's own order already removed).
  *
- * Our placement tick is determined by the depth-shield walk: we sit at the
- * first tick where cumulative in-zone depth reaches `shieldUsdc`. Everything
- * at or above that tick arrived before us in FIFO order, so it is what
- * actually protects us from fills.
+ * Orders at prices above `ourPrice` are filled before ours (better price).
+ * Orders at `ourPrice` itself arrived before ours in FIFO order (our order
+ * was stripped from the book before this call). Orders below `ourPrice` are
+ * filled after ours — they are NOT counted.
  *
- * Returns the cumulative USDC depth at the placement tick when the shield is
- * satisfied; otherwise returns the full in-zone cumulative (the deepest
- * reachable protection within the zone). Returns 0 when the book is empty or
- * the rewards zone has no room and no depth sits at bestBid.
+ * This is distinct from the old `walkBidsForShield`-based approach which
+ * accumulated depth downward until the shield threshold was met and could
+ * include depth below our placement price when the shield was thin, inflating
+ * the reported figure.
  *
- * Distinct from `computeZoneBidDepthUsdc` (which sums the *entire* in-zone
- * bid depth, including levels beneath our order) — `queueAheadUsdc` is the
- * tighter, FIFO-correct protection metric suitable for use as the denominator
- * of fill-risk calculations.
+ * `tickSize` is used to iterate from `bestBid` to `ourPrice` in discrete
+ * steps so floating-point equality is never relied upon.
  */
 export function computeQueueAheadUsdc(
   bestBid: number,
-  bestAsk: number,
+  ourPrice: number,
   tickSize: number,
-  rewardsMaxSpread: number,
-  shieldUsdc: number,
   lookup: DepthLookup,
 ): number {
-  const result = walkBidsForShield(
-    bestBid, bestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup,
-  );
-  return result.cumulativeUsdc;
+  if (bestBid < ourPrice) {
+    // Best bid is below our order — nothing is ahead of us.
+    return 0;
+  }
+
+  let price = bestBid;
+  let cumulativeUsdc = 0;
+
+  // Walk from bestBid down to ourPrice (inclusive). Stop as soon as we go
+  // below ourPrice so we never count depth that would be filled after us.
+  while (true) {
+    const snapped = snapPrice(price, tickSize);
+    const tokens = lookup(snapped);
+    cumulativeUsdc += tokens * snapped;
+
+    if (snapped <= ourPrice) break;
+    price = snapPrice(price - tickSize, tickSize);
+    if (price < ourPrice) break;
+  }
+
+  return cumulativeUsdc;
 }
 
 /**

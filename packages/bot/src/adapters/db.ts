@@ -1,5 +1,5 @@
 import { drizzle } from "drizzle-orm/postgres-js";
-import { eq, ne } from "drizzle-orm";
+import { desc, eq, ne } from "drizzle-orm";
 import postgres from "postgres";
 import { z } from "zod";
 import * as schema from "../db/schema";
@@ -52,6 +52,53 @@ function parsePhase(raw: string | null): MarketPhase {
 export type PersistedMarketConfig = LpMarketConfig & {
   status: MarketPhase;
   rewardScore: number;
+};
+
+/**
+ * A single versioned bot-config row as returned from the DB.
+ * Numeric columns come back as strings from postgres — callers must parse.
+ */
+export type BotConfigRow = {
+  id: number;
+  createdAt: Date;
+  depthShieldMultiplier: string;
+  depthShieldMinUsdc: string;
+  maxDumpSlippage: string;
+  totalCapital: string;
+  bypassMinOrderSizeCheck: boolean;
+  pollIntervalMs: number;
+  fastScanIntervalMs: number | null;
+  minRatePerDay: string;
+  maxActiveMarkets: number;
+  /** Raw JSON string (array of tag slugs) or null. */
+  allowedTagSlugs: string | null;
+  skipMarketsStartingWithinHours: string | null;
+  absentScanTolerance: number | null;
+  maxMakerFeeBps: number | null;
+  hysteresisMarginPct: string | null;
+  paramsChangeDeadbandPct: string | null;
+  anomalyCooldownMs: number;
+  anomalyThreshold: string;
+  tickIntervalMs: number;
+  unwindIntervalMs: number;
+};
+
+/** Values required to insert a new bot-config row. */
+export type BotConfigInsert = Omit<BotConfigRow, "id" | "createdAt">;
+
+export type BotControlStatus = "running" | "paused" | "restarting" | "crashed" | "stopped";
+export type BotControlCommand = "pause" | "resume" | "restart";
+
+/** The singleton bot_control row. */
+export type BotControlRow = {
+  id: string;
+  status: BotControlStatus;
+  pendingCommand: BotControlCommand | null;
+  activeConfigId: number | null;
+  lastStartedAt: Date | null;
+  lastStoppedAt: Date | null;
+  crashReason: string | null;
+  updatedAt: Date;
 };
 
 /** Runtime state snapshot — one row per market, written by the bot. */
@@ -179,6 +226,32 @@ export type DbAdapter = {
     proxyAddress?: string;
   }): Promise<void>;
 
+  // ── Bot config (versioned strategy params) ─────────────────────
+
+  /**
+   * Return the most-recently saved bot config row, or null if the table is empty.
+   * The bot uses this on startup; falls back to hardcoded defaults when null.
+   */
+  loadLatestBotConfig(): Promise<BotConfigRow | null>;
+
+  /**
+   * Insert a new versioned config row (one per dashboard save).
+   * Returns the auto-assigned id.
+   */
+  insertBotConfig(cfg: BotConfigInsert): Promise<number>;
+
+  // ── Bot control (supervisor singleton) ─────────────────────────
+
+  /** Read the singleton bot_control row. Always returns a row (seeded by migration). */
+  loadBotControl(): Promise<BotControlRow>;
+
+  /**
+   * Partial update of the singleton bot_control row.
+   * The supervisor calls this to flip status / clear pendingCommand.
+   * The dashboard calls this to set pendingCommand.
+   */
+  updateBotControl(patch: Partial<Omit<BotControlRow, "id" | "updatedAt">>): Promise<void>;
+
   /** Close the connection pool. */
   close(): Promise<void>;
 };
@@ -208,6 +281,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           marketId: row.marketId as `0x${string}`,
           yesTokenId: row.yesTokenId,
           noTokenId: row.noTokenId,
+          tickSize: 0.01, // not persisted — corrected on first scanner refresh via reduceMarketsRefreshed
           minOrderSize: Number(row.minOrderSize),
           clobMinOrderSize: 5, // not persisted — refreshed on first CLOB market fetch
           rewardsMaxSpread: Number(row.rewardsMaxSpread),
@@ -342,6 +416,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         side: e.side,
         price: String(e.price),
         filledSize: String(e.filledSize),
+        transactionHash: e.transactionHash || null,
         timestamp: e.timestamp,
       });
     },
@@ -586,6 +661,130 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           shieldUsdc: String(c.shieldUsdc ?? 0),
         })),
       );
+    },
+
+    // ── Bot config (versioned) ────────────────────────────────
+
+    async loadLatestBotConfig(): Promise<BotConfigRow | null> {
+      const rows = await db
+        .select()
+        .from(schema.botConfig)
+        .orderBy(desc(schema.botConfig.id))
+        .limit(1);
+      if (rows.length === 0) return null;
+      const r = rows[0]!;
+      return {
+        id: r.id,
+        createdAt: r.createdAt,
+        depthShieldMultiplier: r.depthShieldMultiplier,
+        depthShieldMinUsdc: r.depthShieldMinUsdc,
+        maxDumpSlippage: r.maxDumpSlippage,
+        totalCapital: r.totalCapital,
+        bypassMinOrderSizeCheck: r.bypassMinOrderSizeCheck,
+        pollIntervalMs: r.pollIntervalMs,
+        fastScanIntervalMs: r.fastScanIntervalMs ?? null,
+        minRatePerDay: r.minRatePerDay,
+        maxActiveMarkets: r.maxActiveMarkets,
+        allowedTagSlugs: r.allowedTagSlugs ?? null,
+        skipMarketsStartingWithinHours: r.skipMarketsStartingWithinHours ?? null,
+        absentScanTolerance: r.absentScanTolerance ?? null,
+        maxMakerFeeBps: r.maxMakerFeeBps ?? null,
+        hysteresisMarginPct: r.hysteresisMarginPct ?? null,
+        paramsChangeDeadbandPct: r.paramsChangeDeadbandPct ?? null,
+        anomalyCooldownMs: r.anomalyCooldownMs,
+        anomalyThreshold: r.anomalyThreshold,
+        tickIntervalMs: r.tickIntervalMs,
+        unwindIntervalMs: r.unwindIntervalMs,
+      };
+    },
+
+    async insertBotConfig(cfg: BotConfigInsert): Promise<number> {
+      const rows = await db
+        .insert(schema.botConfig)
+        .values({
+          createdAt: new Date(),
+          depthShieldMultiplier: cfg.depthShieldMultiplier,
+          depthShieldMinUsdc: cfg.depthShieldMinUsdc,
+          maxDumpSlippage: cfg.maxDumpSlippage,
+          totalCapital: cfg.totalCapital,
+          bypassMinOrderSizeCheck: cfg.bypassMinOrderSizeCheck,
+          pollIntervalMs: cfg.pollIntervalMs,
+          fastScanIntervalMs: cfg.fastScanIntervalMs ?? null,
+          minRatePerDay: cfg.minRatePerDay,
+          maxActiveMarkets: cfg.maxActiveMarkets,
+          allowedTagSlugs: cfg.allowedTagSlugs ?? null,
+          skipMarketsStartingWithinHours: cfg.skipMarketsStartingWithinHours ?? null,
+          absentScanTolerance: cfg.absentScanTolerance ?? null,
+          maxMakerFeeBps: cfg.maxMakerFeeBps ?? null,
+          hysteresisMarginPct: cfg.hysteresisMarginPct ?? null,
+          paramsChangeDeadbandPct: cfg.paramsChangeDeadbandPct ?? null,
+          anomalyCooldownMs: cfg.anomalyCooldownMs,
+          anomalyThreshold: cfg.anomalyThreshold,
+          tickIntervalMs: cfg.tickIntervalMs,
+          unwindIntervalMs: cfg.unwindIntervalMs,
+        })
+        .returning({ id: schema.botConfig.id });
+      return rows[0]!.id;
+    },
+
+    // ── Bot control (supervisor singleton) ───────────────────
+
+    async loadBotControl(): Promise<BotControlRow> {
+      const rows = await db
+        .select()
+        .from(schema.botControl)
+        .where(eq(schema.botControl.id, "singleton"))
+        .limit(1);
+      // Row is seeded by migration — should always exist.
+      const r = rows[0] ?? {
+        id: "singleton",
+        status: "stopped",
+        pendingCommand: null,
+        activeConfigId: null,
+        lastStartedAt: null,
+        lastStoppedAt: null,
+        crashReason: null,
+        updatedAt: new Date(),
+      };
+      return {
+        id: r.id,
+        status: r.status as BotControlStatus,
+        pendingCommand: (r.pendingCommand ?? null) as BotControlCommand | null,
+        activeConfigId: r.activeConfigId ?? null,
+        lastStartedAt: r.lastStartedAt ?? null,
+        lastStoppedAt: r.lastStoppedAt ?? null,
+        crashReason: r.crashReason ?? null,
+        updatedAt: r.updatedAt,
+      };
+    },
+
+    async updateBotControl(patch: Partial<Omit<BotControlRow, "id" | "updatedAt">>): Promise<void> {
+      await db
+        .insert(schema.botControl)
+        .values({
+          id: "singleton",
+          status: patch.status ?? "stopped",
+          pendingCommand: patch.pendingCommand ?? null,
+          activeConfigId: patch.activeConfigId ?? null,
+          lastStartedAt: patch.lastStartedAt ?? null,
+          lastStoppedAt: patch.lastStoppedAt ?? null,
+          crashReason: patch.crashReason ?? null,
+          updatedAt: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: schema.botControl.id,
+          set: {
+            ...(patch.status !== undefined ? { status: patch.status } : {}),
+            // null is a valid value for pendingCommand (clearing it), so always include
+            // it when explicitly passed. The spread handles this correctly.
+            ...(patch.pendingCommand !== undefined ? { pendingCommand: patch.pendingCommand } : {}),
+            ...(patch.activeConfigId !== undefined ? { activeConfigId: patch.activeConfigId } : {}),
+            ...(patch.lastStartedAt !== undefined ? { lastStartedAt: patch.lastStartedAt } : {}),
+            ...(patch.lastStoppedAt !== undefined ? { lastStoppedAt: patch.lastStoppedAt } : {}),
+            ...(patch.crashReason !== undefined ? { crashReason: patch.crashReason } : {}),
+            updatedAt: new Date(),
+          },
+        });
     },
 
     // ── Wallet credentials ─────────────────────────────────────

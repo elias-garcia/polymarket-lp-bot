@@ -68,6 +68,7 @@ export function createOrderManagerEngine({
   // activeOrders in state is still empty).
   const marketTokenIds = new Map<MarketId, string>();
 
+
   // ─── Hard Active-Market Cap ────────────────────────────────────────
   // Tracks markets that are in the process of placing orders (HTTP in-flight).
   // Combined with the live order count from state, this closes the race window
@@ -174,7 +175,6 @@ export function createOrderManagerEngine({
     const rewardsMaxSpread = marketCfg?.rewardsMaxSpread ?? 0.05;
 
     const bidVol24h = marketCfg?.bidVol24h ?? 0;
-    const volume24h = marketCfg?.volume24h ?? 0;          // diagnostic only
     const shield = computeShieldThreshold(bidVol24h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
 
     // Build a depth lookup that excludes our OWN resting BUY orders.
@@ -208,16 +208,27 @@ export function createOrderManagerEngine({
       : spread.bidPrice;
 
     if (bidPrice === null) {
+      // Classify the failure: zone_too_narrow (spread wider than reward zone,
+      // so there are 0 ticks of room below bestBid) vs shield_unsatisfied
+      // (zone has room but in-zone depth is insufficient).
+      const inv = Math.round(1 / tickSize);
+      const spreadTicks = Math.round((liveBestAsk - liveBestBid) * inv);
+      const maxSpreadTicks = Math.floor(rewardsMaxSpread * inv);
+      const slackTicks = Math.max(0, Math.floor((2 * maxSpreadTicks - spreadTicks) / 2));
+      const reason = slackTicks === 0 ? "zone_too_narrow" : "shield_unsatisfied";
+
       log.warn(
         {
           marketId: spread.marketId,
+          reason,
           liveBestBid,
+          liveBestAsk,
+          slackTicks,
           depthShield: Math.round(shield),
           bidVol24h: Math.round(bidVol24h),
-          volume24h: Math.round(volume24h),
           rewardsMaxSpread,
         },
-        "BUY depth shield unsatisfied — skipping BUY order this tick",
+        "BUY placement suppressed — no valid shield-safe price in reward zone",
       );
     }
 

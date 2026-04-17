@@ -134,6 +134,7 @@ export function createFillSimulator({
       side: order.side,
       price: order.price,
       filledSize: fillSize,
+      transactionHash: "", // simulated fill — no real on-chain tx
       timestamp: now,
     });
 

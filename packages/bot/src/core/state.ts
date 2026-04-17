@@ -233,13 +233,18 @@ export const reduceMarketsRefreshed: Reducer<"markets:refreshed"> = (state, payl
   let markets = state.markets;
   let hasChanges = false;
 
-  for (const marketId of Object.keys(payload.markets)) {
+  for (const [marketId, config] of Object.entries(payload.markets)) {
     const existing = markets[marketId];
+    // The CLOB-fetched tickSize is authoritative — the WS `tick_size_change`
+    // event only fires when the size changes, so a market that has always had
+    // a non-default tick (e.g. 0.001) would stay at the 0.01 initialMarketState
+    // default if we didn't correct it here on every scanner refresh.
+    const correctTickSize = (config as LpMarketConfig).tickSize;
 
     if (existing === undefined) {
-      // Case 1: brand-new market — initialize from scratch
+      // Case 1: brand-new market — initialize from scratch with correct tick
       if (!hasChanges) { markets = { ...markets }; hasChanges = true; }
-      markets[marketId] = initialMarketState();
+      markets[marketId] = { ...initialMarketState(), tickSize: correctTickSize };
     } else if (existing.phase === "FILL_TRIPPED") {
       // Case 2: scanner tried to re-add a fill-tripped market — block the
       // phase reset. FILL_TRIPPED is permanent for the session; the scanner
@@ -249,12 +254,22 @@ export const reduceMarketsRefreshed: Reducer<"markets:refreshed"> = (state, payl
       // The config itself IS allowed through — consumers gate on phase, and
       // keeping the config means late trade events / partial-fill dumps can
       // still resolve tokenId routing instead of logging UNKNOWN market.
+      // Still correct the tick size in case it was wrong before the trip.
+      if (existing.tickSize !== correctTickSize) {
+        if (!hasChanges) { markets = { ...markets }; hasChanges = true; }
+        markets[marketId] = { ...existing, tickSize: correctTickSize };
+      }
     } else if (existing.phase === "DISABLED") {
       // Case 3: re-added market — reset to ELIGIBLE, preserve everything else
       if (!hasChanges) { markets = { ...markets }; hasChanges = true; }
-      markets[marketId] = { ...existing, phase: "ELIGIBLE" };
+      markets[marketId] = { ...existing, phase: "ELIGIBLE", tickSize: correctTickSize };
+    } else if (existing.tickSize !== correctTickSize) {
+      // Case 4: ELIGIBLE or ACTIVE with wrong tick size (e.g. stuck at 0.01
+      // default because the market has always been 0.001) — correct it.
+      if (!hasChanges) { markets = { ...markets }; hasChanges = true; }
+      markets[marketId] = { ...existing, tickSize: correctTickSize };
     }
-    // Case 4: ELIGIBLE or ACTIVE — leave as-is
+    // else: ELIGIBLE or ACTIVE with correct tick size — leave completely alone
   }
 
   return {

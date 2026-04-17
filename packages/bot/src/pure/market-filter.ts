@@ -107,15 +107,14 @@ export function isEventNotStartingTooSoon(
 
 /**
  * Returns true when the market's maker fee rate is at or below `maxBps`.
- * When `maxBps` is undefined no cap is applied.
  *
  * `makerFeeRate` is in basis points (e.g. 0 for 0 bps, 1000 for 10 %).
+ * Use a high `maxBps` (e.g. 10_000 = 100%) to accept markets at any fee rate.
  */
 export function isMakerFeeAcceptable(
   makerFeeRate: number,
-  maxBps: number | undefined,
+  maxBps: number,
 ): boolean {
-  if (maxBps === undefined) return true;
   return makerFeeRate <= maxBps;
 }
 
@@ -147,28 +146,6 @@ export function canEvictByScore(
 }
 
 /**
- * Returns true when a market is still inside its post-removal cooldown
- * window and must not be re-added yet.
- *
- * Boundary cases:
- *   • `removedAt === undefined` → never removed (or engine restarted) → false.
- *   • `cooldownMs <= 0` → no cooldown configured → false.
- *   • `now - removedAt < cooldownMs` → still cooling down → true.
- *   • `now - removedAt >= cooldownMs` → cooldown expired → false.
- *
- * `now` defaults to `Date.now()` and can be injected for deterministic tests.
- */
-export function isInRemovalCooldown(
-  removedAt: number | undefined,
-  cooldownMs: number,
-  now: number = Date.now(),
-): boolean {
-  if (removedAt === undefined) return false;
-  if (!Number.isFinite(cooldownMs) || cooldownMs <= 0) return false;
-  return now - removedAt < cooldownMs;
-}
-
-/**
  * Per-field reward parameters compared by the update-deadband predicate.
  */
 export type RewardParams = Readonly<{
@@ -189,8 +166,8 @@ export type RewardParams = Readonly<{
  * as changed (any departure from zero is meaningful).
  *
  * Boundary cases:
- *   • `deadbandPct <= 0` → any inequality counts as changed (no deadband).
- *   • Non-finite `deadbandPct` → treated as 0 (no deadband).
+ *   • `deadbandPct = 0` → any inequality counts as changed.
+ *   • Non-finite `deadbandPct` → treated as 0.
  *   • Non-finite field values → treated as changed (conservative).
  */
 export function hasParamsChangedBeyondDeadband(
@@ -198,7 +175,7 @@ export function hasParamsChangedBeyondDeadband(
   proposed: RewardParams,
   deadbandPct: number,
 ): boolean {
-  const band = Number.isFinite(deadbandPct) && deadbandPct > 0 ? deadbandPct : 0;
+  const band = Number.isFinite(deadbandPct) ? deadbandPct : 0;
   const fields: ReadonlyArray<keyof RewardParams> = [
     "ratePerDay",
     "competitiveness",

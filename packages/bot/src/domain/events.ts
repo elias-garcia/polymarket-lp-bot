@@ -24,6 +24,12 @@ export type TickSizeUpdatedEvent = Readonly<{
 
 // ─── Order Lifecycle Events (unchanged) ──────────────────────────────
 
+/**
+ * Emitted when a fill is confirmed on-chain (MINED status from the WS user feed).
+ * The bot only emits this after seeing MINED — never on MATCHED — so every
+ * `order:filled` event corresponds to a real on-chain token transfer.
+ * Ghost fills (MATCHED but tx reverted/never submitted) are silently dropped.
+ */
 export type OrderFilledEvent = Readonly<{
   orderId: OrderId;
   marketId: MarketId;
@@ -31,6 +37,8 @@ export type OrderFilledEvent = Readonly<{
   side: Side;
   price: number;
   filledSize: number;
+  /** On-chain transaction hash from the MINED WS message. */
+  transactionHash: string;
   timestamp: Date;
 }>;
 

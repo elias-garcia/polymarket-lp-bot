@@ -1,7 +1,7 @@
 import type { LpMarketConfig } from "../domain/config";
 import type { LogAdapter } from "../domain/log";
 import type { HttpClobAdapter, ClobMarket } from "./http-clob";
-import type { Orderbook, OrderbookLevel } from "../domain/market";
+import type { OrderbookLevel } from "../domain/market";
 import type { Hex } from "viem";
 import { z } from "zod";
 import {
@@ -13,6 +13,7 @@ import {
   computeMarketShareFactor,
   computeQueueAheadUsdc,
   rewardsBoundaryTicks,
+  shieldedBidPrice,
 } from "../pure/depth-shield";
 import { hasSufficientDumpLiquidity, stripBotBuyOrder } from "../pure/dump";
 import { isMidpointSafeToQuote } from "../pure/lp-spread";
@@ -388,17 +389,17 @@ export type HttpRewardsAdapterDeps = {
   /** Minimum daily reward pool (USDC) — markets below this are skipped. */
   minRatePerDay: number;
   /**
-   * Optional tag slug whitelist. When set, only markets belonging to one of
+   * Tag slug whitelist. When non-empty, only markets belonging to one of
    * these categories are fetched. Passed as repeatable `tag_slug` query params.
-   * When undefined, the API returns all reward-eligible markets.
+   * Empty array = no filter (all reward-eligible markets are returned).
    */
-  allowedTagSlugs?: string[] | undefined;
+  allowedTagSlugs: string[];
   /**
    * Skip markets whose event starts within this many milliseconds from now.
    * Derived from `skipMarketsStartingWithinHours` in RewardScannerConfig.
-   * When undefined, only already-started markets are skipped.
+   * Set to 0 to only skip already-started markets.
    */
-  skipMarketsStartingWithinMs?: number | undefined;
+  skipMarketsStartingWithinMs: number;
   /**
    * When true, skip the capital_too_low guard so markets are not rejected
    * due to capitalPerMarket being below the minOrderSize threshold.
@@ -421,9 +422,9 @@ export type HttpRewardsAdapterDeps = {
    * maker_base_fee are skipped — the fee erodes fill P&L and makes the LP
    * strategy unprofitable on any adverse fill.
    * Typical reward markets: 0 bps. Avoid anything above ~50 bps.
-   * When undefined, no cap is applied.
+   * Set to a large value (e.g. 10_000) to effectively disable the cap.
    */
-  maxMakerFeeBps?: number | undefined;
+  maxMakerFeeBps: number;
   /**
    * Maximum acceptable slippage for a dump FAK SELL, as a fraction of the fill price.
    * Used at scan time to pre-filter markets where the bid book is too thin to
@@ -432,10 +433,8 @@ export type HttpRewardsAdapterDeps = {
    *
    * Must match the value passed to the fill-handler-engine so that the scan-time
    * check and the runtime dump guard use the same tolerance.
-   *
-   * When undefined, the dump liquidity check is disabled.
    */
-  maxDumpSlippage?: number | undefined;
+  maxDumpSlippage: number;
   log: LogAdapter;
 };
 
@@ -511,6 +510,7 @@ export type HttpRewardsAdapter = {
    */
   refreshActiveSnapshots(
     activeMarketIds: ReadonlySet<string>,
+    getBook?: (marketId: string) => { bids: ReadonlyMap<number, number>; asks: ReadonlyMap<number, number> } | undefined,
   ): Promise<FetchMarketConfigsResult>;
 
   /**
@@ -531,7 +531,7 @@ export function createHttpRewardsAdapter({
   depthShieldMultiplier = 0,
   depthShieldMinUsdc = 0,
   maxMakerFeeBps,
-  maxDumpSlippage,
+  maxDumpSlippage = 0,
   log,
 }: HttpRewardsAdapterDeps): HttpRewardsAdapter {
   const baseUrl = apiConfig.clobUrl;
@@ -573,7 +573,10 @@ export function createHttpRewardsAdapter({
     | { ok: true; config: LpMarketConfig }
     | { ok: false; skip: SkippedMarket };
 
-  type BookData = { yesBook?: Orderbook };
+  // Only the bids/asks arrays are accessed internally — the full Orderbook
+  // type (with marketId, tokenId, timestamp) is not required here, and
+  // the WS-sourced book path produces bare arrays anyway.
+  type BookData = { yesBook?: { bids: OrderbookLevel[]; asks: OrderbookLevel[] } };
 
   /**
    * Bundle of per-market data used by `evaluate()`. Holds everything the
@@ -715,6 +718,45 @@ export function createHttpRewardsAdapter({
     // This skip fires BEFORE any shield/fill-risk math so we never make a
     // decision with stale or partial volume data.
     if (trades24h === undefined || !trades24h.complete) {
+      // Compute a best-effort queueAheadUsdc for the Markets scanner view even
+      // though we can't place an order here. We use depthShieldMinUsdc as a
+      // conservative shield fallback (bidVol24h is unknown at this point).
+      // This ensures the scanner shows a non-zero queue-ahead for markets that
+      // have real depth but were skipped solely due to missing trade data.
+      let preliminaryQueueAheadUsdc: number | undefined;
+      if (bookData?.yesBook && liveBestBid !== undefined && liveBestAsk !== undefined) {
+        const rawBids = bookData.yesBook.bids;
+        if (rawBids.length > 0) {
+          const lookup = lookupFromArray(rawBids, tickSizeForDepth);
+          const hypotheticalPrice = shieldedBidPrice(
+            liveBestBid,
+            liveBestBid,
+            liveBestAsk,
+            tickSizeForDepth,
+            market.rewardsMaxSpread / 100,
+            depthShieldMinUsdc,
+            lookup,
+          );
+          if (hypotheticalPrice !== null) {
+            preliminaryQueueAheadUsdc = computeQueueAheadUsdc(
+              liveBestBid,
+              hypotheticalPrice,
+              tickSizeForDepth,
+              lookup,
+            );
+          } else {
+            // Shield unsatisfiable even at minimum threshold: fall back to
+            // depth at the best bid level (FIFO peers who would be ahead of us).
+            preliminaryQueueAheadUsdc = computeQueueAheadUsdc(
+              liveBestBid,
+              liveBestBid,
+              tickSizeForDepth,
+              lookup,
+            );
+          }
+        }
+      }
+
       log.debug(
         {
           conditionId: market.conditionId,
@@ -735,6 +777,7 @@ export function createHttpRewardsAdapter({
           volume24h,
           reason: "incomplete_volume_data",
           rewardsMaxSpread: market.rewardsMaxSpread / 100,
+          ...(preliminaryQueueAheadUsdc !== undefined ? { queueAheadUsdc: preliminaryQueueAheadUsdc } : {}),
         },
       };
     }
@@ -755,32 +798,71 @@ export function createHttpRewardsAdapter({
     const shieldUsdc = computeShieldThreshold(bidVol24h, depthShieldMultiplier, depthShieldMinUsdc);
 
     // ── Queue ahead of our order (FIFO-correct protection metric) ─────
-    // Walk the live bid book from bestBid down to where cumulative in-zone
-    // depth reaches `shieldUsdc` — that is our placement tick — and sum the
-    // USDC queued at or above it. This is the protection that actually
-    // shields us from fills, and the correct denominator for fill-risk.
+    // Sum USDC in the live bid book at prices ≥ our actual resting BUY price.
+    // Orders above our price have better fill priority; orders at our exact
+    // price arrived before ours (FIFO). Orders below our price are filled
+    // after us and must NOT be counted.
     //
-    // Strip the bot's own resting BUY (if any) before the walk so we don't
-    // count ourselves as protection. When there's no live book we fall back
-    // to 0, matching the downstream behavior that no book → shield_unsatisfiable.
+    // Compute queue-ahead USDC: depth queued strictly ahead of our resting BUY.
+    //
+    // Two cases:
+    //   Active order  — strip our own order from the book first so we don't
+    //                   count ourselves, then sum depth at prices ≥ our price.
+    //   No order yet  — compute a hypothetical placement using shieldedBidPrice
+    //                   (exactly where the order-manager would place) and sum
+    //                   depth ahead of that price. Used for scanner candidates
+    //                   so the Markets view always shows a meaningful value.
     let queueAheadUsdc = 0;
     if (bookData?.yesBook && liveBestBid !== undefined && liveBestAsk !== undefined) {
       const activeBuy = activeBuyOrders.get(market.yesTokenId ?? clobMarket?.yesTokenId ?? "");
       const rawBids = bookData.yesBook.bids;
-      const bidsForQueue: ReadonlyArray<OrderbookLevel> = activeBuy !== undefined
-        ? stripBotBuyOrder(rawBids, activeBuy.price, activeBuy.remainingSize)
-        : rawBids;
-      if (bidsForQueue.length > 0) {
-        const bestBidForQueue = bidsForQueue[0]!.price;
-        const lookupForQueue = lookupFromArray(bidsForQueue, tickSizeForDepth);
-        queueAheadUsdc = computeQueueAheadUsdc(
-          bestBidForQueue,
+
+      if (activeBuy !== undefined) {
+        // Active order: strip our resting BUY so we don't count ourselves.
+        const bidsForQueue = stripBotBuyOrder(rawBids, activeBuy.price, activeBuy.remainingSize);
+        if (bidsForQueue.length > 0) {
+          const bestBidForQueue = bidsForQueue[0]!.price;
+          const lookupForQueue = lookupFromArray(bidsForQueue, tickSizeForDepth);
+          queueAheadUsdc = computeQueueAheadUsdc(
+            bestBidForQueue,
+            activeBuy.price,
+            tickSizeForDepth,
+            lookupForQueue,
+          );
+        }
+      } else if (rawBids.length > 0) {
+        // No active order: compute where we would place via the shield walk,
+        // then sum depth ahead of that hypothetical price.
+        const lookup = lookupFromArray(rawBids, tickSizeForDepth);
+        const hypotheticalPrice = shieldedBidPrice(
+          liveBestBid,
+          liveBestBid,
           liveBestAsk,
           tickSizeForDepth,
           market.rewardsMaxSpread / 100,
           shieldUsdc,
-          lookupForQueue,
+          lookup,
         );
+        if (hypotheticalPrice !== null) {
+          queueAheadUsdc = computeQueueAheadUsdc(
+            liveBestBid,
+            hypotheticalPrice,
+            tickSizeForDepth,
+            lookup,
+          );
+        } else {
+          // Shield unsatisfiable (not enough depth to place even one tick below
+          // best bid): fall back to depth AT the best bid level. These are the
+          // FIFO peers who would be ahead of us in the queue if we placed there.
+          // This gives the scanner a non-zero, honest queue-ahead value instead
+          // of a misleading $0 for markets with clear book depth.
+          queueAheadUsdc = computeQueueAheadUsdc(
+            liveBestBid,
+            liveBestBid,
+            tickSizeForDepth,
+            lookup,
+          );
+        }
       }
     }
 
@@ -969,9 +1051,9 @@ export function createHttpRewardsAdapter({
 
     // Guard: skip markets that start too soon (or have already started).
     // gameStartTime is narrowed to `string` here by the type predicate above.
-    if (!isEventNotStartingTooSoon(gameStartTime, skipMarketsStartingWithinMs ?? 0)) {
+    if (!isEventNotStartingTooSoon(gameStartTime, skipMarketsStartingWithinMs)) {
       const msUntilStart = new Date(gameStartTime).getTime() - Date.now();
-      const threshold = skipMarketsStartingWithinMs ?? 0;
+      const threshold = skipMarketsStartingWithinMs;
       log.debug(
         {
           conditionId: market.conditionId,
@@ -1131,6 +1213,7 @@ export function createHttpRewardsAdapter({
       marketId: market.conditionId,
       yesTokenId,
       noTokenId,
+      tickSize: clobMarket.tickSize,
       minOrderSize: market.rewardsMinSize!,
       clobMinOrderSize: clobMarket.minOrderSize,
       // API returns rewardsMaxSpread as a percentage (e.g. 4.5 = 4.5%).
@@ -1182,13 +1265,11 @@ export function createHttpRewardsAdapter({
     // order (the API returns them tag-by-tag, not globally sorted), causing
     // the early-exit to fire on page 1 and miss all high-rate markets.
     //
-    // When allowedTagSlugs is undefined we make one unfiltered call, which
+    // When allowedTagSlugs is empty we make one unfiltered call, which
     // returns all reward-eligible markets regardless of category.
 
     const tagsToQuery: Array<string | undefined> =
-      allowedTagSlugs !== undefined && allowedTagSlugs.length > 0
-        ? allowedTagSlugs
-        : [undefined];
+      allowedTagSlugs.length > 0 ? allowedTagSlugs : [undefined];
 
     const allCandidates: RewardMarket[] = [];
     const seenConditionIds = new Set<string>(); // deduplicate across tag queries
@@ -1428,6 +1509,17 @@ export function createHttpRewardsAdapter({
    */
   async function refreshActiveSnapshots(
     activeMarketIds: ReadonlySet<string>,
+    /**
+     * Live WS book accessor from the data-feed engine.
+     * When provided, the fast scan uses the in-memory WS book (already used
+     * by the order-manager) instead of making an extra HTTP fetch. This
+     * eliminates the HTTP-vs-WS book discrepancy that could keep a market
+     * active even when the order-manager consistently suppresses orders due
+     * to zone_too_narrow or shield_unsatisfied conditions.
+     * Falls back to HTTP when the WS book is absent for a market (e.g. the
+     * feed hasn't delivered a snapshot yet).
+     */
+    getBook?: (marketId: string) => { bids: ReadonlyMap<number, number>; asks: ReadonlyMap<number, number> } | undefined,
   ): Promise<FetchMarketConfigsResult> {
     const configs: LpMarketConfig[] = [];
     const skipped: SkippedMarket[] = [];
@@ -1474,8 +1566,27 @@ export function createHttpRewardsAdapter({
             // last slow tick, which already kept this market active.
             return { id, snap };
           }
-          const yesBook = await clobAdapter.getOrderbook(yesTokenId).catch(() => undefined);
-          const nextBook: BookData | undefined = yesBook ? { yesBook } : undefined;
+
+          // Prefer the live WS book (same source as the order-manager) so
+          // that the fast-scan evaluation is always consistent with what the
+          // order-manager sees. Fall back to HTTP only when the WS book is
+          // absent (feed not yet initialised for this market).
+          let nextBook: BookData | undefined;
+          const wsBook = getBook?.(id);
+          if (wsBook !== undefined && (wsBook.bids.size > 0 || wsBook.asks.size > 0)) {
+            const bids: OrderbookLevel[] = [...wsBook.bids.entries()]
+              .map(([price, size]) => ({ price, size }))
+              .sort((a, b) => b.price - a.price); // descending
+            const asks: OrderbookLevel[] = [...wsBook.asks.entries()]
+              .map(([price, size]) => ({ price, size }))
+              .sort((a, b) => a.price - b.price); // ascending
+            nextBook = { yesBook: { bids, asks } };
+          } else {
+            // WS book unavailable — fall back to HTTP snapshot.
+            const yesBook = await clobAdapter.getOrderbook(yesTokenId).catch(() => undefined);
+            nextBook = yesBook ? { yesBook } : undefined;
+          }
+
           // Splice fresh book into a new snapshot; other fields are reused
           // by reference — they're cache-owned, read-only from here on.
           const freshSnap: MarketSnapshot = { ...snap, bookData: nextBook };

@@ -1,3 +1,38 @@
+CREATE TABLE "bot_config" (
+	"id" serial PRIMARY KEY NOT NULL,
+	"created_at" timestamp with time zone NOT NULL,
+	"depth_shield_multiplier" numeric NOT NULL,
+	"depth_shield_min_usdc" numeric NOT NULL,
+	"max_dump_slippage" numeric NOT NULL,
+	"total_capital" numeric NOT NULL,
+	"bypass_min_order_size_check" boolean NOT NULL,
+	"poll_interval_ms" integer NOT NULL,
+	"fast_scan_interval_ms" integer,
+	"min_rate_per_day" numeric NOT NULL,
+	"max_active_markets" integer NOT NULL,
+	"allowed_tag_slugs" text,
+	"skip_markets_starting_within_hours" numeric,
+	"absent_scan_tolerance" integer,
+	"max_maker_fee_bps" integer,
+	"hysteresis_margin_pct" numeric,
+	"params_change_deadband_pct" numeric,
+	"anomaly_cooldown_ms" integer NOT NULL,
+	"anomaly_threshold" numeric NOT NULL,
+	"tick_interval_ms" integer NOT NULL,
+	"unwind_interval_ms" integer NOT NULL
+);
+--> statement-breakpoint
+CREATE TABLE "bot_control" (
+	"id" text PRIMARY KEY DEFAULT 'singleton' NOT NULL,
+	"status" text DEFAULT 'stopped' NOT NULL,
+	"pending_command" text,
+	"active_config_id" integer,
+	"last_started_at" timestamp with time zone,
+	"last_stopped_at" timestamp with time zone,
+	"crash_reason" text,
+	"updated_at" timestamp with time zone NOT NULL
+);
+--> statement-breakpoint
 CREATE TABLE "circuit_reset_events" (
 	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "circuit_reset_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
 	"market_id" text NOT NULL,
@@ -20,6 +55,7 @@ CREATE TABLE "fill_events" (
 	"side" text NOT NULL,
 	"price" numeric NOT NULL,
 	"filled_size" numeric NOT NULL,
+	"transaction_hash" text,
 	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint

@@ -6,6 +6,7 @@ import {
   Activity,
   Clock,
   LayoutDashboard,
+  Settings,
   TrendingUp,
   Wallet,
 } from "lucide-react";
@@ -22,6 +23,7 @@ const nav = [
   { href: "/history", label: "History", icon: Clock },
   { href: "/orders", label: "Orders", icon: TrendingUp },
   { href: "/positions", label: "Positions", icon: Wallet },
+  { href: "/settings", label: "Settings", icon: Settings },
 ] as const;
 
 export function Sidebar(): React.JSX.Element {

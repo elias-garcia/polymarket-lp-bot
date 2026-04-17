@@ -1,0 +1,156 @@
+export const dynamic = "force-dynamic";
+
+import { getDb } from "@/lib/db";
+import { NextResponse } from "next/server";
+import * as schema from "@polymarket/bot/src/db/schema";
+import { desc, eq } from "drizzle-orm";
+
+/**
+ * GET /api/config
+ *
+ * Returns the current bot configuration and supervisor status.
+ * Response shape:
+ * {
+ *   config: BotConfigRow | null,   // latest saved config (null = using hardcoded defaults)
+ *   control: BotControlRow,         // supervisor singleton (status, pendingCommand, …)
+ * }
+ */
+export async function GET(): Promise<Response> {
+  const db = getDb();
+
+  try {
+    const [configRows, controlRows] = await Promise.all([
+      db
+        .select()
+        .from(schema.botConfig)
+        .orderBy(desc(schema.botConfig.id))
+        .limit(1),
+      db
+        .select()
+        .from(schema.botControl)
+        .where(eq(schema.botControl.id, "singleton"))
+        .limit(1),
+    ]);
+
+    const config = configRows[0] ?? null;
+    const control = controlRows[0] ?? {
+      id: "singleton",
+      status: "stopped",
+      pendingCommand: null,
+      activeConfigId: null,
+      lastStartedAt: null,
+      lastStoppedAt: null,
+      crashReason: null,
+      updatedAt: new Date(),
+    };
+
+    return NextResponse.json({ config, control });
+  } catch (err) {
+    console.error("GET /api/config error:", err);
+    return NextResponse.json(
+      { error: "Failed to load bot config" },
+      { status: 500 },
+    );
+  }
+}
+
+/**
+ * POST /api/config
+ *
+ * Save a new bot-config version and queue a restart command so the supervisor
+ * picks up the new values.
+ *
+ * Body: all tunable fields (see BotConfigRow minus id/createdAt).
+ * Returns: { configId: number } — the id of the newly inserted row.
+ */
+export async function POST(request: Request): Promise<Response> {
+  const db = getDb();
+
+  let body: Record<string, unknown>;
+  try {
+    body = (await request.json()) as Record<string, unknown>;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+
+  // Basic presence validation — every required field must be present.
+  const required = [
+    "depthShieldMultiplier", "depthShieldMinUsdc", "maxDumpSlippage",
+    "totalCapital", "bypassMinOrderSizeCheck",
+    "pollIntervalMs", "minRatePerDay", "maxActiveMarkets",
+    "anomalyCooldownMs", "anomalyThreshold",
+    "tickIntervalMs", "unwindIntervalMs",
+  ] as const;
+
+  for (const field of required) {
+    if (body[field] === undefined || body[field] === null) {
+      return NextResponse.json(
+        { error: `Missing required field: ${field}` },
+        { status: 400 },
+      );
+    }
+  }
+
+  try {
+    // Insert new config row.
+    const [inserted] = await db
+      .insert(schema.botConfig)
+      .values({
+        createdAt: new Date(),
+        depthShieldMultiplier: String(body.depthShieldMultiplier),
+        depthShieldMinUsdc: String(body.depthShieldMinUsdc),
+        maxDumpSlippage: String(body.maxDumpSlippage),
+        totalCapital: String(body.totalCapital),
+        bypassMinOrderSizeCheck: Boolean(body.bypassMinOrderSizeCheck),
+        pollIntervalMs: Number(body.pollIntervalMs),
+        fastScanIntervalMs: body.fastScanIntervalMs != null
+          ? Number(body.fastScanIntervalMs) : null,
+        minRatePerDay: String(body.minRatePerDay),
+        maxActiveMarkets: Number(body.maxActiveMarkets),
+        // body.allowedTagSlugs is already a JSON string from the client.
+        // Pass it through as-is; null means "use default", "[]" means "no filter".
+        allowedTagSlugs: typeof body.allowedTagSlugs === "string" ? body.allowedTagSlugs : null,
+        skipMarketsStartingWithinHours: body.skipMarketsStartingWithinHours != null
+          ? String(body.skipMarketsStartingWithinHours) : null,
+        absentScanTolerance: body.absentScanTolerance != null
+          ? Number(body.absentScanTolerance) : null,
+        maxMakerFeeBps: body.maxMakerFeeBps != null
+          ? Number(body.maxMakerFeeBps) : null,
+        hysteresisMarginPct: body.hysteresisMarginPct != null
+          ? String(body.hysteresisMarginPct) : null,
+        paramsChangeDeadbandPct: body.paramsChangeDeadbandPct != null
+          ? String(body.paramsChangeDeadbandPct) : null,
+        anomalyCooldownMs: Number(body.anomalyCooldownMs),
+        anomalyThreshold: String(body.anomalyThreshold),
+        tickIntervalMs: Number(body.tickIntervalMs),
+        unwindIntervalMs: Number(body.unwindIntervalMs),
+      })
+      .returning({ id: schema.botConfig.id });
+
+    const configId = inserted!.id;
+
+    // Queue restart so the supervisor applies the new config.
+    const now = new Date();
+    await db
+      .insert(schema.botControl)
+      .values({
+        id: "singleton",
+        status: "running",
+        pendingCommand: "restart",
+        activeConfigId: configId,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: schema.botControl.id,
+        set: { pendingCommand: "restart", updatedAt: now },
+      });
+
+    return NextResponse.json({ configId });
+  } catch (err) {
+    console.error("POST /api/config error:", err);
+    return NextResponse.json(
+      { error: "Failed to save config" },
+      { status: 500 },
+    );
+  }
+}

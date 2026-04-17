@@ -49,8 +49,7 @@ export type LpConfig = {
    * Scaling with volume: at 10% a $1,120/day market requires ~$112 of shield.
    * The rewards-zone boundary acts as a natural ceiling — if the shield can't
    * be satisfied within the zone, the order is skipped entirely.
-   *
-   * 0 = disabled.
+   * Combined with `depthShieldMinUsdc` via max(), so both always apply.
    * Suggested: 0.10 (10% of 24h volume).
    */
   depthShieldMultiplier: number;
@@ -118,32 +117,32 @@ export type RewardScannerConfig = {
    * Fast tick — how often to re-fetch the order book for currently-active
    * markets and re-evaluate them against the cached metadata snapshot.
    * Catches stuck-shield / thin-dump-book / spread-blowout conditions on
-   * a 30-sec cadence instead of waiting up to `pollIntervalMs` for the
-   * next slow refresh. Set to 0 or undefined to disable the fast tick.
+   * a shorter cadence instead of waiting up to `pollIntervalMs` for the
+   * next slow refresh. Must be less than `pollIntervalMs`.
    * Suggested: 30_000.
    */
-  fastScanIntervalMs?: number;
+  fastScanIntervalMs: number;
   /** Minimum daily reward pool (USDC) to consider a market. */
   minRatePerDay: number;
   /** Max number of markets to run simultaneously. */
   maxActiveMarkets: number;
   /**
-   * Optional tag slug whitelist for category filtering.
+   * Tag slug whitelist for category filtering.
    * Values are passed as repeatable `tag_slug` query params to the rewards API.
    * Common slugs: "sports", "soccer", "basketball", "nfl", "nba", "baseball",
    *               "hockey", "esports", "politics", "crypto", "science".
-   * When undefined, no tag filter is applied (all reward-eligible markets).
+   * Empty array = no tag filter (all reward-eligible markets).
    * Example: ["sports", "esports"] — only sports and esports markets.
    */
-  allowedTagSlugs?: string[];
+  allowedTagSlugs: string[];
   /**
    * Skip markets whose event starts within this many hours from now.
    * Prevents adding a market that will be removed on the next scanner cycle
    * without ever quoting, wasting a slot and burning a CLOB-enrich call.
    * Applies only to markets with a non-null `game_start_time`.
-   * When undefined, only already-started markets are skipped.
+   * Suggested: 8 (skip markets starting within the next 8 hours).
    */
-  skipMarketsStartingWithinHours?: number;
+  skipMarketsStartingWithinHours: number;
   /**
    * Number of consecutive scans a currently-active market must be absent from
    * the rewards API before it is removed. Protects against transient API blips
@@ -151,40 +150,33 @@ export type RewardScannerConfig = {
    *
    * A value of 2 means the market survives 1 missed scan and is only removed
    * if it is still absent on the following scan (~10 min with a 5 min poll).
-   * Set to 1 to remove immediately (original behaviour).
-   *
-   * Default: 2.
+   * Set to 1 to remove immediately.
    */
-  absentScanTolerance?: number;
+  absentScanTolerance: number;
   /**
    * Maximum maker fee in basis points to accept for a market.
    * Markets with a higher maker_base_fee from the CLOB are skipped — even a
    * single adverse fill at 1000 bps (10%) wipes out many hours of LP rewards.
    * Most genuine reward markets carry 0 bps. Suggested: 50 (0.5%).
-   * When undefined, no cap is applied.
+   * Use a high value (e.g. 10_000 = 100%) to accept markets at any fee rate.
    */
-  maxMakerFeeBps?: number;
+  maxMakerFeeBps: number;
   /**
    * Hysteresis — a challenger must beat the incumbent by at least this
    * percent of the incumbent's composite score to evict it. Kills the
    * 2.75↔2.76 thrash where two markets swap slot every scan.
-   * Set 0 to disable (pure top-N). Suggested: 15.
+   * A value of 0 degenerates to strict top-N (any improvement evicts).
+   * Suggested: 15.
    */
-  hysteresisMarginPct?: number;
-  /**
-   * Hysteresis — after a market is removed it cannot re-enter the active
-   * set for this many milliseconds. Prevents noisy flip-flopping when
-   * score fluctuates around the cutoff.
-   * Set 0 to disable. Suggested: 10 min (600_000).
-   */
-  removalCooldownMs?: number;
+  hysteresisMarginPct: number;
   /**
    * Hysteresis — skip emitting a `toUpdate` event unless at least one
    * tracked reward parameter (ratePerDay, competitiveness, rewardsMaxSpread)
    * changed by more than this percent. Suppresses re-quote churn from tiny
-   * API ticks. Set 0 to disable (any delta counts). Suggested: 2.
+   * API ticks. A value of 0 means any change triggers an update.
+   * Suggested: 2.
    */
-  paramsChangeDeadbandPct?: number;
+  paramsChangeDeadbandPct: number;
 };
 
 // ─── Risk Config ─────────────────────────────────────────────────────
@@ -213,6 +205,15 @@ type LpMarketConfigBase = {
   yesTokenId: string;
   /** NO outcome token ID (from CLOB API). */
   noTokenId: string;
+  /**
+   * Minimum price increment from the CLOB API (e.g. 0.01 or 0.001).
+   * Used by the LP spread and order-manager engines to snap prices to the
+   * correct grid. Must come from the CLOB API — the WS only emits
+   * `tick_size_change` when it changes, so markets that have always had a
+   * non-default tick never trigger that event and would stay at the 0.01
+   * default if we didn't carry the correct value here.
+   */
+  tickSize: number;
   /** Minimum order size in tokens to qualify for rewards (from rewards API rewards_min_size). */
   minOrderSize: number;
   /**

@@ -11,17 +11,25 @@ type TradeMessage = Extract<UserMessage, { event_type: "trade" }>;
 /**
  * Fill Handler Engine (LP — detect-and-flag only).
  *
- * When the WS user feed reports a trade that matched one of our LP orders:
- *   1. Emit `order:filled` so the state store updates `activeOrders` / metrics.
- *   2. Emit `market:phase-changed` (→ FILL_TRIPPED) + `market:fill-tripped`.
- *      The market is permanently hostile this session: order-manager cancels
- *      all resting LP orders, reward scanner frees the slot.
- *   3. Emit `position:opened` so the reducer grows `state.openPositions[tokenId]`
- *      with the filled size and weighted-avg price.
+ * Two-phase approach: parse on MATCHED, act on MINED.
  *
- * Unwinding is owned by a separate engine (unwind-engine) that iterates
- * `state.openPositions` on a timer and submits FAK SELLs — no retry logic
- * lives here.
+ * MATCHED (off-chain): Polymarket has matched the trade internally and sent
+ *   it to the on-chain executor. We parse which fills are ours and stash
+ *   them in `pendingFills` — but emit NO events and write NOTHING to the DB.
+ *   Ghost fills (MATCHED but tx reverted or never submitted) never make it past
+ *   this stage, so no stale data accumulates.
+ *
+ * MINED (on-chain): the transaction is confirmed in a block and `transaction_hash`
+ *   is present. We look up the stashed fill, emit all domain events (order:filled,
+ *   market:phase-changed, market:fill-tripped, position:opened), and hand off to
+ *   the unwind engine. Every DB write is therefore tied to a real on-chain event.
+ *
+ * FAILED (permanent): the tx was permanently rejected. We remove the pending fill
+ *   and log a warning. No events, no DB writes — as if the match never happened.
+ *
+ * RETRYING / CONFIRMED: ignored. RETRYING keeps the pending fill alive; the
+ *   eventual MINED (or FAILED) resolves it. CONFIRMED is terminal success but
+ *   we already acted on MINED.
  *
  * Two fill paths are recognized:
  *   a) Normal maker fill: our orderId appears in `maker_orders[]`.
@@ -46,15 +54,6 @@ export function createFillHandlerEngine({
   log,
 }: FillHandlerEngineDeps): Engine {
   /**
-   * Dedup set for WS trade events. Polymarket delivers one message per status
-   * transition (MATCHED → MINED → CONFIRMED) and may replay MATCHED on
-   * reconnect. We only act on MATCHED and ignore duplicates.
-   *
-   * Cleared on stop(). Size is bounded by trades per session — no active eviction.
-   */
-  const processedTradeIds = new Set<string>();
-
-  /**
    * Independent record of every LP order we placed, keyed by orderId.
    * Survives the cancel race: `reconcileOrders` may remove an already-filled
    * order from `state.activeOrders` BEFORE the WS fill event arrives. This
@@ -65,6 +64,36 @@ export function createFillHandlerEngine({
    */
   type PlacedOrder = { side: "BUY" | "SELL"; marketId: string; tokenId: string };
   const placedOrders = new Map<string, PlacedOrder>();
+
+  /**
+   * Fills parsed from MATCHED events, waiting for on-chain confirmation.
+   * Key: WS trade ID. Value: everything needed to emit domain events on MINED.
+   * Entries are removed on MINED (success) or FAILED (permanent failure).
+   * Cleared on stop().
+   */
+  type PendingFill = {
+    marketId: string;
+    tokenId: string;
+    negRisk: boolean;
+    makerFeeRate: number;
+    tickSize: number;
+    minOrderSize: number;
+    /** Per-maker-order fills for granular order:filled events (Path B).
+     *  Single-element for Path A (negRisk taker). */
+    fills: Array<{ orderId: string; side: "BUY" | "SELL"; price: number; size: number }>;
+    /** Weighted-average fill price across all our fills in this trade. */
+    avgPrice: number;
+    /** Total filled size across all our fills in this trade. */
+    totalSize: number;
+    /** Dominant side (BUY for LP fills, occasionally SELL). */
+    side: "BUY" | "SELL";
+    /** Market phase at the time of MATCHED — used to avoid double-tripping. */
+    phaseAtMatch: import("../domain/state").MarketPhase;
+    matchTimestamp: Date;
+  };
+  const pendingFills = new Map<string, PendingFill>();
+
+  // ─── Trade message handler ───────────────────────────────────────
 
   function handleTrade(msg: TradeMessage): void {
     log.info(
@@ -80,16 +109,26 @@ export function createFillHandlerEngine({
       "Fill handler: trade event received",
     );
 
-    // Only act on the first MATCHED; MINED/CONFIRMED are informational.
-    if (msg.status !== "MATCHED") {
-      log.debug({ tradeId: msg.id, status: msg.status }, "Fill handler: non-MATCHED — skipping");
-      return;
+    switch (msg.status) {
+      case "MATCHED": return handleMatched(msg);
+      case "MINED":   return handleMined(msg);
+      case "FAILED":  return handleFailed(msg);
+      // RETRYING: tx failed but Polymarket will resubmit — keep pending fill alive.
+      // CONFIRMED: terminal success, already handled on MINED.
+      default:
+        log.debug({ tradeId: msg.id, status: msg.status }, "Fill handler: status ignored");
     }
-    if (processedTradeIds.has(msg.id)) {
+  }
+
+  /**
+   * MATCHED — parse which fills are ours and stash in pendingFills.
+   * No domain events, no DB writes. Ghost fills die here silently.
+   */
+  function handleMatched(msg: TradeMessage): void {
+    if (pendingFills.has(msg.id)) {
       log.warn({ tradeId: msg.id }, "Fill handler: duplicate MATCHED — ignoring");
       return;
     }
-    processedTradeIds.add(msg.id);
 
     const marketId = msg.market;
     const state = store.getState();
@@ -104,15 +143,12 @@ export function createFillHandlerEngine({
           knownMarkets: Object.keys(state.markets),
           knownConfigs: Object.keys(state.marketConfigs),
         },
-        "Fill handler: fill received for UNKNOWN market — ignoring",
+        "Fill handler: MATCHED for unknown market — ignoring",
       );
       return;
     }
 
-    // ── Path A: negRisk cross-side taker fill ───────────────────────────
-    // Our BUY YES matched a SELL NO as TAKER — post_only not enforced by CLOB
-    // on complementary negRisk matches. The bot's orderId is in taker_order_id
-    // (not in maker_orders), so the normal loop below would miss it.
+    // ── Path A: negRisk cross-side taker fill ───────────────────────
     const takerEntry = placedOrders.get(msg.taker_order_id);
     if (takerEntry !== undefined && takerEntry.marketId === marketId) {
       log.warn(
@@ -124,35 +160,29 @@ export function createFillHandlerEngine({
           tradeSize: msg.size,
           marketPhase: market.phase,
         },
-        "Fill handler: LP order filled as TAKER (negRisk complementary match)",
+        "Fill handler: LP order MATCHED as TAKER (negRisk complementary) — awaiting MINED",
       );
-
-      emitFill({
-        orderId: msg.taker_order_id,
+      pendingFills.set(msg.id, {
         marketId,
         tokenId: marketConfig.yesTokenId,
         negRisk: marketConfig.negRisk,
         makerFeeRate: marketConfig.makerFeeRate,
         tickSize: market.tickSize,
         minOrderSize: marketConfig.clobMinOrderSize,
+        fills: [{ orderId: msg.taker_order_id, side: takerEntry.side, price: msg.price, size: msg.size }],
+        avgPrice: msg.price,
+        totalSize: msg.size,
         side: takerEntry.side,
-        price: msg.price,
-        filledSize: msg.size,
-        tradeTimestamp: new Date(msg.timestamp),
-        currentPhase: market.phase,
+        phaseAtMatch: market.phase,
+        matchTimestamp: new Date(msg.timestamp),
       });
       return;
     }
 
-    // ── Path B: normal maker fill ───────────────────────────────────────
-    // `maker_orders` includes BOTH sides of a binary match — our LP order
-    // AND the counterparty's complementary order. Filter to orderIds we own.
+    // ── Path B: normal maker fill ────────────────────────────────────
     const makerOrders = msg.maker_orders ?? [];
     if (makerOrders.length === 0) {
-      log.warn(
-        { tradeId: msg.id, marketId },
-        "Fill handler: trade has no maker_orders — cannot identify filled order",
-      );
+      log.warn({ tradeId: msg.id, marketId }, "Fill handler: MATCHED has no maker_orders — ignoring");
       return;
     }
 
@@ -164,118 +194,117 @@ export function createFillHandlerEngine({
       return undefined;
     };
 
-    const ourFills: Array<{ price: number; size: number }> = [];
-    let totalFilledSize = 0;
-    let ourFillSide: "BUY" | "SELL" = "BUY";
+    const ourFills: Array<{ orderId: string; side: "BUY" | "SELL"; price: number; size: number }> = [];
 
     for (const makerOrder of makerOrders) {
-      const orderId = makerOrder.order_id;
-      const filledSize = makerOrder.matched_amount;
-      const price = makerOrder.price;
-
-      const makerSide = lookupMakerSide(orderId);
+      const makerSide = lookupMakerSide(makerOrder.order_id);
       if (makerSide === undefined) {
-        log.debug({ tradeId: msg.id, orderId }, "Fill handler: maker order not ours — skipping");
+        log.debug({ tradeId: msg.id, orderId: makerOrder.order_id }, "Fill handler: maker order not ours — skipping");
         continue;
       }
-
-      log.info(
-        { marketId, tradeId: msg.id, orderId, makerSide, price, filledSize },
-        market.phase === "FILL_TRIPPED"
-          ? "Fill handler: additional partial fill on already-tripped market"
-          : "LP maker order filled — tripping market and recording position",
-      );
-
-      // Emit order:filled per maker order so state + event log stay granular.
-      bus.emit("order:filled", {
-        orderId,
-        marketId,
-        tokenId: marketConfig.yesTokenId,
-        side: makerSide,
-        price,
-        filledSize,
-        timestamp: new Date(msg.timestamp),
-      });
-
-      totalFilledSize += filledSize;
-      ourFills.push({ price, size: filledSize });
-      ourFillSide = makerSide;
+      ourFills.push({ orderId: makerOrder.order_id, side: makerSide, price: makerOrder.price, size: makerOrder.matched_amount });
     }
 
-    if (totalFilledSize === 0) return;
+    if (ourFills.length === 0) return;
 
-    const avgFillPrice = computeWeightedFillPrice(ourFills);
-    const midpoint = market.midpoint;
-    const fillCost = computeFillCost(ourFillSide, avgFillPrice, midpoint);
+    const avgPrice = computeWeightedFillPrice(ourFills.map((f) => ({ price: f.price, size: f.size })));
+    const totalSize = ourFills.reduce((sum, f) => sum + f.size, 0);
+    const side = ourFills[ourFills.length - 1]!.side;
+    const fillCost = computeFillCost(side, avgPrice, market.midpoint);
 
     log.info(
-      {
-        marketId,
-        tradeId: msg.id,
-        fillCost: fillCost.toFixed(4),
-        midpoint: midpoint.toFixed(4),
-        avgFillPrice: avgFillPrice.toFixed(4),
-        totalFilledSize,
-      },
+      { marketId, tradeId: msg.id, fillCost: fillCost.toFixed(4), avgPrice: avgPrice.toFixed(4), totalSize },
       fillCost > 0
-        ? "Adverse fill — unwind engine will drain position"
-        : "Favorable fill — unwind engine will still drain to stay flat",
+        ? "LP maker order MATCHED (adverse) — awaiting MINED before acting"
+        : "LP maker order MATCHED (favorable) — awaiting MINED before acting",
     );
 
-    // Trip + record position. order:filled events were already emitted per maker.
-    tripAndRecord({
+    pendingFills.set(msg.id, {
       marketId,
       tokenId: marketConfig.yesTokenId,
       negRisk: marketConfig.negRisk,
       makerFeeRate: marketConfig.makerFeeRate,
       tickSize: market.tickSize,
       minOrderSize: marketConfig.clobMinOrderSize,
-      side: ourFillSide,
-      price: avgFillPrice,
-      size: totalFilledSize,
-      currentPhase: market.phase,
+      fills: ourFills,
+      avgPrice,
+      totalSize,
+      side,
+      phaseAtMatch: market.phase,
+      matchTimestamp: new Date(msg.timestamp),
     });
+  }
+
+  /**
+   * MINED — the transaction landed on-chain. Act on the pending fill:
+   * emit order:filled (with tx hash), trip the market, record the position.
+   */
+  function handleMined(msg: TradeMessage): void {
+    const pending = pendingFills.get(msg.id);
+    if (pending === undefined) {
+      log.debug({ tradeId: msg.id }, "Fill handler: MINED for untracked trade — ignoring");
+      return;
+    }
+    pendingFills.delete(msg.id);
+
+    const txHash = msg.transaction_hash ?? "";
+    if (!txHash) {
+      log.warn({ tradeId: msg.id }, "Fill handler: MINED has no transaction_hash — acting anyway");
+    }
+
+    log.info(
+      { tradeId: msg.id, txHash, marketId: pending.marketId, totalSize: pending.totalSize },
+      "Fill handler: fill MINED — emitting domain events",
+    );
+
+    // Emit one order:filled per individual maker order (granular event log).
+    for (const fill of pending.fills) {
+      bus.emit("order:filled", {
+        orderId: fill.orderId,
+        marketId: pending.marketId,
+        tokenId: pending.tokenId,
+        side: fill.side,
+        price: fill.price,
+        filledSize: fill.size,
+        transactionHash: txHash,
+        timestamp: new Date(msg.timestamp),
+      });
+    }
+
+    // Read current phase — could differ from phaseAtMatch if another fill landed first.
+    const currentPhase = store.getState().markets[pending.marketId]?.phase ?? pending.phaseAtMatch;
+    tripAndRecord({
+      marketId: pending.marketId,
+      tokenId: pending.tokenId,
+      negRisk: pending.negRisk,
+      makerFeeRate: pending.makerFeeRate,
+      tickSize: pending.tickSize,
+      minOrderSize: pending.minOrderSize,
+      side: pending.side,
+      price: pending.avgPrice,
+      size: pending.totalSize,
+      currentPhase,
+    });
+  }
+
+  /**
+   * FAILED — the tx was permanently rejected by the chain. The fill never
+   * actually happened; drop the pending entry and move on. No events, no DB writes.
+   */
+  function handleFailed(msg: TradeMessage): void {
+    const pending = pendingFills.get(msg.id);
+    if (pending === undefined) {
+      log.debug({ tradeId: msg.id }, "Fill handler: FAILED for untracked trade — ignoring");
+      return;
+    }
+    pendingFills.delete(msg.id);
+    log.warn(
+      { tradeId: msg.id, marketId: pending.marketId, totalSize: pending.totalSize },
+      "Fill handler: fill FAILED on-chain — discarding pending fill (no position recorded)",
+    );
   }
 
   // ─── Helpers ─────────────────────────────────────────────────────
-
-  /** Path A: emit order:filled AND trip+record in one shot. */
-  function emitFill(p: {
-    orderId: string;
-    marketId: string;
-    tokenId: string;
-    negRisk: boolean;
-    makerFeeRate: number;
-    tickSize: number;
-    minOrderSize: number;
-    side: "BUY" | "SELL";
-    price: number;
-    filledSize: number;
-    tradeTimestamp: Date;
-    currentPhase: import("../domain/state").MarketPhase;
-  }): void {
-    bus.emit("order:filled", {
-      orderId: p.orderId,
-      marketId: p.marketId,
-      tokenId: p.tokenId,
-      side: p.side,
-      price: p.price,
-      filledSize: p.filledSize,
-      timestamp: p.tradeTimestamp,
-    });
-    tripAndRecord({
-      marketId: p.marketId,
-      tokenId: p.tokenId,
-      negRisk: p.negRisk,
-      makerFeeRate: p.makerFeeRate,
-      tickSize: p.tickSize,
-      minOrderSize: p.minOrderSize,
-      side: p.side,
-      price: p.price,
-      size: p.filledSize,
-      currentPhase: p.currentPhase,
-    });
-  }
 
   /** Emit market:fill-tripped (once) + position:opened. */
   function tripAndRecord(p: {
@@ -352,13 +381,13 @@ export function createFillHandlerEngine({
         }
       });
 
-      log.info({}, "LP Fill handler engine started (detect-and-flag mode)");
+      log.info({}, "LP Fill handler engine started (MINED-only mode)");
     },
 
     async stop(): Promise<void> {
       bus.removeListener("order:placed", onOrderPlaced);
       await wsAdapter.disconnect();
-      processedTradeIds.clear();
+      pendingFills.clear();
       placedOrders.clear();
       log.info({}, "LP Fill handler engine stopped");
     },

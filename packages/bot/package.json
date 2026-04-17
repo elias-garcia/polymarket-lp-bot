@@ -9,7 +9,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prebuild": "rm -rf dist",
     "prestart": "npm run build && npm run db:migrate",
-    "start": "node dist/main.js",
+    "start": "node dist/supervisor.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",

@@ -8,7 +8,6 @@ import {
   isEventNotStartingTooSoon,
   isMakerFeeAcceptable,
   canEvictByScore,
-  isInRemovalCooldown,
   hasParamsChangedBeyondDeadband,
 } from "../../src/pure/market-filter";
 
@@ -164,9 +163,9 @@ describe("isEventNotStartingTooSoon", () => {
 // ── isMakerFeeAcceptable ──────────────────────────────────────────────────────
 
 describe("isMakerFeeAcceptable", () => {
-  it("returns true when maxBps is undefined (no cap)", () => {
-    expect(isMakerFeeAcceptable(1000, undefined)).toBe(true);
-    expect(isMakerFeeAcceptable(0, undefined)).toBe(true);
+  it("returns true when maxBps is very large (effectively no cap)", () => {
+    expect(isMakerFeeAcceptable(1000, 10_000)).toBe(true);
+    expect(isMakerFeeAcceptable(0, 10_000)).toBe(true);
   });
 
   it("returns true when fee is at or below the cap", () => {
@@ -219,36 +218,6 @@ describe("canEvictByScore", () => {
     expect(canEvictByScore(10, 20, NaN)).toBe(false);
     expect(canEvictByScore(10, 20, -5)).toBe(false);
     expect(canEvictByScore(Infinity, 100, 15)).toBe(false);
-  });
-});
-
-// ── isInRemovalCooldown ──────────────────────────────────────────────────────
-
-describe("isInRemovalCooldown", () => {
-  const NOW = 1_000_000;
-
-  it("returns false when removedAt is undefined (never removed)", () => {
-    expect(isInRemovalCooldown(undefined, 10_000, NOW)).toBe(false);
-  });
-
-  it("returns true while inside the cooldown window", () => {
-    expect(isInRemovalCooldown(NOW - 1_000, 10_000, NOW)).toBe(true);
-    expect(isInRemovalCooldown(NOW - 9_999, 10_000, NOW)).toBe(true);
-  });
-
-  it("returns false exactly at and after the cooldown boundary", () => {
-    expect(isInRemovalCooldown(NOW - 10_000, 10_000, NOW)).toBe(false);
-    expect(isInRemovalCooldown(NOW - 10_001, 10_000, NOW)).toBe(false);
-  });
-
-  it("returns false when cooldownMs is zero or negative", () => {
-    expect(isInRemovalCooldown(NOW - 1, 0, NOW)).toBe(false);
-    expect(isInRemovalCooldown(NOW - 1, -100, NOW)).toBe(false);
-  });
-
-  it("returns false on non-finite cooldownMs", () => {
-    expect(isInRemovalCooldown(NOW - 1, NaN, NOW)).toBe(false);
-    expect(isInRemovalCooldown(NOW - 1, Infinity, NOW)).toBe(false);
   });
 });
 

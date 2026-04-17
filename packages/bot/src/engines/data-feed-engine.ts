@@ -142,6 +142,16 @@ export function createDataFeedEngine({
       return;
     }
 
+    // Detect whether the book was absent or empty before this snapshot.
+    // This happens on the first snapshot after a fresh WS subscription (e.g. a
+    // market that was removed then re-added by the scanner). We need to know so
+    // we can force-emit midpoint:updated even when the price hasn't changed —
+    // lp-spread-engine may have bailed out with "Live book not yet available"
+    // and is waiting for any midpoint event to retry.
+    const existingBook = marketBooks.get(msg.market);
+    const bookWasEmpty = existingBook === undefined
+      || (existingBook.bids.size === 0 && existingBook.asks.size === 0);
+
     // Rebuild the depth maps from scratch on each full snapshot
     const book = ensureBook(msg.market);
     book.bids.clear();
@@ -164,7 +174,9 @@ export function createDataFeedEngine({
     }
     if (bestAsk === Infinity) bestAsk = 0;
 
-    emitMidpointIfChanged(msg.market, market, bestBid, bestAsk, new Date());
+    // Force-emit on the first snapshot so lp-spread can retry even if the
+    // price is unchanged from the last time this market was active.
+    emitMidpointIfChanged(msg.market, market, bestBid, bestAsk, new Date(), bookWasEmpty);
   }
 
   // ─── price_change — use best_bid/best_ask from the message ────
@@ -285,6 +297,7 @@ export function createDataFeedEngine({
     bestBid: number,
     bestAsk: number,
     timestamp: Date,
+    forceEmit = false,
   ): void {
     if (bestBid <= 0 || bestAsk <= 0) {
       log.info(
@@ -305,7 +318,13 @@ export function createDataFeedEngine({
     // previously stored midpoint, so no event fires and market.bestAsk stays stale
     // at 0.61 in state. Downstream engines (lp-spread, order-manager) then compute
     // wrong prices and the cross-spread guard uses the wrong threshold.
-    if (mid === market.midpoint && bestBid === market.bestBid && bestAsk === market.bestAsk) {
+    //
+    // forceEmit bypasses this guard — used by handleBookSnapshot when a market's
+    // book transitions from empty → populated after a fresh WS subscription. In
+    // that case lp-spread may have bailed out with "Live book not yet available"
+    // while the market was still ACTIVE, and needs this event to retry even if
+    // the price hasn't moved.
+    if (!forceEmit && mid === market.midpoint && bestBid === market.bestBid && bestAsk === market.bestAsk) {
       log.info(
         { marketId, mid, bestBid, bestAsk },
         "emitMidpointIfChanged: midpoint and best bid/ask unchanged — no event emitted",
