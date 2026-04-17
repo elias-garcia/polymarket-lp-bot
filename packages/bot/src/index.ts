@@ -350,20 +350,12 @@ async function main(): Promise<void> {
     log: log.child("position-reconciler"),
     walletAddress: positionWallet,
   });
-  // Start with an empty market set so the tick engine has nothing to act on
-  // until the reward scanner's first poll completes with fresh configs.
-  //
-  // Why: without this, reconcile() restores DB market configs (which contain
-  // stale computed values like shieldUsdc) directly into state. The tick engine
-  // fires within milliseconds of startup and could place orders with the old
-  // config before the scanner's first HTTP fetch returns. For example, if the
-  // user increased depthShieldMultiplier before restarting, the new shield
-  // wouldn't take effect until the scanner's second scan at the earliest.
-  //
-  // The scanner's onReady() fires its first scan() immediately after engines
-  // start, so the blank window is only as long as a single rewards-API round
-  // trip (~1-2 s). openPositions is kept so the unwind engine can drain any
-  // carried-over positions right away without waiting for the scanner.
+  // Both maps start empty: the reconciler already disabled all market_configs
+  // rows in DB and cancelled any stale CLOB orders. The reward scanner's
+  // onReady() fires its first scan() immediately after engines start (~1-2 s
+  // round trip) and will re-populate both state and DB with a fresh desired
+  // set. openPositions is kept so the unwind engine can drain any carried-over
+  // long positions right away without waiting for the scanner.
   const seededState = { markets: {}, marketConfigs: {}, openPositions };
 
   // ── 3. Start Event Logger ──────────────────────────────────────────

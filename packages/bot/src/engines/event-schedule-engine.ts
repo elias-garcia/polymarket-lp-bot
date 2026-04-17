@@ -43,6 +43,19 @@ export function createEventScheduleEngine({
 
     // ─── ELIGIBLE → ACTIVE ─────────────────────────────────────────
     // When a market is ELIGIBLE and has received its first midpoint, activate it.
+    //
+    // Guard: the market must still be in marketConfigs. A market can be ELIGIBLE
+    // in state.markets but no longer in marketConfigs when:
+    //   • The scanner evicted it from its desired set in the same markets:refreshed
+    //     cycle that (re)activated other markets. The reducer leaves evicted markets
+    //     in state.markets as ELIGIBLE (they're not in the payload, so untouched),
+    //     but the scanner has already replaced marketConfigs with the new desired set.
+    //   • Example: reconciler loaded 14 markets from DB as ELIGIBLE; scanner
+    //     added 15 (outranking one old market); that outranked market stayed
+    //     ELIGIBLE in state.markets but wasn't in the new marketConfigs. When WS
+    //     delivered its next midpoint it would have gone ACTIVE → ghost 16th market.
+    if (state.marketConfigs[marketId] === undefined) return;
+
     if (market.phase === "ELIGIBLE" && market.midpoint > 0) {
       log.info({ marketId }, "Market eligible and has midpoint — activating for LP quoting");
       const event: MarketPhaseChangedEvent = {

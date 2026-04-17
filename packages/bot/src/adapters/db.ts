@@ -136,6 +136,13 @@ export type DbAdapter = {
    */
   updateMarketConfigStatus(marketId: string, status: MarketPhase): Promise<void>;
 
+  /**
+   * Set every non-DISABLED market config row to DISABLED in a single query.
+   * Called at startup so the reward scanner always begins with a clean slate —
+   * no stale rows from the previous session will appear in the cockpit.
+   */
+  disableAllMarkets(): Promise<void>;
+
   // ── Market runtime state (actual state — bot-written) ──────────
 
   /** Load all persisted runtime state (for reconciliation on startup). */
@@ -358,6 +365,13 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         .update(schema.marketConfigs)
         .set({ status, updatedAt: new Date() })
         .where(eq(schema.marketConfigs.marketId, marketId));
+    },
+
+    async disableAllMarkets(): Promise<void> {
+      await db
+        .update(schema.marketConfigs)
+        .set({ status: "DISABLED", updatedAt: new Date() })
+        .where(ne(schema.marketConfigs.status, "DISABLED"));
     },
 
     // ── Market Runtime State (actual state) ───────────────────

@@ -83,10 +83,8 @@ async function main(): Promise<void> {
     log: log.child("dry-run-clob"),
   });
 
-  // 3. Reconcile state from DB + CLOB (side effects only — caps excess markets in DB)
-  // Market state is intentionally discarded: same reasoning as live mode — the
-  // reward scanner's first scan populates markets with fresh configs so paper
-  // trading sessions always start from a clean, consistent state.
+  // 3. Reconcile: cancel any stale CLOB orders + disable all DB market rows
+  // so the scanner starts from a clean slate.
   await reconcile({
     clob: dryRunClob,
     db,
@@ -97,7 +95,7 @@ async function main(): Promise<void> {
   // 5. Event logger (writes to DB)
   const eventLogger = createEventLogger({ db, bus, log: log.child("event-logger") });
 
-  // 6. Wire state store — empty markets; scanner populates on first scan
+  // 6. Wire state store — fully empty; scanner populates on first scan.
   const store = createStateStore(bus, config, { markets: {}, marketConfigs: {}, openPositions: {} });
 
   // 6b. Event notifier (Telegram, optional)

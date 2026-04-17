@@ -528,6 +528,21 @@ export function createOrderManagerEngine({
           const reason = o !== undefined ? reasonFor(o) : "stale";
           bus.emit("order:cancelled", { orderId, marketId: spread.marketId, reason, timestamp: now });
         }
+
+        // Abort placement if the CLOB didn't confirm all cancels.
+        // An unconfirmed cancel means the order may still be live on the exchange.
+        // Placing new orders on top would create duplicate live orders at different
+        // prices (exactly the Whitecaps incident: 87¢ wasn't confirmed cancelled,
+        // 88¢ was placed anyway → 2 live orders).
+        const notCancelled = ids.filter((id) => !result.cancelled.includes(id));
+        if (notCancelled.length > 0) {
+          log.warn(
+            { marketId: spread.marketId, notCancelled, confirmed: result.cancelled.length, total: ids.length },
+            "Some orders not confirmed cancelled by CLOB — aborting placement to avoid doubling up",
+          );
+          return;
+        }
+
         log.debug(
           { marketId: spread.marketId, count: result.cancelled.length },
           "LP orders cancelled — price/size changed",

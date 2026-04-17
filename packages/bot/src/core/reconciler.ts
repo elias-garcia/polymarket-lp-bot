@@ -1,12 +1,9 @@
-import type { BotState, MarketState, MarketPhase } from "../domain/state";
-import type { MarketId } from "../domain/market";
-import type { OrderId, ActiveOrder } from "../domain/order";
+import type { BotState } from "../domain/state";
 import type { LpMarketConfig } from "../domain/config";
 import type { HttpClobAdapter } from "../adapters/http-clob";
 import type { ChainAdapter } from "../adapters/chain";
 import type { LogAdapter } from "../domain/log";
-import type { DbAdapter, PersistedRuntimeState } from "../adapters/db";
-import { createInitialMarketState } from "./state";
+import type { DbAdapter } from "../adapters/db";
 
 // ─── Dependencies ─────────────────────────────────────────────────
 
@@ -16,188 +13,69 @@ export type ReconcilerDeps = {
   chain?: ChainAdapter;
   db: DbAdapter;
   log: LogAdapter;
-  /** Cap the number of markets restored on startup. Markets beyond this limit
-   *  are marked DISABLED in DB so the scanner can fill slots cleanly. */
+  /** Kept for API compatibility — no longer used (all markets are disabled). */
   maxActiveMarkets: number;
 };
 
 // ─── Reconciler ───────────────────────────────────────────────────
 
 /**
- * LP Bot Reconciler — rebuild BotState from CLOB + DB on startup.
+ * LP Bot Reconciler — clean-slate startup.
  *
- * Startup sequence:
- * 1. Load persisted market configs from DB (market_configs table) — restores
- *    the active market set without waiting for the reward scanner's first poll.
- * 2. Fetch open orders from CLOB
- * 3. Load persisted runtime state (cost basis, circuit breakers) from DB
- * 4. Build MarketState for each known market, restoring phase from DB config status
+ * Strategy: wipe everything and let the reward scanner rebuild from scratch.
  *
- * On first run (no persisted state), returns an empty BotState gracefully.
- * The reward scanner's first poll will populate market configs and write them to DB.
+ * 1. Cancel any open CLOB orders left over from a crash (clean shutdowns
+ *    already cancel orders before exiting, so this is a no-op in normal flow).
+ * 2. Disable all market_configs rows in DB so the scanner starts with an empty
+ *    desired set. This prevents ghost markets appearing in the cockpit and
+ *    ensures config changes (shield multiplier, capital, etc.) take effect on
+ *    the very first scan rather than waiting for a second poll.
+ * 3. Return empty BotState — the reward scanner's onReady() fires its first
+ *    scan() immediately after engines start (~1–2 s round trip) and will
+ *    populate both state and DB with the fresh desired set.
+ *
+ * On first run (no persisted state), this is a graceful no-op.
  */
 export async function reconcile(
-  { clob, db, log, maxActiveMarkets }: ReconcilerDeps,
+  { clob, db, log }: ReconcilerDeps,
 ): Promise<{ state: BotState; markets: Record<string, LpMarketConfig> }> {
   log.info({}, "Starting LP bot reconciliation...");
 
-  // ── 1. Load everything in parallel ───────────────────────
-  const [persistedConfigs, openOrders, runtimeState] = await Promise.all([
-    db.loadMarketConfigs().catch((err: unknown) => {
-      log.error({ error: err }, "Failed to load market configs from DB — starting empty");
-      return [];
-    }),
-    clob.getOpenOrders(),
-    db.loadAllMarketRuntimeState().catch((): Record<string, PersistedRuntimeState> => ({})),
-  ]);
+  // ── 1. Cancel any stale CLOB orders (crash recovery) ─────────────
+  // On a clean shutdown the bot cancels all orders before stopping, so this
+  // call returns immediately with an empty cancelled list. On a crash, any
+  // still-live orders are cancelled here before the scanner re-quotes.
+  const openOrders = await clob.getOpenOrders();
 
-  log.info(
-    { configs: persistedConfigs.length, openOrders: openOrders.length },
-    "Loaded persisted state from DB and CLOB",
-  );
-
-  // ── 2. Build marketConfigs map from DB ────────────────────
-  // These are the markets the bot was quoting before shutdown.
-  // The reward scanner will refresh/update them on its first poll.
-  //
-  // Cap at maxActiveMarkets so we never start quoting more markets than
-  // configured. Excess markets (from a previous run with a higher limit)
-  // are marked DISABLED in DB so the scanner's slot accounting is clean.
-  const activeConfigs = persistedConfigs
-    .filter((cfg) => cfg.status !== "DISABLED")
-    .sort((a, b) => b.rewardScore - a.rewardScore);
-
-  const kept = activeConfigs.slice(0, maxActiveMarkets);
-  const excess = activeConfigs.slice(maxActiveMarkets);
-
-  if (excess.length > 0) {
-    log.info(
-      {
-        maxActiveMarkets,
-        loaded: activeConfigs.length,
-        excess: excess.length,
-        disabled: excess.map((c) => c.marketId),
-      },
-      "Startup: capping active markets — disabling excess",
+  if (openOrders.length > 0) {
+    log.warn(
+      { count: openOrders.length },
+      "Reconciler: found stale open orders from previous session — cancelling",
     );
-    for (const cfg of excess) {
-      await db.updateMarketConfigStatus(cfg.marketId, "DISABLED");
-      // Also patch the in-memory status so phaseByMarket (built from
-      // persistedConfigs below) correctly skips these markets during
-      // state initialisation — the DB write above doesn't retroactively
-      // update the already-loaded persistedConfigs array.
-      cfg.status = "DISABLED";
-    }
-  }
-
-  const marketConfigs: Record<string, LpMarketConfig> = {};
-  for (const cfg of kept) {
-    const { status: _status, ...lpConfig } = cfg;
-    marketConfigs[cfg.marketId] = lpConfig;
-  }
-
-  // ── 3. Discover all market IDs to reconcile ───────────────
-  const persistedMarketIds = new Set([
-    ...Object.keys(marketConfigs),
-    ...Object.keys(runtimeState),
-    ...openOrders.map((o) => o.market),
-  ]);
-
-  if (persistedMarketIds.size === 0) {
-    log.info({}, "No persisted markets — reward scanner will populate on first poll");
-    return {
-      state: { markets: {}, marketConfigs: {}, openPositions: {} },
-      markets: {},
-    };
-  }
-
-  log.info(
-    { marketCount: persistedMarketIds.size },
-    "Reconciling persisted markets...",
-  );
-
-  // ── 4. Build MarketState per market ───────────────────────
-
-  // Build a phase lookup from the persisted configs
-  const phaseByMarket: Record<string, MarketPhase> = {};
-  for (const cfg of persistedConfigs) {
-    phaseByMarket[cfg.marketId] = cfg.status;
-  }
-
-  const markets: Record<MarketId, MarketState> = {};
-
-  for (const marketId of persistedMarketIds) {
-    // Skip DISABLED markets entirely — they're done and should not be loaded
-    // into state, subscribed to WS, or counted as active markets on restart.
-    if (phaseByMarket[marketId] === "DISABLED") {
-      log.debug({ marketId }, "Skipping DISABLED market on startup");
-      continue;
-    }
-
-    const marketOrders = openOrders.filter((o) => o.market === marketId);
-    const persisted = runtimeState[marketId];
-
-    // Build active orders from CLOB data
-    const activeOrders: Record<OrderId, ActiveOrder> = {};
-    for (const order of marketOrders) {
-      const remainingSize = order.originalSize - order.sizeMatched;
-      if (remainingSize <= 0) continue;
-      activeOrders[order.id] = {
-        orderId: order.id,
-        marketId,
-        tokenId: order.tokenId,
-        side: order.side,
-        price: order.price,
-        size: remainingSize,
-        layer: 0, // Unknown from API — recalculated on first tick
-        placedAt: new Date(order.createdAt),
-      };
-    }
-
-    // Restore phase from DB config status; default to ELIGIBLE for unknown markets
-    const restoredPhase: MarketPhase = phaseByMarket[marketId] ?? "ELIGIBLE";
-
-    let market: MarketState = {
-      ...createInitialMarketState(),
-      activeOrders,
-      phase: restoredPhase,
-    };
-
-    if (persisted !== undefined) {
-      market = {
-        ...market,
-        circuitBreaker: {
-          tripped: persisted.tripped,
-          reason: persisted.reason,
-          trippedAt: persisted.trippedAt,
-        },
-      };
-
-      log.debug(
-        {
-          marketId,
-          phase: restoredPhase,
-          tripped: persisted.tripped,
-        },
-        "Restored runtime state from DB",
+    try {
+      const result = await clob.cancelAll();
+      log.info(
+        { cancelled: result.cancelled.length, failed: result.failed.length },
+        "Reconciler: stale orders cancelled",
       );
+    } catch (err: unknown) {
+      log.error({ error: err }, "Reconciler: failed to cancel stale orders — manual cleanup may be required");
     }
-
-    markets[marketId] = market;
-    log.debug({ marketId, phase: restoredPhase, openOrders: marketOrders.length }, "Market reconciled");
+  } else {
+    log.info({}, "Reconciler: no stale open orders");
   }
 
-  log.info(
-    { marketCount: Object.keys(markets).length, configCount: Object.keys(marketConfigs).length },
-    "LP reconciliation complete",
-  );
+  // ── 2. Disable all market_configs rows ───────────────────────────
+  // The reward scanner will re-add only its current desired set on the first
+  // scan. This guarantees the cockpit never shows ghost markets from a
+  // previous session, and that any config change takes effect immediately.
+  await db.disableAllMarkets();
+  log.info({}, "Reconciler: all markets disabled — scanner will repopulate");
+
+  log.info({}, "Reconciler: done — reward scanner will populate markets on first scan");
 
   return {
-    // openPositions is populated downstream (after reconcile returns) by the
-    // position-reconciler, which calls Polymarket's data API for the wallet's
-    // current long positions. We leave it empty here to keep this function's
-    // responsibility scoped to CLOB-side state (configs + resting orders).
-    state: { markets, marketConfigs, openPositions: {} },
-    markets: marketConfigs,
+    state: { markets: {}, marketConfigs: {}, openPositions: {} },
+    markets: {},
   };
 }
