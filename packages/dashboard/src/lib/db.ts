@@ -1,4 +1,4 @@
-import * as schema from "@polymarket/bot/src/db/schema";
+import * as schema from "@polymarket/db";
 import { drizzle } from "drizzle-orm/postgres-js";
 import type { PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import postgres from "postgres";

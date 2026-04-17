@@ -23,6 +23,7 @@
     "db:export": "node dist/scripts/export-db.js"
   },
   "dependencies": {
+    "@polymarket/db": "*",
     "dotenv": "^16.4.0",
     "drizzle-kit": "^0.30.0",
     "drizzle-orm": "^0.38.0",

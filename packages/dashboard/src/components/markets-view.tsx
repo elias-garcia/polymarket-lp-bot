@@ -4,7 +4,7 @@ import { useState, useCallback, useEffect } from "react";
 import { createPortal } from "react-dom";
 import useSWR from "swr";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent } from "@/components/ui/card";
 import { cn, fmtRelTime, fmtCountdown } from "@/lib/utils";
 import { ScanSearch, RefreshCw, ChevronUp, ChevronDown, ChevronsUpDown } from "lucide-react";
 
@@ -97,7 +97,7 @@ function fmtScore(n: number): string {
   return n.toFixed(1);
 }
 
-function fmtSpread(n: number): string {
+function _fmtSpread(n: number): string {
   if (n === 0) return "—";
   return `${(n * 100).toFixed(1)}%`;
 }
@@ -125,7 +125,7 @@ function fmtShare(n: number): string {
   return `${(n * 100).toFixed(2)}%`;
 }
 
-function fmtEstEarnings(ratePerDay: number, marketShareFactor: number): string {
+function _fmtEstEarnings(ratePerDay: number, marketShareFactor: number): string {
   const daily = ratePerDay * marketShareFactor;
   if (daily === 0) return "—";
   if (daily < 0.01) return "<$0.01";

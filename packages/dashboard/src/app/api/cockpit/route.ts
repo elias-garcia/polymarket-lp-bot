@@ -7,8 +7,7 @@ import {
   marketConfigs,
   marketRuntimeState,
   lpSpreadEvents,
-  scannerCandidates,
-} from "@polymarket/bot/src/db/schema";
+} from "@polymarket/db";
 import { and, desc, eq, not, gte, sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import {
@@ -296,7 +295,7 @@ async function fetchWalletEarnings(
         ratePerDay: item.rewards_config?.reduce((sum, c) => sum + c.rate_per_day, 0) ?? 0,
       }));
 
-      const hasMore = page.next_cursor !== "LTE=" && page.next_cursor !== "";
+      const _hasMore = page.next_cursor !== "LTE=" && page.next_cursor !== "";
 
       return { earnings, error: null };
     } catch (err) {

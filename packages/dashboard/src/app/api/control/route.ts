@@ -2,7 +2,7 @@ export const dynamic = "force-dynamic";
 
 import { getDb } from "@/lib/db";
 import { NextResponse } from "next/server";
-import * as schema from "@polymarket/bot/src/db/schema";
+import * as schema from "@polymarket/db";
 
 /**
  * POST /api/control

@@ -651,7 +651,7 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
       : null;
 
   // API-reported actual rate earned per day (from Polymarket rewards endpoint)
-  const actualRatePerDay = earnings ? Number(earnings.ratePerDay) : 0;
+  const _actualRatePerDay = earnings ? Number(earnings.ratePerDay) : 0;
 
   const [activityOpen, setActivityOpen] = useState(false);
 

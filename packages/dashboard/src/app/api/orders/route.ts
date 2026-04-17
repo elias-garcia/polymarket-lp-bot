@@ -7,7 +7,7 @@ import {
   fillEvents,
   lpDumpCompletedEvents,
   marketConfigs,
-} from "@polymarket/bot/src/db/schema";
+} from "@polymarket/db";
 import { desc, gte } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { midnightUtcSeconds } from "@/lib/activity-pnl";

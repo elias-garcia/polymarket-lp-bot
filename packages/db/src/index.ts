@@ -1,0 +1,675 @@
+import {
+  pgTable,
+  text,
+  numeric,
+  timestamp,
+  integer,
+  boolean,
+  serial,
+  index,
+  unique,
+} from "drizzle-orm/pg-core";
+
+// ═══════════════════════════════════════════════════════════════════
+// Event Tables — one typed table per event
+// ═══════════════════════════════════════════════════════════════════
+
+// ─── midpoint:updated ────────────────────────────────────────────
+
+export const midpointEvents = pgTable(
+  "midpoint_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    oldPrice: numeric("old_price").notNull(),
+    newPrice: numeric("new_price").notNull(),
+    bestBid: numeric("best_bid").notNull().default("0"),
+    bestAsk: numeric("best_ask").notNull().default("0"),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_midpoint_events_market").on(table.marketId),
+    index("idx_midpoint_events_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── order:filled ────────────────────────────────────────────────
+
+export const fillEvents = pgTable(
+  "fill_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    orderId: text("order_id").notNull(),
+    marketId: text("market_id").notNull(),
+    tokenId: text("token_id").notNull(),
+    side: text("side").notNull(),
+    price: numeric("price").notNull(),
+    filledSize: numeric("filled_size").notNull(),
+    /** On-chain tx hash from the MINED WS event. Null for pre-migration rows. */
+    transactionHash: text("transaction_hash"),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_fill_events_market").on(table.marketId),
+    index("idx_fill_events_order").on(table.orderId),
+    index("idx_fill_events_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── order:placed ────────────────────────────────────────────────
+
+export const orderPlacedEvents = pgTable(
+  "order_placed_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    orderId: text("order_id").notNull(),
+    marketId: text("market_id").notNull(),
+    tokenId: text("token_id").notNull(),
+    side: text("side").notNull(),
+    price: numeric("price").notNull(),
+    size: numeric("size").notNull(),
+    layer: integer("layer").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_order_placed_market").on(table.marketId),
+    index("idx_order_placed_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── order:cancelled ─────────────────────────────────────────────
+
+export const orderCancelledEvents = pgTable(
+  "order_cancelled_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    orderId: text("order_id").notNull(),
+    marketId: text("market_id").notNull(),
+    reason: text("reason").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_order_cancelled_market").on(table.marketId),
+    index("idx_order_cancelled_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── circuit:tripped ─────────────────────────────────────────────
+
+export const circuitTrippedEvents = pgTable(
+  "circuit_tripped_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    reason: text("reason").notNull(),
+    details: text("details").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_circuit_tripped_market").on(table.marketId),
+    index("idx_circuit_tripped_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── circuit:reset ───────────────────────────────────────────────
+
+export const circuitResetEvents = pgTable(
+  "circuit_reset_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_circuit_reset_market").on(table.marketId),
+    index("idx_circuit_reset_timestamp").on(table.timestamp),
+  ],
+);
+
+// ═══════════════════════════════════════════════════════════════════
+// Market Runtime State — actual state written by bot only
+// ═══════════════════════════════════════════════════════════════════
+
+// ─── market_runtime_state ─────────────────────────────────────────
+
+export const marketRuntimeState = pgTable("market_runtime_state", {
+  marketId: text("market_id").primaryKey(),
+  // LP bot is BUY-only; any acquired YES inventory is dumped immediately via
+  // FAK and the market is FILL_TRIPPED, so we do not persist token balances
+  // or P&L. Only midpoint + circuit-breaker state are restored across runs.
+  midpoint: numeric("midpoint").notNull().default("0"),
+  // Circuit breaker (per-market anomaly only)
+  tripped: boolean("tripped").notNull().default(false),
+  reason: text("reason"),
+  trippedAt: timestamp("tripped_at", { withTimezone: true }),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// ─── tick:spread ─────────────────────────────────────────────────
+
+export const tickSpreadEvents = pgTable(
+  "tick_spread_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    tickCount: integer("tick_count").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index("idx_tick_spread_timestamp").on(table.timestamp)],
+);
+
+// ─── tick:risk ───────────────────────────────────────────────────
+
+export const tickRiskEvents = pgTable(
+  "tick_risk_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    tickCount: integer("tick_count").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index("idx_tick_risk_timestamp").on(table.timestamp)],
+);
+
+// ─── LP: market phase log ─────────────────────────────────────────
+// Audit trail of phase transitions (ELIGIBLE → ACTIVE → DISABLED).
+// Written by the state store's snapshot trigger on market:phase-changed.
+
+export const marketPhaseLog = pgTable(
+  "market_phase_log",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    oldPhase: text("old_phase").notNull(),
+    newPhase: text("new_phase").notNull(),
+    reason: text("reason").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index("idx_market_phase_log_market").on(table.marketId)],
+);
+
+// ─── LP: reward earnings ──────────────────────────────────────────
+// Persisted by the reward tracker engine at 00:30 UTC daily.
+// One row per market per day — upserted on each fetch.
+
+export const rewardEarnings = pgTable(
+  "reward_earnings",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    /** ISO date string e.g. "2025-06-01" */
+    date: text("date").notNull(),
+    /** Total rewards earned that day in USDC (from /rewards/markets/earnings). */
+    rewardsUsdc: numeric("rewards_usdc").notNull().default("0"),
+    /** ratePerDay at time of fetch — used to compute efficiency trend. */
+    ratePerDay: numeric("rate_per_day").notNull().default("0"),
+    /** Capital deployed in this market at time of fetch. */
+    capitalDeployed: numeric("capital_deployed").notNull().default("0"),
+    /**
+     * Efficiency score = rewardsUsdc / capitalDeployed.
+     * Higher is better — used to rank markets for capital allocation.
+     */
+    efficiency: numeric("efficiency").notNull().default("0"),
+    /**
+     * Our wallet's share of the total reward pool for this market (0–100).
+     * Populated from the per-wallet /rewards/user/markets endpoint.
+     * Only available after epoch settlement (00:30 UTC); 0 during the day.
+     */
+    earningPercentage: numeric("earning_percentage").notNull().default("0"),
+    fetchedAt: timestamp("fetched_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    unique("uq_reward_earnings_market_date").on(table.marketId, table.date),
+    index("idx_reward_earnings_market_date").on(table.marketId, table.date),
+    index("idx_reward_earnings_date").on(table.date),
+  ],
+);
+
+// ─── market_configs ───────────────────────────────────────────────
+// Persistent record of markets selected for LP quoting.
+// Written by the reward scanner; survives restarts.
+// status mirrors MarketPhase — bot updates it on every phase transition.
+
+export const marketConfigs = pgTable("market_configs", {
+  marketId: text("market_id").primaryKey(),
+  title: text("title").notNull(),
+  yesTokenId: text("yes_token_id").notNull(),
+  noTokenId: text("no_token_id").notNull(),
+  minOrderSize: numeric("min_order_size").notNull(),
+  rewardsMaxSpread: numeric("rewards_max_spread").notNull(),
+  ratePerDay: numeric("rate_per_day").notNull(),
+  competitiveness: numeric("competitiveness").notNull().default("1"),
+  rewardScore: numeric("reward_score").notNull().default("0"),
+  maxPosition: integer("max_position").notNull(),
+  eventStartTime: text("event_start_time"),
+  negRisk: boolean("neg_risk").notNull().default(false),
+  negRiskMarketId: text("neg_risk_market_id"),
+  /**
+   * Maker fee rate in basis points, from CLOB API `maker_base_fee`.
+   * LP reward markets typically have 0. Must match signed order struct.
+   */
+  makerFeeRate: integer("maker_fee_rate").notNull().default(0),
+  /**
+   * 24-hour bid-consuming notional in USDC, derived from public trades.
+   * The base metric for depth-shield computation and fill-risk scoring.
+   * Refreshed every scanner cycle; 0 when unknown (pre-first-scan or legacy rows).
+   */
+  bidVol24h: numeric("bid_vol_24h").notNull().default("0"),
+  /**
+   * Estimated fraction of the reward pool our capital will capture,
+   * based on S(v,s) scoring at the shielded tick. ∈ [0, 1].
+   * Refreshed every scanner cycle; 0 when unknown.
+   */
+  marketShareFactor: numeric("market_share_factor").notNull().default("0"),
+  /**
+   * Net composite ranking score in USDC/day:
+   *   compositeScore = expectedDailyReward − dumpCostPerDay − feeCostPerDay
+   * Can be negative for negative-EV markets. Refreshed every scanner cycle.
+   */
+  compositeScore: numeric("composite_score").notNull().default("0"),
+  /** Mirrors MarketPhase. 'disabled' = removed from active set. */
+  status: text("status").notNull().default("eligible"),
+  addedAt: timestamp("added_at", { withTimezone: true }).notNull().defaultNow(),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+});
+
+// ─── LP: lp:spread-calculated ─────────────────────────────────────
+// Lightweight log of LP spread events for monitoring and backtesting.
+
+export const lpSpreadEvents = pgTable(
+  "lp_spread_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    bidPrice: numeric("bid_price").notNull(),
+    askPrice: numeric("ask_price").notNull(),
+    totalSpread: numeric("total_spread").notNull(),
+    spreadRatio: numeric("spread_ratio").notNull(),
+    trigger: text("trigger").notNull(), // "drift" | "depth_change" | "initial"
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index("idx_lp_spread_events_market").on(table.marketId)],
+);
+
+// ─── LP: lp:dump-requested ────────────────────────────────────────
+// Written when a fill is detected and a dump is about to be executed.
+// ─── LP: lp:dump-completed ────────────────────────────────────────
+// Emitted by the unwind engine after a FAK SELL was actually matched by the
+// book. One row per partial match — a stuck position may produce several
+// rows over successive unwind ticks as liquidity becomes available.
+
+export const lpDumpCompletedEvents = pgTable(
+  "lp_dump_completed_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    tokenId: text("token_id").notNull(),
+    dumpPrice: numeric("dump_price").notNull(),
+    size: numeric("size").notNull(),
+    /** Absolute spread cost = |avgFillPrice - dumpPrice| × size. */
+    spreadCost: numeric("spread_cost").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_lp_dump_completed_market").on(table.marketId),
+    index("idx_lp_dump_completed_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── Position: position:opened ────────────────────────────────────
+// Emitted by the fill-handler whenever one of our resting BUY orders is
+// matched. Grows `state.openPositions[tokenId]` by `size`. The dashboard /
+// auditor can reconstruct the full position history from this table.
+
+export const positionOpenedEvents = pgTable(
+  "position_opened_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    tokenId: text("token_id").notNull(),
+    negRisk: boolean("neg_risk").notNull(),
+    makerFeeRate: numeric("maker_fee_rate").notNull(),
+    tickSize: numeric("tick_size").notNull(),
+    minOrderSize: numeric("min_order_size").notNull(),
+    size: numeric("size").notNull(),
+    price: numeric("price").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_position_opened_token").on(table.tokenId),
+    index("idx_position_opened_market").on(table.marketId),
+    index("idx_position_opened_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── Position: position:dumped ────────────────────────────────────
+// Emitted by the unwind engine after a FAK SELL was actually matched.
+// Shrinks `state.openPositions[tokenId]` by `size`. Paired 1:1 with
+// lp_dump_completed_events rows — separate table so the position's
+// state-mutation audit trail stays clean of market-level metadata.
+
+export const positionDumpedEvents = pgTable(
+  "position_dumped_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    tokenId: text("token_id").notNull(),
+    size: numeric("size").notNull(),
+    dumpPrice: numeric("dump_price").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_position_dumped_token").on(table.tokenId),
+    index("idx_position_dumped_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── market:removed ───────────────────────────────────────────────
+// Written when a market is evicted — by the reward scanner, circuit breaker,
+// or any other engine. Useful for auditing why a market stopped quoting.
+
+export const marketRemovedEvents = pgTable(
+  "market_removed_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    reason: text("reason").notNull(), // MarketRemovedReason — slow-scan rotations OR fast-scan safety evictions (mirrors SkippedMarket.reason)
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_market_removed_market").on(table.marketId),
+    index("idx_market_removed_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── reward:scan-run ──────────────────────────────────────────────
+// Written on every reward scanner run — including no-change runs.
+// Answers "why did the scanner pick market X?" and "why was Y dropped?"
+// Added/removed/updated markets are stored as JSON for compact querying.
+
+export const scannerRunEvents = pgTable(
+  "scanner_run_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    configsReturned: integer("configs_returned").notNull(),
+    liveSlotsBeforeRun: integer("live_slots_before_run").notNull(),
+    availableSlots: integer("available_slots").notNull(),
+    /** JSON array of {marketId, title, rewardScore, ratePerDay, competitiveness, rewardsMaxSpread} */
+    added: text("added").notNull().default("[]"),
+    /** JSON array of marketId strings */
+    removed: text("removed").notNull().default("[]"),
+    /** JSON array of {marketId, ratePerDay, competitiveness, rewardsMaxSpread} */
+    updated: text("updated").notNull().default("[]"),
+    noChange: boolean("no_change").notNull(),
+    /** Total markets skipped during CLOB enrichment (all reasons). */
+    skippedCount: integer("skipped_count").notNull().default(0),
+    /** Markets skipped specifically because capitalPerMarket < minOrderSize. */
+    skippedDueToCapital: integer("skipped_due_to_capital").notNull().default(0),
+    /** Min capitalPerMarket needed to unlock the next-best capital-skipped market (null = none skipped). */
+    capitalToUnlockNext: integer("capital_to_unlock_next"),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [index("idx_scanner_run_events_timestamp").on(table.timestamp)],
+);
+
+// ─── reward:earnings-fetched ──────────────────────────────────────
+// Written once per day per market by the reward tracker engine.
+// Records actual USDC earned vs capital deployed for efficiency tracking.
+// NOTE: The rewardEarnings table (above) is the historical log; this event
+// table records every fetch event with its computed efficiency score.
+
+export const rewardEarningsFetchedEvents = pgTable(
+  "reward_earnings_fetched_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    earnedUsdc: numeric("earned_usdc").notNull(),
+    totalEarnedEpoch: numeric("total_earned_epoch").notNull(),
+    /** efficiency = earnedUsdc / capitalDeployed. Higher = better ROI. */
+    efficiency: numeric("efficiency").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_reward_earnings_fetched_market").on(table.marketId),
+    index("idx_reward_earnings_fetched_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── schedule:pre-game-exit ───────────────────────────────────────
+// Written when the event schedule engine fires the pre-game exit signal.
+// Critical for debugging exit timing — confirms the bot pulled orders
+// before live-event adverse selection could hit.
+
+export const schedulePreGameExitEvents = pgTable(
+  "schedule_pre_game_exit_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    eventStartTime: timestamp("event_start_time", { withTimezone: true }).notNull(),
+    minutesRemaining: numeric("minutes_remaining").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_schedule_pre_game_exit_market").on(table.marketId),
+    index("idx_schedule_pre_game_exit_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── schedule:event-started ───────────────────────────────────────
+// Written when the event schedule engine detects the event has started.
+// Records whether live mode was engaged so you can audit live-mode decisions.
+
+export const scheduleEventStartedEvents = pgTable(
+  "schedule_event_started_events",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    marketId: text("market_id").notNull(),
+    liveModeEnabled: boolean("live_mode_enabled").notNull(),
+    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("idx_schedule_event_started_market").on(table.marketId),
+    index("idx_schedule_event_started_timestamp").on(table.timestamp),
+  ],
+);
+
+// ─── scanner_candidates ───────────────────────────────────────────
+// Written at the end of every reward scanner run.
+// One row per candidate market (valid + skipped), grouped by scanned_at.
+// The dashboard queries WHERE scanned_at = MAX(scanned_at) to show the
+// latest scan batch as a ranked debug table.
+
+export const scannerCandidates = pgTable(
+  "scanner_candidates",
+  {
+    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    /** Batch grouping key — all rows from one scan share the same timestamp. */
+    scannedAt: timestamp("scanned_at", { withTimezone: true }).notNull(),
+    /** 1-based rank within this scan batch (sorted by rewardScore DESC). */
+    rank: integer("rank").notNull(),
+    marketId: text("market_id").notNull(),
+    title: text("title").notNull(),
+    ratePerDay: numeric("rate_per_day").notNull(),
+    competitiveness: numeric("competitiveness").notNull(),
+    rewardScore: numeric("reward_score").notNull(),
+    rewardsMaxSpread: numeric("rewards_max_spread").notNull(),
+    /**
+     * What happened to this candidate in the scan:
+     *   activated | already_active | updated | slots_full
+     *   skipped_capital_too_low | skipped_starts_too_soon
+     *   skipped_no_event_schedule | skipped_shield_unsatisfiable
+     *   skipped_midpoint_out_of_range | skipped_high_maker_fee
+     *   skipped_thin_dump_book | skipped_clob_failed | skipped_token_ids
+     *   skipped_incomplete_volume_data
+     */
+    outcome: text("outcome").notNull(),
+    /** Optional detail string (e.g. "min=$12 need=$50" for capital_too_low). */
+    outcomeDetail: text("outcome_detail"),
+    /** ISO 8601 event start time, if known (null for skipped markets or no-schedule markets). */
+    eventStartTime: text("event_start_time"),
+    /** Minimum order size in tokens required to earn rewards (from rewards_min_size). */
+    minOrderSize: integer("min_order_size"),
+    /** 24-hour USDC trading volume from rewards API (two-sided; diagnostic only). */
+    volume24h: numeric("volume_24h").notNull().default("0"),
+    /**
+     * 24-hour bid-consuming notional in USDC, derived from public trades.
+     * This is the base for the depth-shield threshold and the flow metric
+     * that actually threatens a resting BUY order.
+     */
+    bidVol24h: numeric("bid_vol_24h").notNull().default("0"),
+    /** USDC depth at best bid level. */
+    depthBidUsdc: numeric("depth_bid_usdc").notNull().default("0"),
+    /** USDC depth at best ask level. */
+    depthAskUsdc: numeric("depth_ask_usdc").notNull().default("0"),
+    /**
+     * USDC queued strictly ahead of our order at the shielded placement tick.
+     * The FIFO protection our order actually sits behind — denominator of
+     * fillRisk. Computed after stripping the bot's own resting BUY (if any).
+     */
+    queueAheadUsdc: numeric("queue_ahead_usdc").notNull().default("0"),
+    /**
+     * Fill risk in queue-eats/hour, computed from the bid-consuming
+     * notional of paginated public trades over the last 24 h. 1 queue-eat/h
+     * ≈ 1 fill/h. Drives the expected-fills-per-day calculation.
+     */
+    fillRisk: numeric("fill_risk").notNull().default("0"),
+    /**
+     * Estimated fraction of the rewards pool our capital captures.
+     * Computed via the S(v,s) = ((v-s)/v)² scoring formula:
+     *   marketShareFactor = our_Q / (existing_Q + our_Q)
+     * where Q values are score-weighted token sizes across all bid levels in zone.
+     */
+    marketShareFactor: numeric("market_share_factor").notNull().default("0"),
+    /** Expected daily LP reward in USDC: ratePerDay × marketShareFactor. */
+    expectedDailyReward: numeric("expected_daily_reward").notNull().default("0"),
+    /** Expected fills per day: 24 × fillRisk. */
+    expectedFillsPerDay: numeric("expected_fills_per_day").notNull().default("0"),
+    /** Expected daily USD dump-slippage cost: fills × capital × maxDumpSlippage. */
+    dumpCostPerDay: numeric("dump_cost_per_day").notNull().default("0"),
+    /** Expected daily USD maker-fee cost: fills × capital × (makerFeeRate / 10_000). */
+    feeCostPerDay: numeric("fee_cost_per_day").notNull().default("0"),
+    /** Composite score in USDC/day: expectedDailyReward − dumpCostPerDay − feeCostPerDay. May be negative. */
+    compositeScore: numeric("composite_score").notNull().default("0"),
+    /**
+     * Depth shield threshold in USDC — the bot-computed value of
+     * `max(volume24h × depthShieldMultiplier, depthShieldMinUsdc)`.
+     * Stored here so the dashboard can display the correct value without
+     * needing to know the bot's config (which is not available to the dashboard process).
+     */
+    shieldUsdc: numeric("shield_usdc").notNull().default("0"),
+  },
+  (table) => [
+    index("idx_scanner_candidates_scanned_at").on(table.scannedAt),
+    index("idx_scanner_candidates_market").on(table.marketId),
+  ],
+);
+
+// ─── Bot config (versioned, dashboard-editable) ───────────────────────────
+//
+// One row per save. The bot reads the latest row on startup
+// (SELECT … ORDER BY created_at DESC LIMIT 1). If the table is empty the bot
+// falls back to the hardcoded defaults in src/config.ts.
+//
+// Only tunable strategy parameters live here — infrastructure fields (API URLs,
+// chain addresses) are intentionally excluded; changing them requires a code
+// deploy, not a dashboard edit.
+
+export const botConfig = pgTable("bot_config", {
+  id: serial("id").primaryKey(),
+  createdAt: timestamp("created_at", { withTimezone: true }).notNull(),
+
+  // ── LP Strategy ──────────────────────────────────────────────────
+  depthShieldMultiplier: numeric("depth_shield_multiplier").notNull(),
+  depthShieldMinUsdc: numeric("depth_shield_min_usdc").notNull(),
+  maxDumpSlippage: numeric("max_dump_slippage").notNull(),
+
+  // ── Order Sizing ─────────────────────────────────────────────────
+  totalCapital: numeric("total_capital").notNull(),
+  bypassMinOrderSizeCheck: boolean("bypass_min_order_size_check").notNull(),
+
+  // ── Reward Scanner ───────────────────────────────────────────────
+  pollIntervalMs: integer("poll_interval_ms").notNull(),
+  fastScanIntervalMs: integer("fast_scan_interval_ms"),
+  minRatePerDay: numeric("min_rate_per_day").notNull(),
+  maxActiveMarkets: integer("max_active_markets").notNull(),
+  /** JSON array of tag slug strings, e.g. ["sports","esports"]. Null = no filter. */
+  allowedTagSlugs: text("allowed_tag_slugs"),
+  skipMarketsStartingWithinHours: numeric("skip_markets_starting_within_hours"),
+  absentScanTolerance: integer("absent_scan_tolerance"),
+  maxMakerFeeBps: integer("max_maker_fee_bps"),
+  hysteresisMarginPct: numeric("hysteresis_margin_pct"),
+  paramsChangeDeadbandPct: numeric("params_change_deadband_pct"),
+
+  // ── Risk ─────────────────────────────────────────────────────────
+  anomalyCooldownMs: integer("anomaly_cooldown_ms").notNull(),
+  anomalyThreshold: numeric("anomaly_threshold").notNull(),
+
+  // ── Timing ───────────────────────────────────────────────────────
+  tickIntervalMs: integer("tick_interval_ms").notNull(),
+  unwindIntervalMs: integer("unwind_interval_ms").notNull(),
+});
+
+// ─── Bot control (supervisor singleton) ──────────────────────────────────
+//
+// One row (id = 'singleton') written by the supervisor, read by both the
+// supervisor and the dashboard. The supervisor is the ONLY writer of `status`;
+// the dashboard is the ONLY writer of `pendingCommand`.
+
+export const botControl = pgTable("bot_control", {
+  id: text("id").primaryKey().default("singleton"),
+  /**
+   * Current process state as known to the supervisor.
+   * running | paused | restarting | crashed | stopped
+   */
+  status: text("status").notNull().default("stopped"),
+  /**
+   * Command written by the dashboard, cleared by the supervisor after acting.
+   * null | pause | resume | restart
+   */
+  pendingCommand: text("pending_command"),
+  /** FK to bot_config.id — which config the bot is currently running. */
+  activeConfigId: integer("active_config_id"),
+  lastStartedAt: timestamp("last_started_at", { withTimezone: true }),
+  lastStoppedAt: timestamp("last_stopped_at", { withTimezone: true }),
+  /** Populated when status = 'crashed'. Null otherwise. */
+  crashReason: text("crash_reason"),
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+});
+
+// ─── Wallet credentials ───────────────────────────────────────────────────
+//
+// Single-row table. The bot upserts this on every startup after deriving L2
+// credentials from the private key. The dashboard reads from here so the four
+// POLY_* env vars (POLY_ADDRESS, POLY_API_KEY, POLY_API_SECRET,
+// POLY_API_PASSPHRASE) no longer need to be set in the dashboard environment.
+//
+// "id" is always the constant string "singleton" — there is exactly one wallet
+// per bot instance and therefore one row.
+
+export const walletCredentials = pgTable("wallet_credentials", {
+  id: text("id").primaryKey().default("singleton"),
+  /** Ethereum wallet address (0x-prefixed). Matches POLY_ADDRESS in CLOB auth headers. */
+  address: text("address").notNull(),
+  /** Derived L2 API key. */
+  apiKey: text("api_key").notNull(),
+  /** Derived L2 API secret. */
+  apiSecret: text("api_secret").notNull(),
+  /** Derived L2 API passphrase. */
+  apiPassphrase: text("api_passphrase").notNull(),
+  /** CLOB base URL, defaults to https://clob.polymarket.com */
+  clobUrl: text("clob_url").notNull().default("https://clob.polymarket.com"),
+  /**
+   * Polymarket signature type for POLY_SIGNATURE_TYPE header.
+   * 0 = EOA (plain private key), 1 = Magic proxy, 2 = Gnosis Safe proxy.
+   * Determined by the chain adapter on bot startup.
+   */
+  signatureType: integer("signature_type").notNull().default(0),
+  /**
+   * Gnosis Safe proxy wallet address (0x-prefixed), if PROXY_WALLET_ADDRESS is set.
+   * Rewards are credited to the proxy address — the rewards endpoint requires this
+   * address in POLY_ADDRESS when signatureType = 2 (Safe mode).
+   * Null for plain EOA wallets (signatureType = 0).
+   */
+  proxyAddress: text("proxy_address"),
+  /** When these credentials were last written by the bot. */
+  updatedAt: timestamp("updated_at", { withTimezone: true }).notNull(),
+});

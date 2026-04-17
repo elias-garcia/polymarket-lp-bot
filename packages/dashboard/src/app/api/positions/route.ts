@@ -5,7 +5,7 @@ import {
   positionOpenedEvents,
   positionDumpedEvents,
   marketConfigs,
-} from "@polymarket/bot/src/db/schema";
+} from "@polymarket/db";
 import { desc, sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
 

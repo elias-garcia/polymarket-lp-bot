@@ -1,0 +1,15 @@
+{
+  "name": "@polymarket/db",
+  "version": "0.1.0",
+  "private": true,
+  "exports": {
+    ".": {
+      "import": "./src/index.ts",
+      "require": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "drizzle-orm": "^0.38.0"
+  }
+}

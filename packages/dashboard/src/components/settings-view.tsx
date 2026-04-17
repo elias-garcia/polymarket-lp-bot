@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef, type FormEvent, type KeyboardEvent } from "react";
+import { useState, useEffect, useRef, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import useSWR from "swr";
 import {
@@ -11,7 +11,6 @@ import {
   Play,
   RefreshCw,
   Save,
-  X,
   XCircle,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -280,7 +279,7 @@ export function SettingsView(): React.JSX.Element {
       setForm(EMPTY);
       setTags([]);
     }
-  }, [data?.config]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [data?.config]); // intentionally omitting setForm/setTags/setHasDbConfig — stable setters
 
   const control: ControlRow = data?.control ?? {
     status: "stopped",
