@@ -118,8 +118,6 @@ export async function POST(request: Request): Promise<Response> {
           ? Number(body.maxMakerFeeBps) : null,
         hysteresisMarginPct: body.hysteresisMarginPct != null
           ? String(body.hysteresisMarginPct) : null,
-        paramsChangeDeadbandPct: body.paramsChangeDeadbandPct != null
-          ? String(body.paramsChangeDeadbandPct) : null,
         anomalyCooldownMs: Number(body.anomalyCooldownMs),
         anomalyThreshold: String(body.anomalyThreshold),
         tickIntervalMs: Number(body.tickIntervalMs),

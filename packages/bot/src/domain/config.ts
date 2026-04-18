@@ -169,14 +169,6 @@ export type RewardScannerConfig = {
    * Suggested: 15.
    */
   hysteresisMarginPct: number;
-  /**
-   * Hysteresis — skip emitting a `toUpdate` event unless at least one
-   * tracked reward parameter (ratePerDay, competitiveness, rewardsMaxSpread)
-   * changed by more than this percent. Suppresses re-quote churn from tiny
-   * API ticks. A value of 0 means any change triggers an update.
-   * Suggested: 2.
-   */
-  paramsChangeDeadbandPct: number;
 };
 
 // ─── Risk Config ─────────────────────────────────────────────────────

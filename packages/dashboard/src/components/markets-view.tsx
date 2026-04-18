@@ -350,7 +350,7 @@ export function MarketsView() {
                   <Th col="rank"            label="#"        align="left"  sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <th className="px-4 py-3 text-left text-sm font-medium text-muted-foreground">Market</th>
                   <Th col="ratePerDay"       label="Rate/Day"    sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="competitiveness"  label="Comp"        sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="competitiveness"  label="Poly Comp"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="compositeScore"   label="C.Score"     sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="rewardScore"      label="R.Score"     sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="fillRisk"         label="Fill Risk"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
@@ -403,15 +403,24 @@ export function MarketsView() {
                         {fmtRate(c.ratePerDay)}
                       </td>
 
-                      {/* Competitiveness — LP-centric: green=under-served (you earn more),
-                          amber=moderate, red=crowded (over-served, comp > 1.0 means
-                          total LP activity exceeds the reward pool benchmark) */}
-                      <td className={cn(
-                        "px-4 py-3 text-right tabular-nums font-mono text-sm",
-                        c.competitiveness > 1.00 ? "text-rose-500" :
-                        c.competitiveness > 0.50 ? "text-amber-500" :
-                        "text-emerald-600 dark:text-emerald-400",
-                      )}>
+                      {/* Poly Comp — Polymarket's raw market_competitiveness value.
+                          This is how crowded the LP pool is overall (total LP activity
+                          vs the reward benchmark), NOT the bot's individual pool share.
+                          LP-centric: green=under-served, amber=moderate, red=crowded.
+                          comp > 1.0 means total LP activity exceeds the benchmark.
+                          Example: 2240% means 22.4× the benchmark — the market is very
+                          competitive but the bot's actual pool share is still whatever
+                          fraction of that total the bot's orders represent (shown in
+                          "Share · Reward $/d"). */}
+                      <td
+                        className={cn(
+                          "px-4 py-3 text-right tabular-nums font-mono text-sm",
+                          c.competitiveness > 1.00 ? "text-rose-500" :
+                          c.competitiveness > 0.50 ? "text-amber-500" :
+                          "text-emerald-600 dark:text-emerald-400",
+                        )}
+                        title={`Polymarket's market_competitiveness: total LP activity vs reward benchmark (NOT the bot's pool share — see Share column)`}
+                      >
                         {fmtCompetitiveness(c.competitiveness)}
                       </td>
 

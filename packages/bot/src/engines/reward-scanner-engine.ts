@@ -16,10 +16,7 @@ import type { WsClobUserAdapter } from "../adapters/ws-clob";
 import type { DbAdapter } from "../adapters/db";
 import type { LogAdapter } from "../domain/log";
 import type { Engine } from "./index";
-import {
-  canEvictByScore,
-  hasParamsChangedBeyondDeadband,
-} from "../pure/market-filter";
+import { canEvictByScore } from "../pure/market-filter";
 
 /**
  * Reward Scanner Engine.
@@ -289,31 +286,21 @@ export function createRewardScannerEngine({
   // ─── Helpers ──────────────────────────────────────────────────────
 
   /**
-   * Param-change detector with a deadband: a fresh config counts as "changed"
-   * only when ratePerDay / competitiveness / rewardsMaxSpread shifted by more
-   * than `paramsChangeDeadbandPct` % (or when minOrderSize changed — that
-   * always matters, it's an integer constraint and below-min orders can't be
-   * placed). Deadband comparison lives in `pure/market-filter`.
+   * Returns true when a fresh market config differs from the existing one in
+   * any tracked reward parameter (ratePerDay, competitiveness, rewardsMaxSpread,
+   * minOrderSize). Any change triggers a toUpdate event so the order manager
+   * can adjust its spread and size.
    */
   function hasParamsChanged(
     fresh: LpMarketConfig,
     existing: LpMarketConfig | undefined,
-    deadbandPct: number,
   ): boolean {
     if (existing === undefined) return true;
-    if (fresh.minOrderSize !== existing.minOrderSize) return true;
-    return hasParamsChangedBeyondDeadband(
-      {
-        ratePerDay: existing.ratePerDay,
-        competitiveness: existing.competitiveness,
-        rewardsMaxSpread: existing.rewardsMaxSpread,
-      },
-      {
-        ratePerDay: fresh.ratePerDay,
-        competitiveness: fresh.competitiveness,
-        rewardsMaxSpread: fresh.rewardsMaxSpread,
-      },
-      deadbandPct,
+    return (
+      fresh.minOrderSize !== existing.minOrderSize ||
+      fresh.ratePerDay !== existing.ratePerDay ||
+      fresh.competitiveness !== existing.competitiveness ||
+      fresh.rewardsMaxSpread !== existing.rewardsMaxSpread
     );
   }
 
@@ -353,10 +340,35 @@ export function createRewardScannerEngine({
         ),
       );
 
-      log.info({}, "Reward scanner: fetching market configs");
+      // Update the per-market capital allocation so marketShareFactor and
+      // cost estimates reflect the actual deployment at the current active
+      // count. When markets are running below full capacity (e.g. 5 of 15
+      // slots), each market has more capital than totalCapital/maxActiveMarkets
+      // — using the actual ratio makes the scanner's share estimate match
+      // what the cockpit's real-time computation shows.
+      //
+      // We add 1 to currentIds.size as a conservative estimate: the scan is
+      // about to potentially add new markets, so each candidate will compete
+      // with at least currentIds.size + 1 allocations. Falls back to the
+      // maxActiveMarkets baseline when no markets are active (first run or
+      // full eviction), to prevent an unrealistically large per-market value.
+      // Compute per-market capital for this scan. We add 1 to currentIds.size as
+      // a conservative estimate: the scan may add a new market, so each candidate
+      // competes with at least currentIds.size + 1 allocations. Falls back to
+      // the maxActiveMarkets baseline on first run or full eviction.
+      const { totalCapital } = config.orderSizing;
+      const { maxActiveMarkets } = rewardScanner;
+      const capitalPerMarket = currentIds.size > 0
+        ? totalCapital / Math.min(currentIds.size + 1, maxActiveMarkets)
+        : totalCapital / maxActiveMarkets;
+
+      log.info(
+        { currentActiveCount: currentIds.size, capitalPerMarket: Math.round(capitalPerMarket) },
+        "Reward scanner: fetching market configs",
+      );
 
       const { configs: allConfigs, skipped } =
-        await rewardsAdapter.fetchMarketConfigs(currentIds);
+        await rewardsAdapter.fetchMarketConfigs(capitalPerMarket, currentIds);
 
       // ── Capital warning ─────────────────────────────────────────
       const capitalSkipped = skipped.filter((s) => s.reason === "capital_too_low");
@@ -393,7 +405,6 @@ export function createRewardScannerEngine({
       );
 
       const marginPct = rewardScanner.hysteresisMarginPct;
-      const deadbandPct = rewardScanner.paramsChangeDeadbandPct;
 
       // Drop FILL_TRIPPED markets before ranking.
       const rankableConfigs = trippedIds.size > 0
@@ -419,6 +430,7 @@ export function createRewardScannerEngine({
           "Reward scanner: excluded negative-EV markets from desired set",
         );
       }
+
       // How many active markets are being force-ejected by safety checks this
       // scan (thin_dump_book, shield_unsatisfiable, etc.)? Those free real slots.
       const skippedCurrentIds = new Set(
@@ -586,7 +598,7 @@ export function createRewardScannerEngine({
         }
       }
 
-      // Clean up counters for markets that are actually being removed
+      // Clean up absent-scan counters for markets that are actually being removed.
       for (const id of toRemove) {
         absentScanCounts.delete(id);
       }
@@ -595,7 +607,7 @@ export function createRewardScannerEngine({
       const toUpdate = desired.filter(
         (m) =>
           currentIds.has(m.marketId) &&
-          hasParamsChanged(m, currentConfigs[m.marketId], deadbandPct),
+          hasParamsChanged(m, currentConfigs[m.marketId]),
       );
 
       // ── Cap enforcement ───────────────────────────────────────────
@@ -985,7 +997,11 @@ export function createRewardScannerEngine({
       );
       if (currentIds.size === 0) return;
 
-      const { skipped: evictions } = await rewardsAdapter.refreshActiveSnapshots(currentIds, getBook);
+      // Fast scan evaluates only active markets, so use the exact per-market
+      // allocation (totalCapital / currentActiveCount).
+      const fastCapitalPerMarket = config.orderSizing.totalCapital / currentIds.size;
+
+      const { skipped: evictions } = await rewardsAdapter.refreshActiveSnapshots(fastCapitalPerMarket, currentIds, getBook);
       if (evictions.length === 0) return;
 
       const now = new Date();

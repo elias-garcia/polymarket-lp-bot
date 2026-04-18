@@ -1,5 +1,5 @@
 {
-  "id": "c7c1e22d-3bf9-4d3b-a847-c9e1d51ce88e",
+  "id": "96b402ca-5192-46e3-a312-c959e5f583de",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -100,12 +100,6 @@
         },
         "hysteresis_margin_pct": {
           "name": "hysteresis_margin_pct",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "params_change_deadband_pct": {
-          "name": "params_change_deadband_pct",
           "type": "numeric",
           "primaryKey": false,
           "notNull": false

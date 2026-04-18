@@ -384,8 +384,6 @@ export type FetchMarketConfigsResult = {
 export type HttpRewardsAdapterDeps = {
   apiConfig: { clobUrl: string };
   clobAdapter: HttpClobAdapter;
-  /** USDC allocated per market; used to compute maxPosition in each config. */
-  capitalPerMarket: number;
   /** Minimum daily reward pool (USDC) — markets below this are skipped. */
   minRatePerDay: number;
   /**
@@ -443,6 +441,11 @@ export type HttpRewardsAdapter = {
    * Fetch reward-eligible markets and return fully-formed LpMarketConfig objects
    * sorted by rewardScore descending.
    *
+   * `capitalPerMarket` — USDC allocated per active market slot at the time of
+   * this scan. Pass `totalCapital / currentActiveCount` (or an estimate for new
+   * candidates). Used for marketShareFactor, position sizing, and cost estimates;
+   * passing it at call time avoids stale mutable state in the adapter.
+   *
    * Two-phase pipeline:
    *
    * Phase 1 — Fetch all pages, cheap pre-CLOB filtering:
@@ -483,7 +486,7 @@ export type HttpRewardsAdapter = {
    *   `ourQ / (existingQ + ourQ)` formula used for fresh entrants.
    *   Pass `undefined` or omit when unknown (e.g. in tests).
    */
-  fetchMarketConfigs(activeMarketIds?: ReadonlySet<string>): Promise<FetchMarketConfigsResult>;
+  fetchMarketConfigs(capitalPerMarket: number, activeMarketIds?: ReadonlySet<string>): Promise<FetchMarketConfigsResult>;
 
   /**
    * 30-second fast-tick re-evaluator.
@@ -509,6 +512,7 @@ export type HttpRewardsAdapter = {
    * noise-driven rotation.
    */
   refreshActiveSnapshots(
+    capitalPerMarket: number,
     activeMarketIds: ReadonlySet<string>,
     getBook?: (marketId: string) => { bids: ReadonlyMap<number, number>; asks: ReadonlyMap<number, number> } | undefined,
   ): Promise<FetchMarketConfigsResult>;
@@ -523,7 +527,6 @@ export type HttpRewardsAdapter = {
 export function createHttpRewardsAdapter({
   apiConfig,
   clobAdapter,
-  capitalPerMarket,
   minRatePerDay,
   allowedTagSlugs,
   skipMarketsStartingWithinMs,
@@ -672,6 +675,7 @@ export function createHttpRewardsAdapter({
    */
   function evaluate(
     snapshot: MarketSnapshot,
+    capitalPerMarket: number,
     activeMarketIds: ReadonlySet<string> | undefined,
     /**
      * Bot's current open BUY orders keyed by YES token ID.
@@ -1255,7 +1259,7 @@ export function createHttpRewardsAdapter({
 
   // ─── Public Methods ───────────────────────────────────────────────
 
-  async function fetchMarketConfigs(activeMarketIds?: ReadonlySet<string>): Promise<FetchMarketConfigsResult> {
+  async function fetchMarketConfigs(capitalPerMarket: number, activeMarketIds?: ReadonlySet<string>): Promise<FetchMarketConfigsResult> {
     log.info({}, "Fetching market configs...");
 
     // ── Phase 1: collect all pre-CLOB candidates ─────────────────────
@@ -1457,7 +1461,7 @@ export function createHttpRewardsAdapter({
       );
 
       for (const snapshot of enriched) {
-        const result = evaluate(snapshot, activeMarketIds, activeBuyOrders);
+        const result = evaluate(snapshot, capitalPerMarket, activeMarketIds, activeBuyOrders);
         if (result.ok) {
           configs.push(result.config);
         } else {
@@ -1508,6 +1512,7 @@ export function createHttpRewardsAdapter({
    * path). activeBuyOrders lookup is O(1) per market.
    */
   async function refreshActiveSnapshots(
+    capitalPerMarket: number,
     activeMarketIds: ReadonlySet<string>,
     /**
      * Live WS book accessor from the data-feed engine.
@@ -1597,7 +1602,7 @@ export function createHttpRewardsAdapter({
       );
 
       for (const { snap } of refreshed) {
-        const result = evaluate(snap, activeMarketIds, activeBuyOrders);
+        const result = evaluate(snap, capitalPerMarket, activeMarketIds, activeBuyOrders);
         if (result.ok) {
           configs.push(result.config);
         } else {

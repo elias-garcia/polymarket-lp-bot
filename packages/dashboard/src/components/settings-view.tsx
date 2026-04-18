@@ -35,7 +35,6 @@ type ConfigRow = {
   absentScanTolerance: number | null;
   maxMakerFeeBps: number | null;
   hysteresisMarginPct: string | null;
-  paramsChangeDeadbandPct: string | null;
   anomalyCooldownMs: number | null;
   anomalyThreshold: string;
   tickIntervalMs: number | null;
@@ -72,7 +71,6 @@ const EMPTY: ConfigRow = {
   absentScanTolerance: null,
   maxMakerFeeBps: null,
   hysteresisMarginPct: null,
-  paramsChangeDeadbandPct: null,
   anomalyCooldownMs: null,
   anomalyThreshold: "",
   tickIntervalMs: null,
@@ -358,7 +356,6 @@ export function SettingsView(): React.JSX.Element {
     gte("absentScanTolerance",         form.absentScanTolerance, 1,      "Absent scan tolerance");
     range("maxMakerFeeBps",            form.maxMakerFeeBps,   0, 10000,  "Max maker fee");
     range("hysteresisMarginPct",       form.hysteresisMarginPct, 0, 100, "Hysteresis margin");
-    range("paramsChangeDeadbandPct",   form.paramsChangeDeadbandPct, 0, 99, "Params change deadband");
     pos("anomalyCooldownMs",           form.anomalyCooldownMs,           "Anomaly cooldown");
     excl("anomalyThreshold",           form.anomalyThreshold, 0, 1,      "Anomaly threshold");
     pos("tickIntervalMs",              form.tickIntervalMs,              "Tick interval");
@@ -637,14 +634,6 @@ export function SettingsView(): React.JSX.Element {
           >
             <input className={inputCls} type="number" step="0.1" min="0" max="100"
               value={form.hysteresisMarginPct ?? ""} onChange={str("hysteresisMarginPct")} placeholder="—" />
-          </Field>
-          <Field
-            label="Params change deadband (%)"
-            hint="Minimum percentage change in spread or rate-per-day required before the scanner updates an active market's parameters. Filters API noise."
-            error={errors["paramsChangeDeadbandPct"]}
-          >
-            <input className={inputCls} type="number" step="0.1" min="0" max="99"
-              value={form.paramsChangeDeadbandPct ?? ""} onChange={str("paramsChangeDeadbandPct")} placeholder="—" />
           </Field>
         </Section>
 

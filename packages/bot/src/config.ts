@@ -31,8 +31,8 @@ export const config: Config = {
 
   // ─── Order Sizing ────────────────────────────────────────────────
   orderSizing: {
-    totalCapital: 20000,
-    bypassMinOrderSizeCheck: true,
+    totalCapital: 25000,
+    bypassMinOrderSizeCheck: false,
   },
 
   // ─── Reward Scanner ──────────────────────────────────────────────
@@ -64,11 +64,8 @@ export const config: Config = {
     // Any non-zero value is an anomaly — skip it to avoid paying fees on fills.
     maxMakerFeeBps: 1000,
 
-    // ─── Hysteresis (anti-churn guards) ────────────────────────────
     // Challenger must beat incumbent by 15% of score to evict it.
     hysteresisMarginPct: 15,
-    // Suppress `toUpdate` noise when every tracked param moved <2%.
-    paramsChangeDeadbandPct: 2,
   },
 
   // ─── Risk (global hard stops + anomaly cooldown) ─────────────────

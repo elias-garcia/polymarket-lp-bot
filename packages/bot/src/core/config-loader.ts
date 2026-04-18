@@ -75,9 +75,6 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
       hysteresisMarginPct:          row.hysteresisMarginPct !== null
                                       ? n(row.hysteresisMarginPct)
                                       : defaults.rewardScanner.hysteresisMarginPct,
-      paramsChangeDeadbandPct:      row.paramsChangeDeadbandPct !== null
-                                      ? n(row.paramsChangeDeadbandPct)
-                                      : defaults.rewardScanner.paramsChangeDeadbandPct,
     },
 
     risk: {
@@ -119,7 +116,6 @@ export function configToDbInsert(config: Config): BotConfigInsert {
     absentScanTolerance:            config.rewardScanner.absentScanTolerance,
     maxMakerFeeBps:                 config.rewardScanner.maxMakerFeeBps,
     hysteresisMarginPct:            s(config.rewardScanner.hysteresisMarginPct),
-    paramsChangeDeadbandPct:        s(config.rewardScanner.paramsChangeDeadbandPct),
     anomalyCooldownMs:        config.risk.anomalyCooldownMs,
     anomalyThreshold:         s(config.risk.anomalyThreshold),
     tickIntervalMs:           config.tickIntervalMs,

@@ -15,7 +15,6 @@ CREATE TABLE "bot_config" (
 	"absent_scan_tolerance" integer,
 	"max_maker_fee_bps" integer,
 	"hysteresis_margin_pct" numeric,
-	"params_change_deadband_pct" numeric,
 	"anomaly_cooldown_ms" integer NOT NULL,
 	"anomaly_threshold" numeric NOT NULL,
 	"tick_interval_ms" integer NOT NULL,

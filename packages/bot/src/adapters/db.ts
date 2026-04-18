@@ -76,7 +76,6 @@ export type BotConfigRow = {
   absentScanTolerance: number | null;
   maxMakerFeeBps: number | null;
   hysteresisMarginPct: string | null;
-  paramsChangeDeadbandPct: string | null;
   anomalyCooldownMs: number;
   anomalyThreshold: string;
   tickIntervalMs: number;
@@ -704,7 +703,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         absentScanTolerance: r.absentScanTolerance ?? null,
         maxMakerFeeBps: r.maxMakerFeeBps ?? null,
         hysteresisMarginPct: r.hysteresisMarginPct ?? null,
-        paramsChangeDeadbandPct: r.paramsChangeDeadbandPct ?? null,
         anomalyCooldownMs: r.anomalyCooldownMs,
         anomalyThreshold: r.anomalyThreshold,
         tickIntervalMs: r.tickIntervalMs,
@@ -731,7 +729,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           absentScanTolerance: cfg.absentScanTolerance ?? null,
           maxMakerFeeBps: cfg.maxMakerFeeBps ?? null,
           hysteresisMarginPct: cfg.hysteresisMarginPct ?? null,
-          paramsChangeDeadbandPct: cfg.paramsChangeDeadbandPct ?? null,
           anomalyCooldownMs: cfg.anomalyCooldownMs,
           anomalyThreshold: cfg.anomalyThreshold,
           tickIntervalMs: cfg.tickIntervalMs,

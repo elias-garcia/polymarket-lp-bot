@@ -8,7 +8,6 @@ import {
   isEventNotStartingTooSoon,
   isMakerFeeAcceptable,
   canEvictByScore,
-  hasParamsChangedBeyondDeadband,
 } from "../../src/pure/market-filter";
 
 // ── hasRewardsMinSize ─────────────────────────────────────────────────────────
@@ -221,93 +220,3 @@ describe("canEvictByScore", () => {
   });
 });
 
-// ── hasParamsChangedBeyondDeadband ───────────────────────────────────────────
-
-describe("hasParamsChangedBeyondDeadband", () => {
-  const baseline = { ratePerDay: 100, competitiveness: 0.5, rewardsMaxSpread: 3 };
-
-  it("returns false when all fields are identical", () => {
-    expect(hasParamsChangedBeyondDeadband(baseline, { ...baseline }, 2)).toBe(false);
-  });
-
-  it("returns false when every field change is within the deadband", () => {
-    // 1% change on each field, deadband 2%
-    expect(
-      hasParamsChangedBeyondDeadband(
-        baseline,
-        { ratePerDay: 101, competitiveness: 0.505, rewardsMaxSpread: 3.03 },
-        2,
-      ),
-    ).toBe(false);
-  });
-
-  it("returns true when any single field change exceeds the deadband", () => {
-    // ratePerDay changed 5% > 2% band
-    expect(
-      hasParamsChangedBeyondDeadband(
-        baseline,
-        { ...baseline, ratePerDay: 105 },
-        2,
-      ),
-    ).toBe(true);
-    // competitiveness change only
-    expect(
-      hasParamsChangedBeyondDeadband(
-        baseline,
-        { ...baseline, competitiveness: 0.55 }, // +10%
-        2,
-      ),
-    ).toBe(true);
-    // rewardsMaxSpread change only
-    expect(
-      hasParamsChangedBeyondDeadband(
-        baseline,
-        { ...baseline, rewardsMaxSpread: 3.1 }, // +3.3%
-        2,
-      ),
-    ).toBe(true);
-  });
-
-  it("treats any departure from zero as a change (zero-division guard)", () => {
-    expect(
-      hasParamsChangedBeyondDeadband(
-        { ratePerDay: 0, competitiveness: 0, rewardsMaxSpread: 0 },
-        { ratePerDay: 0.01, competitiveness: 0, rewardsMaxSpread: 0 },
-        99,
-      ),
-    ).toBe(true);
-  });
-
-  it("returns true when deadband is zero or negative (no tolerance)", () => {
-    expect(
-      hasParamsChangedBeyondDeadband(baseline, { ...baseline, ratePerDay: 100.01 }, 0),
-    ).toBe(true);
-    expect(
-      hasParamsChangedBeyondDeadband(baseline, { ...baseline, ratePerDay: 100.01 }, -5),
-    ).toBe(true);
-  });
-
-  it("returns true on any non-finite field value (conservative)", () => {
-    expect(
-      hasParamsChangedBeyondDeadband(baseline, { ...baseline, ratePerDay: NaN }, 2),
-    ).toBe(true);
-    expect(
-      hasParamsChangedBeyondDeadband(
-        { ...baseline, competitiveness: NaN },
-        baseline,
-        2,
-      ),
-    ).toBe(true);
-  });
-
-  it("matches the boundary exactly (> not >=)", () => {
-    // ratePerDay goes from 100 → 102, deadband 2% → exactly at threshold → no change
-    expect(
-      hasParamsChangedBeyondDeadband(baseline, { ...baseline, ratePerDay: 102 }, 2),
-    ).toBe(false);
-    // 100 → 102.01 → just over → change
-    expect(
-      hasParamsChangedBeyondDeadband(baseline, { ...baseline, ratePerDay: 102.01 }, 2),
-    ).toBe(true);
-  });
-});

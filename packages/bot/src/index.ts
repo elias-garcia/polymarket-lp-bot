@@ -241,7 +241,6 @@ async function main(): Promise<void> {
   const rewardsAdapter = createHttpRewardsAdapter({
     apiConfig: config.api,
     clobAdapter,
-    capitalPerMarket: config.orderSizing.totalCapital / config.rewardScanner.maxActiveMarkets,
     minRatePerDay: config.rewardScanner.minRatePerDay,
     allowedTagSlugs: config.rewardScanner.allowedTagSlugs,
     skipMarketsStartingWithinMs: config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,

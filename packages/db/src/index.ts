@@ -597,7 +597,6 @@ export const botConfig = pgTable("bot_config", {
   absentScanTolerance: integer("absent_scan_tolerance"),
   maxMakerFeeBps: integer("max_maker_fee_bps"),
   hysteresisMarginPct: numeric("hysteresis_margin_pct"),
-  paramsChangeDeadbandPct: numeric("params_change_deadband_pct"),
 
   // ── Risk ─────────────────────────────────────────────────────────
   anomalyCooldownMs: integer("anomaly_cooldown_ms").notNull(),
