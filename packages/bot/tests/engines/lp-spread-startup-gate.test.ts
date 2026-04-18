@@ -68,6 +68,7 @@ function makeConfig(overrides = {}) {
     feeCostPerDay: 0,
     compositeScore: 100,
     makerFeeRate: 0,
+  allocatedCapital: 1000,
     ...overrides,
   };
 }

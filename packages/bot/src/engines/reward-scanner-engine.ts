@@ -287,9 +287,14 @@ export function createRewardScannerEngine({
 
   /**
    * Returns true when a fresh market config differs from the existing one in
-   * any tracked reward parameter (ratePerDay, competitiveness, rewardsMaxSpread,
-   * minOrderSize). Any change triggers a toUpdate event so the order manager
-   * can adjust its spread and size.
+   * any tracked reward parameter. Any change triggers a toUpdate event so the
+   * order manager can adjust its spread and size.
+   *
+   * `allocatedCapital` is intentionally excluded: capital is stamped on every
+   * config in newMarketConfigs at the end of each scan (totalCapital / desired.length),
+   * so the order manager picks it up organically on its next tick without
+   * needing an explicit toUpdate signal — and without triggering unnecessary
+   * cancel+replace storms on markets whose reward params haven't changed.
    */
   function hasParamsChanged(
     fresh: LpMarketConfig,
@@ -340,22 +345,20 @@ export function createRewardScannerEngine({
         ),
       );
 
-      // Update the per-market capital allocation so marketShareFactor and
-      // cost estimates reflect the actual deployment at the current active
-      // count. When markets are running below full capacity (e.g. 5 of 15
-      // slots), each market has more capital than totalCapital/maxActiveMarkets
-      // — using the actual ratio makes the scanner's share estimate match
-      // what the cockpit's real-time computation shows.
+      // Scoring estimate: per-market capital passed to fetchMarketConfigs.
+      // Used only for marketShareFactor and checkCapitalSufficiency scoring —
+      // NOT for order sizing (see finalCapitalPerMarket below for that).
       //
-      // We add 1 to currentIds.size as a conservative estimate: the scan is
-      // about to potentially add new markets, so each candidate will compete
-      // with at least currentIds.size + 1 allocations. Falls back to the
-      // maxActiveMarkets baseline when no markets are active (first run or
-      // full eviction), to prevent an unrealistically large per-market value.
-      // Compute per-market capital for this scan. We add 1 to currentIds.size as
-      // a conservative estimate: the scan may add a new market, so each candidate
-      // competes with at least currentIds.size + 1 allocations. Falls back to
-      // the maxActiveMarkets baseline on first run or full eviction.
+      // We add 1 to currentIds.size as a conservative bias: we're about to
+      // potentially add a market, so each existing market will have slightly
+      // less capital. Falls back to maxActiveMarkets baseline on first run.
+      //
+      // Known divergence: if the desired set ends up smaller than
+      // currentIds.size + 1 (e.g. many markets fail safety checks this scan),
+      // finalCapitalPerMarket > capitalPerMarket. In that case, a market
+      // whose minOrderSize falls between the two values is wrongly excluded
+      // by checkCapitalSufficiency. This is accepted as a minor conservative
+      // bias — it never admits a market that would be under-capitalised.
       const { totalCapital } = config.orderSizing;
       const { maxActiveMarkets } = rewardScanner;
       const capitalPerMarket = currentIds.size > 0
@@ -674,6 +677,15 @@ export function createRewardScannerEngine({
         }
       }
 
+      // ── Final capital allocation ──────────────────────────────────
+      // Computed after `desired` is fully resolved (post cap-enforcement and
+      // FILL_TRIPPED filter) so the denominator is the exact post-scan active
+      // count. This is what actually drives order sizing — the `capitalPerMarket`
+      // above was a conservative estimate used only for scoring/share-factor.
+      // Stamped on every config in newMarketConfigs so the order manager always
+      // reads the correct value without dynamic recomputation.
+      const finalCapitalPerMarket = totalCapital / Math.max(desired.length, 1);
+
       // ── Scan summary log ─────────────────────────────────────────
       // One structured line showing the full picture: who's active, who's
       // coming in, who's going out, and the top candidates considered.
@@ -691,6 +703,7 @@ export function createRewardScannerEngine({
             competitiveness: parseFloat(m.competitiveness.toFixed(3)),
             isNew: !currentIds.has(m.marketId),
           })),
+          finalCapitalPerMarket: Math.round(finalCapitalPerMarket),
           removing: toRemove.map((id) => ({
             title: currentConfigs[id]?.title ?? id,
             score: parseFloat((currentConfigs[id]?.compositeScore ?? 0).toFixed(2)),
@@ -796,17 +809,23 @@ export function createRewardScannerEngine({
       }
 
       // ── Build updated marketConfigs map ──────────────────────────
+      // Every surviving and newly-added config gets allocatedCapital stamped to
+      // finalCapitalPerMarket (totalCapital / desired.length). This guarantees:
+      //   • total deployed capital == totalCapital exactly after each scan
+      //   • the order manager reads the correct size on its next tick without
+      //     needing an explicit toUpdate signal for capital-only changes
       const updatedById = new Map<string, LpMarketConfig>(toUpdate.map((c) => [c.marketId, c]));
       const toRemoveSet = new Set<string>(toRemove);
       const newMarketConfigs: Record<string, LpMarketConfig> = {};
 
       for (const [id, cfg] of Object.entries(currentConfigs)) {
         if (!toRemoveSet.has(id)) {
-          newMarketConfigs[id] = updatedById.get(id) ?? cfg;
+          const base = updatedById.get(id) ?? cfg;
+          newMarketConfigs[id] = { ...base, allocatedCapital: finalCapitalPerMarket };
         }
       }
       for (const cfg of toAdd) {
-        newMarketConfigs[cfg.marketId] = cfg;
+        newMarketConfigs[cfg.marketId] = { ...cfg, allocatedCapital: finalCapitalPerMarket };
       }
 
       // ── Emit events ──────────────────────────────────────────────
@@ -1056,10 +1075,19 @@ export function createRewardScannerEngine({
       }
 
       // Build the reduced marketConfigs map.
+      // Recompute allocatedCapital for every survivor so the order manager
+      // picks up the correct size on its next tick — without waiting for the
+      // follow-up slow scan (which may early-exit if no other params changed).
+      // Invariant: survivingCount × newAllocatedCapital == totalCapital exactly.
       const toRemoveSet = new Set<string>(toRemove);
+      const survivingCount = currentIds.size - toRemove.length;
+      const newAllocatedCapital =
+        config.orderSizing.totalCapital / Math.max(survivingCount, 1);
       const newMarketConfigs: Record<string, LpMarketConfig> = {};
       for (const [id, cfg] of Object.entries(currentConfigs)) {
-        if (!toRemoveSet.has(id)) newMarketConfigs[id] = cfg;
+        if (!toRemoveSet.has(id)) {
+          newMarketConfigs[id] = { ...cfg, allocatedCapital: newAllocatedCapital };
+        }
       }
 
       // Per-eviction events. FILL_TRIPPED markets were filtered out of

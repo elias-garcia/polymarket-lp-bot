@@ -26,6 +26,7 @@ type ConfigRow = {
   maxDumpSlippage: string;
   totalCapital: string;
   bypassMinOrderSizeCheck: boolean;
+  orderSizingTolerancePct: string | null;
   pollIntervalMs: number | null;
   fastScanIntervalMs: number | null;
   minRatePerDay: string;
@@ -62,6 +63,7 @@ const EMPTY: ConfigRow = {
   maxDumpSlippage: "",
   totalCapital: "",
   bypassMinOrderSizeCheck: false,
+  orderSizingTolerancePct: null,
   pollIntervalMs: null,
   fastScanIntervalMs: null,
   minRatePerDay: "",
@@ -554,6 +556,14 @@ export function SettingsView(): React.JSX.Element {
                 checked={form.bypassMinOrderSizeCheck} onChange={handleBool("bypassMinOrderSizeCheck")} />
               <span className="text-sm text-foreground">Enable bypass</span>
             </label>
+          </Field>
+          <Field
+            label="Order size tolerance (0–1)"
+            hint="Fractional tolerance when comparing a resting order's size to the desired size. Within this band the bot keeps the existing order rather than cancelling and replacing. 0.10 = allow up to 10% drift before re-quoting. Prevents cancel/replace storms from small capital-per-market oscillations."
+            error={errors["orderSizingTolerancePct"]}
+          >
+            <input className={inputCls} type="number" step="0.01" min="0" max="0.5"
+              value={form.orderSizingTolerancePct ?? ""} onChange={str("orderSizingTolerancePct")} placeholder="0.10" />
           </Field>
         </Section>
 

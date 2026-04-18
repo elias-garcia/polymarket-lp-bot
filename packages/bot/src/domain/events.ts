@@ -63,7 +63,8 @@ export type OrderCancelledEvent = Readonly<{
     | "circuit_breaker"
     | "exchange"
     | "market_disabled"
-    | "fill_tripped";  // market tripped due to a fill — cancelling all orders
+    | "fill_tripped"   // market tripped due to a fill — cancelling all orders
+    | "shutdown";      // bot shutting down — all open orders cancelled on exit
   timestamp: Date;
 }>;
 

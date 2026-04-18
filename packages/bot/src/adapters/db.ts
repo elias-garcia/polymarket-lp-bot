@@ -66,6 +66,7 @@ export type BotConfigRow = {
   maxDumpSlippage: string;
   totalCapital: string;
   bypassMinOrderSizeCheck: boolean;
+  orderSizingTolerancePct: string | null;
   pollIntervalMs: number;
   fastScanIntervalMs: number | null;
   minRatePerDay: string;
@@ -309,6 +310,12 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           feeCostPerDay: 0,
           compositeScore: Number(row.compositeScore ?? row.rewardScore),
           shieldUsdc: 0, // derived from bidVol24h — recomputed on next tick
+          allocatedCapital: 0, // runtime-only — NOT stored in DB.
+          // Zero here is intentional: on boot the order manager reads 0,
+          // computes buySize = floor(0 / price) = 0, and produces no desired
+          // orders. restingOrdersMatch([], []) → no spurious cancellations.
+          // The scanner stamps the real value (totalCapital / desired.length)
+          // on its first run before any orders are placed.
           status: parsePhase(row.status),
           rewardScore: Number(row.rewardScore),
         };
@@ -694,6 +701,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         maxDumpSlippage: r.maxDumpSlippage,
         totalCapital: r.totalCapital,
         bypassMinOrderSizeCheck: r.bypassMinOrderSizeCheck,
+        orderSizingTolerancePct: r.orderSizingTolerancePct ?? null,
         pollIntervalMs: r.pollIntervalMs,
         fastScanIntervalMs: r.fastScanIntervalMs ?? null,
         minRatePerDay: r.minRatePerDay,
@@ -720,6 +728,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           maxDumpSlippage: cfg.maxDumpSlippage,
           totalCapital: cfg.totalCapital,
           bypassMinOrderSizeCheck: cfg.bypassMinOrderSizeCheck,
+          orderSizingTolerancePct: cfg.orderSizingTolerancePct ?? null,
           pollIntervalMs: cfg.pollIntervalMs,
           fastScanIntervalMs: cfg.fastScanIntervalMs ?? null,
           minRatePerDay: cfg.minRatePerDay,

@@ -5,7 +5,6 @@ import type {
   CircuitTrippedEvent,
   MarketRemovedEvent,
   MarketFillTrippedEvent,
-  MarketPhaseChangedEvent,
   TickSpreadEvent,
 } from "../domain/events";
 import type { MarketId } from "../domain/market";
@@ -107,33 +106,27 @@ export function createOrderManagerEngine({
     }
   }
 
-  // ─── Dynamic Capital Allocation ───────────────────────────────────
-
-  /**
-   * Compute per-market capital: totalCapital / activeMarketCount.
-   * "Active" = phase is ACTIVE (actually quoting).
-   * Floor at 1 to avoid division by zero.
-   */
-  function capitalForMarket(): number {
-    const state = store.getState();
-    const activeCount = Object.values(state.markets).filter(
-      (m) => m.phase === "ACTIVE",
-    ).length;
-    return config.orderSizing.totalCapital / Math.max(activeCount, 1);
-  }
-
   // ─── Build Desired Orders ──────────────────────────────────────────
 
   function buildDesiredOrders(
     spread: LpSpreadCalculatedEvent,
     minOrderSize: number,
   ): ReadonlyArray<DesiredOrder> {
-    const capital = capitalForMarket();
     const bypassMinOrderSizeCheck = config.orderSizing.bypassMinOrderSizeCheck;
     const desired: DesiredOrder[] = [];
 
     const state = store.getState();
     const market = state.markets[spread.marketId];
+    // Use the capital the scanner stamped on the config at its last run
+    // (totalCapital / desired.length at scan time, recomputed on every scan
+    // and on every fast-scan eviction for surviving markets).
+    //
+    // Note: allocatedCapital starts at 0 for DB-loaded configs on boot —
+    // the ?? fallback only fires when the config itself is missing (should
+    // never happen in practice). A value of 0 produces buySize = 0, which
+    // means no orders are placed until the scanner's first run overwrites it.
+    const capital = state.marketConfigs[spread.marketId]?.allocatedCapital
+      ?? config.orderSizing.totalCapital;
     const book = getBook(spread.marketId);
     const tickSize = market?.tickSize ?? 0.01;
 
@@ -417,16 +410,22 @@ export function createOrderManagerEngine({
   /**
    * Compare desired orders against resting orders. Returns true when the
    * resting set already matches what we'd place — same count, and for each
-   * desired order there's a resting order at the same side + price + size.
+   * desired order there's a resting order at the same side + price + size
+   * (within tolerance).
    *
-   * Price comparison uses snapped values to avoid float drift. Size uses
-   * exact equality because both sides come from the same `capitalForMarket`
-   * calculation.
+   * Price comparison uses snapped values to avoid float drift. Size uses a
+   * fractional tolerance (`sizeTolerance`) so that small `allocatedCapital`
+   * oscillations (e.g. active-set ±1 market ≈ 7% swing) don't trigger a
+   * cancel+replace round-trip. A resting size `r` is considered matching
+   * desired size `d` when |r − d| / d ≤ sizeTolerance.
+   *
+   * Set sizeTolerance = 0 to require exact size equality (original behaviour).
    */
   function restingOrdersMatch(
     desired: ReadonlyArray<DesiredOrder>,
     resting: ReadonlyArray<{ side: string; price: number; size: number }>,
     tickSize: number,
+    sizeTolerance: number,
   ): boolean {
     if (desired.length !== resting.length) return false;
     // For our 1–2 order set, O(n²) is fine
@@ -437,7 +436,13 @@ export function createOrderManagerEngine({
       for (let i = 0; i < resting.length; i++) {
         if (matched.has(i)) continue;
         const r = resting[i]!;
-        if (r.side === d.side && snapPrice(r.price, tickSize) === dSnap && r.size === d.size) {
+        if (r.side !== d.side || snapPrice(r.price, tickSize) !== dSnap) continue;
+        const sizeOk = sizeTolerance > 0
+          ? d.size === 0
+            ? r.size === 0
+            : Math.abs(r.size - d.size) / d.size <= sizeTolerance
+          : r.size === d.size;
+        if (sizeOk) {
           matched.add(i);
           found = true;
           break;
@@ -470,7 +475,8 @@ export function createOrderManagerEngine({
     const tickSize = market.tickSize ?? 0.01;
 
     const allActive = Object.values(market.activeOrders);
-    if (restingOrdersMatch(desired, allActive, tickSize)) {
+    const sizeTolerance = config.orderSizing.orderSizingTolerancePct;
+    if (restingOrdersMatch(desired, allActive, tickSize, sizeTolerance)) {
       // Special case: desired=[] AND resting=[] means we WANT to quote but can't
       // (depth shield unsatisfied, bid would cross best ask, buySize < minOrderSize,
       // etc.). "Orders unchanged" is misleading here — nothing is where we want it.
@@ -708,57 +714,6 @@ export function createOrderManagerEngine({
     void serializedReconcile(spread);
   }
 
-  // ─── Dynamic Capital Rebalance ─────────────────────────────────────
-
-  /** Track active market count so we only rebalance when it actually changes. */
-  let lastActiveCount = 0;
-
-  /**
-   * When a market transitions to/from ACTIVE, the per-market capital changes
-   * for ALL markets (totalCapital / activeCount). Re-run reconcileOrders on
-   * every other active market so order sizes adjust to the new allocation.
-   */
-  function onPhaseChangedRebalance(event: MarketPhaseChangedEvent): void {
-    const enteredActive = event.newPhase === "ACTIVE" && event.oldPhase !== "ACTIVE";
-    const leftActive =
-      event.oldPhase === "ACTIVE" &&
-      event.newPhase !== "ACTIVE";
-
-    if (!enteredActive && !leftActive) return;
-
-    const state = store.getState();
-    const activeCount = Object.values(state.markets).filter(
-      (m) => m.phase === "ACTIVE",
-    ).length;
-
-    if (activeCount === lastActiveCount) return;
-
-    const oldCap = config.orderSizing.totalCapital / Math.max(lastActiveCount, 1);
-    const newCap = config.orderSizing.totalCapital / Math.max(activeCount, 1);
-    lastActiveCount = activeCount;
-
-    log.info(
-      {
-        activeCount,
-        oldCapitalPerMarket: Math.round(oldCap),
-        newCapitalPerMarket: Math.round(newCap),
-        trigger: enteredActive ? "market_activated" : "market_deactivated",
-        marketId: event.marketId,
-      },
-      "Active market count changed — rebalancing capital across all markets",
-    );
-
-    // Re-reconcile all OTHER active markets with their last known spread.
-    // The transitioning market itself is handled by the spread engine.
-    for (const [marketId, spread] of lastSpread) {
-      if (marketId === event.marketId) continue;
-      const m = state.markets[marketId];
-      if (m === undefined) continue;
-      if (m.phase !== "ACTIVE") continue;
-      void serializedReconcile(spread);
-    }
-  }
-
   return {
     start(): Promise<void> {
       bus.on("lp:spread-calculated", onSpreadCalculated);
@@ -766,12 +721,6 @@ export function createOrderManagerEngine({
       bus.on("circuit:tripped", onCircuitTripped);
       bus.on("market:removed", onMarketRemoved);
       bus.on("market:fill-tripped", onMarketFillTripped);
-      bus.on("market:phase-changed", onPhaseChangedRebalance);
-      // Seed active count from current state
-      const state = store.getState();
-      lastActiveCount = Object.values(state.markets).filter(
-        (m) => m.phase === "ACTIVE",
-      ).length;
       log.info({}, "LP Order manager engine started");
       return Promise.resolve();
     },
@@ -782,11 +731,9 @@ export function createOrderManagerEngine({
       bus.removeListener("circuit:tripped", onCircuitTripped);
       bus.removeListener("market:removed", onMarketRemoved);
       bus.removeListener("market:fill-tripped", onMarketFillTripped);
-      bus.removeListener("market:phase-changed", onPhaseChangedRebalance);
       lastSpread.clear();
       pendingPlacements.clear();
       marketTokenIds.clear();
-      lastActiveCount = 0;
       log.info({}, "LP Order manager engine stopped");
       return Promise.resolve();
     },

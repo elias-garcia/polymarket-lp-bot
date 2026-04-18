@@ -59,6 +59,9 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
     orderSizing: {
       totalCapital: n(row.totalCapital),
       bypassMinOrderSizeCheck: row.bypassMinOrderSizeCheck,
+      orderSizingTolerancePct: row.orderSizingTolerancePct !== null
+                                  ? n(row.orderSizingTolerancePct)
+                                  : defaults.orderSizing.orderSizingTolerancePct,
     },
 
     rewardScanner: {
@@ -105,6 +108,7 @@ export function configToDbInsert(config: Config): BotConfigInsert {
     maxDumpSlippage:          s(config.lp.maxDumpSlippage),
     totalCapital:             s(config.orderSizing.totalCapital),
     bypassMinOrderSizeCheck:  config.orderSizing.bypassMinOrderSizeCheck,
+    orderSizingTolerancePct:  s(config.orderSizing.orderSizingTolerancePct),
     pollIntervalMs:           config.rewardScanner.pollIntervalMs,
     fastScanIntervalMs:       config.rewardScanner.fastScanIntervalMs,
     minRatePerDay:            s(config.rewardScanner.minRatePerDay),

@@ -315,13 +315,13 @@ export function MarketsView() {
       </div>
 
       {/* Scan info bar */}
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-3">
-          <ScanSearch className="h-4 w-4 text-muted-foreground" />
+      <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
+        <div className="flex items-center gap-2">
+          <ScanSearch className="h-4 w-4 text-muted-foreground shrink-0" />
           <span className="text-base font-medium">Last scan</span>
           <span className="text-base text-muted-foreground">{fmtRelTime(scannedAt)}</span>
         </div>
-        <div className="flex items-center gap-3 text-sm text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm text-muted-foreground">
           <span>
             <span className="font-semibold text-foreground">{active}</span> active
           </span>
@@ -343,7 +343,7 @@ export function MarketsView() {
       {/* Candidate table */}
       <Card className="overflow-hidden">
         <CardContent className="p-0">
-          <div className="overflow-auto max-h-[calc(100vh-10rem)]">
+          <div className="overflow-x-auto md:overflow-auto md:max-h-[calc(100vh-10rem)]">
             <table className="w-full text-base">
               <thead className="sticky top-0 z-10">
                 <tr className="border-b bg-muted/30 backdrop-blur-sm">

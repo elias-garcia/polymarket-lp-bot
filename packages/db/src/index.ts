@@ -585,6 +585,8 @@ export const botConfig = pgTable("bot_config", {
   // ── Order Sizing ─────────────────────────────────────────────────
   totalCapital: numeric("total_capital").notNull(),
   bypassMinOrderSizeCheck: boolean("bypass_min_order_size_check").notNull(),
+  /** Null → use default (0.10). */
+  orderSizingTolerancePct: numeric("order_sizing_tolerance_pct"),
 
   // ── Reward Scanner ───────────────────────────────────────────────
   pollIntervalMs: integer("poll_interval_ms").notNull(),

@@ -78,7 +78,7 @@ export function Sidebar(): React.JSX.Element {
       </aside>
 
       {/* ── Mobile: bottom nav bar ────────────────────────────── */}
-      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-50 flex border-t border-border bg-card">
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-50 flex border-t border-border bg-card pb-[env(safe-area-inset-bottom)]">
         {nav.map(({ href, label, icon: Icon }) => {
           const active = pathname === href;
           return (

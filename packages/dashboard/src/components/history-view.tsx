@@ -158,11 +158,11 @@ export function HistoryView(): React.JSX.Element {
   const totalRewards = stats ? stats.rewardsUsdc + stats.makerRebateUsdc : 0;
 
   return (
-    <div className="flex flex-col gap-6 p-6 pb-20 md:pb-6">
+    <div className="flex flex-col gap-6">
       {/* Page header */}
       <div>
-        <h1 className="text-2xl font-bold tracking-tight">History</h1>
-        <p className="text-sm text-muted-foreground mt-1">All-time performance sourced from the Polymarket activity feed</p>
+        <h1 className="text-xl font-semibold">History</h1>
+        <p className="text-base text-muted-foreground mt-0.5">All-time performance from the Polymarket activity feed</p>
       </div>
 
       {error && (

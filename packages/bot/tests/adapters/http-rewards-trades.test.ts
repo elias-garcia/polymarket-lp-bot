@@ -133,10 +133,11 @@ describe("fetchTrades24h — pagination state machine", () => {
     expect(calls[2]).toContain("offset=2000");
   });
 
-  it("returns complete=false when the 10_000 offset cap is hit with the window still unwalked", async () => {
+  it("returns complete=false when the 4_000 offset cap is hit with the window still unwalked", async () => {
     // Every page: 1000 very-recent trades. Would keep going forever if uncapped.
     // Because the oldest trade never crosses the cutoff, the loop exits via the
-    // offset cap — which is our signal that coverage is NOT complete.
+    // offset cap (TRADES_OFFSET_CAP = 4_000, last valid offset = 3_000) —
+    // which is our signal that coverage is NOT complete.
     const makeFreshPage = () =>
       Array.from({ length: PAGE_SIZE }, () => makeTrade(NOW_SEC - 60));
     const pages = Array.from({ length: 20 }, () => okJson(makeFreshPage()));
@@ -146,10 +147,10 @@ describe("fetchTrades24h — pagination state machine", () => {
 
     expect(out).toBeDefined();
     expect(out!.complete).toBe(false);
-    // Exactly 10 pages fetched (offsets 0, 1000, …, 9000), then stops.
-    expect(calls).toHaveLength(10);
-    expect(calls[calls.length - 1]).toContain("offset=9000");
-    expect(out!.trades).toHaveLength(10 * PAGE_SIZE);
+    // Exactly 4 pages fetched (offsets 0, 1000, 2000, 3000), then stops.
+    expect(calls).toHaveLength(4);
+    expect(calls[calls.length - 1]).toContain("offset=3000");
+    expect(out!.trades).toHaveLength(4 * PAGE_SIZE);
   });
 
   it("returns undefined when the FIRST page fails with non-OK status", async () => {

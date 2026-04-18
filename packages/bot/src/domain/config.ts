@@ -106,6 +106,19 @@ export type OrderSizingConfig = {
    * Set to true only for low-capital testing. Default: false.
    */
   bypassMinOrderSizeCheck: boolean;
+  /**
+   * Maximum fractional size difference (0–1) between a desired order and a
+   * resting order before the bot cancels and replaces. Prevents cancel+replace
+   * storms caused by small `allocatedCapital` oscillations (e.g. active-set
+   * growing/shrinking by one market changes capital per market by ~7%).
+   *
+   * Example: 0.10 means a resting order of 2,381 tokens is kept when the
+   * desired size is anywhere in [2,143, 2,619] (±10%).
+   *
+   * Set to 0 to require exact size equality (original behaviour).
+   * Default: 0.10 (10%).
+   */
+  orderSizingTolerancePct: number;
 };
 
 // ─── Reward Scanner ──────────────────────────────────────────────────
@@ -357,6 +370,15 @@ type LpMarketConfigBase = {
    * needing to know the bot's depthShieldMultiplier/depthShieldMinUsdc config.
    */
   shieldUsdc: number;
+  /**
+   * USDC capital allocated to this market at the time the scanner last ran.
+   * Computed as: totalCapital / activeMarketCount (at scan time).
+   * Stored on the config so the order manager can size orders without
+   * dynamically recomputing — eliminating the need to rebalance all markets
+   * the instant activeCount changes. Capital adjusts on the scanner's natural
+   * cadence (slow scan every pollIntervalMs, or sooner after evictions).
+   */
+  allocatedCapital: number;
 };
 
 export type BinaryLpMarketConfig = LpMarketConfigBase & { negRisk: false };

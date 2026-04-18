@@ -30,6 +30,7 @@ import {
 } from "./engines";
 
 import type { Engine } from "./engines";
+import type { BotState } from "./domain/state";
 
 /**
  * Bootstrap the Polymarket LP Bot.
@@ -66,7 +67,7 @@ async function main(): Promise<void> {
   let eventLoggerRef: { destroy(): void } | undefined;
   let eventNotifierRef: { destroy(): void } | undefined;
   let notifierRef: import("./adapters/notifier").NotifierAdapter | undefined;
-  let storeRef: { destroy(): void } | undefined;
+  let storeRef: { getState(): BotState; destroy(): void } | undefined;
   let dbRef: Awaited<ReturnType<typeof createDbAdapter>> | undefined;
   let shuttingDown = false;
 
@@ -117,6 +118,34 @@ async function main(): Promise<void> {
             );
           }
           cancelledSuccessfully = true;
+
+          // Emit order:cancelled events so the event logger writes cancellations
+          // to the DB. cancelAll() bypasses the order-manager bus path, so without
+          // this step shutdown cancels are silently dropped from the audit trail.
+          // The event logger is still running at this point (engines stop below),
+          // so all events will be persisted before teardown.
+          if (storeRef !== undefined) {
+            const now = new Date();
+            const cancelledSet = new Set(result.cancelled);
+            for (const [marketId, marketState] of Object.entries(storeRef.getState().markets)) {
+              for (const order of Object.values(marketState.activeOrders)) {
+                // Only emit for orders the CLOB actually confirmed as cancelled.
+                // Omit orders in result.failed — they may still be live.
+                if (cancelledSet.size === 0 || cancelledSet.has(order.orderId)) {
+                  bus.emit("order:cancelled", {
+                    orderId: order.orderId,
+                    marketId: marketId as import("./domain/market").MarketId,
+                    reason: "shutdown",
+                    timestamp: now,
+                  });
+                }
+              }
+            }
+            // Yield to let the event logger flush the DB inserts synchronously
+            // before engine teardown closes the DB connection.
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
+          }
+
           break;
         } catch (err: unknown) {
           const msg = err instanceof Error ? err.message : String(err);

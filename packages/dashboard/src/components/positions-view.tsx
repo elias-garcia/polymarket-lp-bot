@@ -73,6 +73,11 @@ export function PositionsView(): React.JSX.Element {
 
   return (
     <div className="flex flex-col gap-6">
+      {/* Page header */}
+      <div>
+        <h1 className="text-xl font-semibold">Positions</h1>
+        <p className="text-base text-muted-foreground">Open YES-token inventory</p>
+      </div>
       {/* ── Stats row ───────────────────────────────────────────── */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
         <StatCard label="Open positions" value={data.stats.openCount.toString()} />
@@ -105,10 +110,10 @@ export function PositionsView(): React.JSX.Element {
                 <tr className="border-b border-border">
                   <th className="py-2 text-left font-medium">Market</th>
                   <th className="py-2 text-right font-medium">Size</th>
-                  <th className="py-2 text-right font-medium">Avg fill</th>
+                  <th className="hidden sm:table-cell py-2 text-right font-medium">Avg fill</th>
                   <th className="py-2 text-right font-medium">Notional</th>
-                  <th className="py-2 text-right font-medium">Opened / Dumped</th>
-                  <th className="py-2 text-right font-medium">Age</th>
+                  <th className="hidden md:table-cell py-2 text-right font-medium">Opened / Dumped</th>
+                  <th className="hidden sm:table-cell py-2 text-right font-medium">Age</th>
                 </tr>
               </thead>
               <tbody>
@@ -135,16 +140,16 @@ export function PositionsView(): React.JSX.Element {
                     <td className="py-2 text-right font-mono">
                       {fmtTokenSize(p.size)}
                     </td>
-                    <td className="py-2 text-right font-mono">
+                    <td className="hidden sm:table-cell py-2 text-right font-mono">
                       {fmtCents(p.avgFillPrice)}
                     </td>
                     <td className="py-2 text-right font-mono">
                       {fmtUsdc(p.size * p.avgFillPrice)}
                     </td>
-                    <td className="py-2 text-right font-mono text-xs text-muted-foreground">
+                    <td className="hidden md:table-cell py-2 text-right font-mono text-xs text-muted-foreground">
                       {fmtTokenSize(p.totalOpened)} / {fmtTokenSize(p.totalDumped)}
                     </td>
-                    <td className="py-2 text-right text-xs text-muted-foreground">
+                    <td className="hidden sm:table-cell py-2 text-right text-xs text-muted-foreground">
                       {fmtRelTime(p.firstFilledAt)}
                     </td>
                   </tr>

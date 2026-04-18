@@ -356,16 +356,16 @@ function DepthLadder({
     return (
       <div
         className={cn(
-          "relative flex items-center gap-1.5 pl-3 pr-2 py-1 text-xs font-mono overflow-hidden",
+          "relative flex items-center gap-1.5 pl-4 pr-2 py-1 text-xs font-mono overflow-hidden",
           isOurBid && "bg-emerald-50 dark:bg-emerald-950/40",
           isOurAsk && "bg-rose-50 dark:bg-rose-950/40",
           !isOurs && "hover:bg-secondary/60",
         )}
       >
-        {/* Cumulative depth bar — always grows from the LEFT edge (same side for bids and asks) */}
+        {/* Cumulative depth bar — starts after the 3px accent border */}
         <div
           className={cn(
-            "absolute inset-y-0 left-0 opacity-[0.13]",
+            "absolute inset-y-0 left-[3px] opacity-[0.13]",
             side === "bid" ? "bg-emerald-500" : "bg-rose-500",
           )}
           style={{ width: `${barPct.toString()}%` }}
@@ -397,7 +397,7 @@ function DepthLadder({
 
         <div className="flex-1" />
 
-        {/* "ours X" badge */}
+        {/* "ours X" badge — on mobile drop the $ value to save horizontal space */}
         {isOurs && (
           <span className={cn(
             "relative z-10 shrink-0 text-xs font-semibold px-1.5 py-px rounded-sm",
@@ -405,7 +405,11 @@ function DepthLadder({
               ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
               : "bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300",
           )}>
-            ours&nbsp;{fmtTokenSize(ourSize)}&nbsp;<span className="opacity-50 font-normal text-[10px]">·</span>&nbsp;<span className="opacity-75 font-normal">{fmtBookUsdc(ourSize * level.price)}</span>
+            ours&nbsp;{fmtTokenSize(ourSize)}
+            <span className="hidden sm:inline">
+              &nbsp;<span className="opacity-50 font-normal text-[10px]">·</span>&nbsp;
+              <span className="opacity-75 font-normal">{fmtBookUsdc(ourSize * level.price)}</span>
+            </span>
           </span>
         )}
 
@@ -415,11 +419,13 @@ function DepthLadder({
           {inZone ? "●" : ""}
         </span>
 
-        {/* cumulative size + USDC value */}
+        {/* cumulative size + USDC value — hide USDC column on mobile to prevent overflow */}
         <span className="relative z-10 shrink-0 text-sm text-right text-muted-foreground tabular-nums whitespace-nowrap">
           {fmtTokenSize(level.cumulative)}
-          <span className="opacity-40 mx-0.5">·</span>
-          <span className="opacity-75">{fmtBookUsdc(level.cumulativeUsdc)}</span>
+          <span className="hidden sm:inline">
+            <span className="opacity-40 mx-0.5">·</span>
+            <span className="opacity-75">{fmtBookUsdc(level.cumulativeUsdc)}</span>
+          </span>
         </span>
       </div>
     );
@@ -427,10 +433,10 @@ function DepthLadder({
 
   return (
     <div className="rounded-md border border-border overflow-hidden text-sm">
-      {/* Header */}
-      <div className="flex items-center justify-between pl-6 pr-2 py-1 bg-secondary/70 text-xs text-muted-foreground font-medium">
+      {/* Header — pl-7 = pl-4 row padding + w-3 dot, aligns PRICE with price text below */}
+      <div className="flex items-center justify-between pl-7 pr-2 py-1 bg-secondary/70 text-xs text-muted-foreground font-medium">
         <span>PRICE</span>
-        <span>CUM. SIZE / $</span>
+        <span>SIZE<span className="hidden sm:inline"> / $</span></span>
       </div>
 
       {/* Asks — reversed so best ask (lowest) is closest to mid.
@@ -443,7 +449,7 @@ function DepthLadder({
       </div>
 
       {/* Midpoint separator */}
-      <div className="flex items-center gap-2 pl-6 pr-2 py-[3px] bg-secondary/50 border-y border-border">
+      <div className="flex items-center gap-2 pl-7 pr-2 py-[3px] bg-secondary/50 border-y border-border">
         <span className="text-xs text-muted-foreground font-medium">mid</span>
         <span className="font-mono text-xs font-semibold">{fmtCents(mid)}</span>
         {queueAheadUsdc > 0 && (
@@ -465,17 +471,20 @@ function DepthLadder({
       </div>
 
       {/* Legend */}
-      <div className="flex items-center gap-3 pl-6 pr-2 py-1 bg-secondary/30 text-xs text-muted-foreground border-t border-border">
-        <span className="flex items-center gap-1.5">
-          <span className="w-[7px] h-[7px] rounded-full bg-emerald-400 inline-block" /> our bid
+      <div className="flex items-center gap-2 pl-7 pr-2 py-1 bg-secondary/30 text-xs text-muted-foreground border-t border-border">
+        <span className="flex items-center gap-1 shrink-0">
+          <span className="w-[7px] h-[7px] rounded-full bg-emerald-400 inline-block" />
+          <span className="hidden sm:inline">our </span>bid
         </span>
-        <span className="flex items-center gap-1.5">
-          <span className="w-[7px] h-[7px] rounded-full bg-rose-400 inline-block" /> our ask
+        <span className="flex items-center gap-1 shrink-0">
+          <span className="w-[7px] h-[7px] rounded-full bg-rose-400 inline-block" />
+          <span className="hidden sm:inline">our </span>ask
         </span>
-        <span className="flex items-center gap-1">
-          <span className="text-amber-500">●</span> reward zone
+        <span className="flex items-center gap-1 shrink-0">
+          <span className="text-amber-500">●</span>
+          <span className="hidden sm:inline">reward </span>zone
         </span>
-        <span className="ml-auto italic">cumulative ↑</span>
+        <span className="ml-auto italic shrink-0">cum. ↑</span>
       </div>
     </div>
   );
@@ -522,8 +531,9 @@ function ActivityPanel({
   return (
     <div className="flex flex-col gap-2 min-h-0">
       {/* ── Header row: label · buys/sells ───────────────────────── */}
+      {/* Hide "Market activity" label on mobile — the toggle button above already shows it */}
       <div className="flex items-center justify-between">
-        <span className="text-xs font-medium text-muted-foreground uppercase tracking-wide shrink-0">
+        <span className="hidden md:block text-xs font-medium text-muted-foreground uppercase tracking-wide shrink-0">
           Market activity
         </span>
         <div className="flex items-center gap-1.5 text-xs font-mono">
@@ -623,6 +633,7 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
     queueAheadUsdc,
   } = row;
 
+
   const isTripped = state?.tripped ?? false;
   const isInitializing = state === null && liveBook === null;
   const epochEarnings = earnings ? Number(earnings.rewardsUsdc) : 0;
@@ -667,7 +678,7 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
       {/* ── Header ─────────────────────────────────────────── */}
       <CardHeader className="pb-3">
         <div className="flex items-start justify-between gap-2">
-          <CardTitle className="text-base leading-tight">{config.title}</CardTitle>
+          <CardTitle className="text-base leading-tight line-clamp-2">{config.title}</CardTitle>
           <div className="flex items-center gap-1.5 shrink-0">
             {shieldUsdc > 0 && (
               <span

@@ -207,7 +207,8 @@ describe("fill → unwind integration", () => {
       timestamp: new Date(),
     });
 
-    // ── 2. Deliver a MATCHED trade message from the user WS feed.
+    // ── 2. Deliver a two-phase fill: MATCHED (off-chain match, stashed as
+    //       pending) then MINED (on-chain confirmation, state updated).
     ws.deliver({
       event_type: "trade",
       id: "trade_int_1",
@@ -223,8 +224,16 @@ describe("fill → unwind integration", () => {
       ],
       taker_order_id: "counterparty_seller",
     });
+    // MINED: same id triggers handleMined → tripAndRecord → position:opened.
+    ws.deliver({
+      event_type: "trade",
+      id: "trade_int_1",
+      status: "MINED",
+      transaction_hash: "0xdeadbeef",
+      timestamp: Date.now().toString(),
+    });
 
-    // Synchronously after the trade message: openPositions grew by 10.
+    // Synchronously after the MINED event: openPositions grew by 10.
     expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(10);
     expect(store.getState().markets[MARKET_ID]?.phase).toBe("FILL_TRIPPED");
 
@@ -343,6 +352,13 @@ describe("fill → unwind integration", () => {
       maker_orders: [{ order_id: ORDER_ID, matched_amount: 10, price: 0.50 }],
       taker_order_id: "counterparty",
     });
+    ws.deliver({
+      event_type: "trade",
+      id: "trade_partial_1",
+      status: "MINED",
+      transaction_hash: "0xpartial_confirm",
+      timestamp: Date.now().toString(),
+    });
 
     expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(10);
 
@@ -436,12 +452,23 @@ describe("fill → unwind integration", () => {
       maker_orders: [{ order_id: ORDER_ID, matched_amount: 10, price: 0.50 }],
       taker_order_id: "counterparty",
     });
+    // MINED confirms the fill on-chain → position opens in state.
+    // The "no tx hash" under test is the *dump* response (postOrder returns
+    // transactionsHashes: []) — that is what prevents the position from shrinking.
+    ws.deliver({
+      event_type: "trade",
+      id: "trade_nohash_1",
+      status: "MINED",
+      transaction_hash: "0xfill_confirmed",
+      timestamp: Date.now().toString(),
+    });
 
     await vi.advanceTimersByTimeAsync(150);
     await Promise.resolve();
     await Promise.resolve();
 
-    // Position MUST still be present — no on-chain confirmation means no decrement.
+    // Position MUST still be present — dump response had no tx hash, so the
+    // unwind engine skipped the decrement and will retry on the next tick.
     expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(10);
 
     await unwind.stop();
@@ -538,7 +565,7 @@ describe("fill → unwind integration", () => {
     await fillHandler.start();
     await unwind.start();
 
-    // ── Feed one fill on each market ──
+    // ── Feed one fill on each market (MATCHED then MINED per fill) ──
     for (const { orderId, marketId, tokenId, price } of [
       { orderId: ORDER_ID,   marketId: MARKET_ID,   tokenId: YES_TOKEN_ID,   price: 0.50 },
       { orderId: ORDER_ID_2, marketId: MARKET_ID_2, tokenId: YES_TOKEN_ID_2, price: 0.60 },
@@ -559,6 +586,14 @@ describe("fill → unwind integration", () => {
         timestamp: Date.now().toString(),
         maker_orders: [{ order_id: orderId, matched_amount: 10, price }],
         taker_order_id: "counterparty",
+      });
+      // MINED confirms on-chain → position:opened → openPositions updated.
+      ws.deliver({
+        event_type: "trade",
+        id: `trade_${orderId}`,
+        status: "MINED",
+        transaction_hash: `0xhash_fill_${orderId}`,
+        timestamp: Date.now().toString(),
       });
     }
 

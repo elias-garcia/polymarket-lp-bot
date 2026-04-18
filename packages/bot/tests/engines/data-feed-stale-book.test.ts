@@ -76,6 +76,7 @@ function buildTestHarness(initialMarketSt: MarketState) {
           volume24h: 10000,
           bidVol24h: 5000,
           makerFeeRate: 0,
+  allocatedCapital: 1000,
         },
       },
     }),

@@ -3,7 +3,7 @@
 import useSWR from "swr";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
-import { cn, fmtTokenSize, fmtUsdc } from "@/lib/utils";
+import { cn, fmtTokenSize, fmtUsdc, fmtCents } from "@/lib/utils";
 
 type PlacedOrder = {
   id: number;
@@ -25,7 +25,8 @@ type CancelReason =
   | "drift"
   | "depth_change"
   | "fill_tripped"
-  | "exchange";
+  | "exchange"
+  | "shutdown";
 
 type CancelledOrder = {
   id: number;
@@ -86,6 +87,7 @@ const CANCEL_REASON_STYLES: Record<CancelReason, { label: string; className: str
   fill_tripped:    { label: "Fill Tripped",     className: "bg-rose-500/15 text-rose-500" },
   market_disabled: { label: "Market Disabled",  className: "bg-orange-500/15 text-orange-500" },
   exchange:        { label: "Exchange",         className: "bg-blue-500/15 text-blue-400" },
+  shutdown:        { label: "Shutdown",         className: "bg-violet-500/15 text-violet-400" },
 };
 
 function CancelReasonBadge({ reason }: { reason: string }): React.JSX.Element {
@@ -118,13 +120,13 @@ export function OrdersView(): React.JSX.Element {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-xl font-semibold">Orders</h1>
           <p className="text-base text-muted-foreground">Today's order activity</p>
         </div>
         {stats !== undefined && (
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-1.5">
             <Badge variant="success">{stats.placedCount.toString()} placed</Badge>
             <Badge variant="secondary">{stats.cancelledCount.toString()} cancelled</Badge>
             <Badge variant="default" className="bg-emerald-500/15 text-emerald-500">
@@ -141,7 +143,7 @@ export function OrdersView(): React.JSX.Element {
         {isLoading ? (
           <p className="p-5 text-base text-muted-foreground">Loading…</p>
         ) : (
-          <div className="overflow-auto max-h-[calc(100vh-10rem)]">
+          <div className="overflow-x-auto md:overflow-auto md:max-h-[calc(100vh-10rem)]">
             <table className="w-full text-base">
               <thead className="sticky top-0 z-10">
                 <tr className="border-b bg-muted/30 backdrop-blur-sm">
@@ -150,7 +152,8 @@ export function OrdersView(): React.JSX.Element {
                   <th className="px-4 py-2 text-left text-sm font-medium text-muted-foreground">Type</th>
                   <th className="px-4 py-2 text-left text-sm font-medium text-muted-foreground">Side</th>
                   <th className="px-4 py-2 text-right text-sm font-medium text-muted-foreground">Price</th>
-                  <th className="px-4 py-2 text-right text-sm font-medium text-muted-foreground">Size / Detail</th>
+                  <th className="hidden sm:table-cell px-4 py-2 text-right text-sm font-medium text-muted-foreground">Size (tokens)</th>
+                  <th className="px-4 py-2 text-right text-sm font-medium text-muted-foreground">Size ($)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/50">
@@ -171,6 +174,8 @@ export function OrdersView(): React.JSX.Element {
 
                   if (order.type === "placed") {
                     const isBuy = order.side === "BUY";
+                    const size = Number(order.size);
+                    const price = Number(order.price);
                     return (
                       <tr key={`placed-${order.id.toString()}`} className="hover:bg-muted/30 transition-colors">
                         {timeCell}
@@ -182,10 +187,13 @@ export function OrdersView(): React.JSX.Element {
                           <Badge variant={isBuy ? "success" : "danger"}>{order.side}</Badge>
                         </td>
                         <td className="px-4 py-2 text-right tabular-nums text-sm font-mono">
-                          {(Number(order.price) * 100).toFixed(1)}¢
+                          {fmtCents(price)}
                         </td>
-                        <td className="px-4 py-2 text-right tabular-nums text-sm font-mono">
-                          {fmtTokenSize(Number(order.size))}
+                        <td className="hidden sm:table-cell px-4 py-2 text-right tabular-nums text-sm font-mono">
+                          {fmtTokenSize(size)}
+                        </td>
+                        <td className="px-4 py-2 text-right tabular-nums text-sm font-mono text-muted-foreground">
+                          {fmtUsdc(size * price)}
                         </td>
                       </tr>
                     );
@@ -201,7 +209,7 @@ export function OrdersView(): React.JSX.Element {
                         </td>
                         <td className="px-4 py-2 text-sm text-muted-foreground">—</td>
                         <td className="px-4 py-2 text-right text-sm text-muted-foreground">—</td>
-                        <td className="px-4 py-2 text-right">
+                        <td className="px-4 py-2 text-right" colSpan={2}>
                           <CancelReasonBadge reason={order.reason} />
                         </td>
                       </tr>
@@ -210,6 +218,8 @@ export function OrdersView(): React.JSX.Element {
 
                   if (order.type === "filled") {
                     const isBuy = order.side === "BUY";
+                    const size = Number(order.size);
+                    const price = Number(order.price);
                     return (
                       <tr
                         key={`filled-${order.id.toString()}`}
@@ -226,16 +236,21 @@ export function OrdersView(): React.JSX.Element {
                           <Badge variant={isBuy ? "success" : "danger"}>{order.side}</Badge>
                         </td>
                         <td className="px-4 py-2 text-right tabular-nums text-sm font-mono">
-                          {(Number(order.price) * 100).toFixed(1)}¢
+                          {fmtCents(price)}
                         </td>
-                        <td className="px-4 py-2 text-right tabular-nums text-sm font-mono">
-                          {fmtTokenSize(Number(order.size))}
+                        <td className="hidden sm:table-cell px-4 py-2 text-right tabular-nums text-sm font-mono">
+                          {fmtTokenSize(size)}
+                        </td>
+                        <td className="px-4 py-2 text-right tabular-nums text-sm font-mono text-muted-foreground">
+                          {fmtUsdc(size * price)}
                         </td>
                       </tr>
                     );
                   }
 
                   // dumped
+                  const size = Number(order.size);
+                  const dumpPrice = Number(order.dumpPrice);
                   return (
                     <tr
                       key={`dumped-${order.id.toString()}`}
@@ -252,15 +267,18 @@ export function OrdersView(): React.JSX.Element {
                         <Badge variant="danger">SELL</Badge>
                       </td>
                       <td className="px-4 py-2 text-right tabular-nums text-sm font-mono">
-                        {(Number(order.dumpPrice) * 100).toFixed(1)}¢
+                        {fmtCents(dumpPrice)}
+                      </td>
+                      <td className="hidden sm:table-cell px-4 py-2 text-right tabular-nums text-sm font-mono">
+                        {fmtTokenSize(size)}
                       </td>
                       <td
-                        className="px-4 py-2 text-right tabular-nums text-sm font-mono"
+                        className="px-4 py-2 text-right tabular-nums text-sm font-mono text-muted-foreground"
                         title={`Spread cost: ${fmtUsdc(Number(order.spreadCost))}`}
                       >
-                        {fmtTokenSize(Number(order.size))}
-                        <span className="ml-2 text-xs text-muted-foreground">
-                          cost {fmtUsdc(Number(order.spreadCost))}
+                        {fmtUsdc(size * dumpPrice)}
+                        <span className="ml-1.5 text-xs opacity-60">
+                          −{fmtUsdc(Number(order.spreadCost))}
                         </span>
                       </td>
                     </tr>

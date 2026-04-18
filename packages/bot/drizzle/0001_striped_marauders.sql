@@ -1,0 +1,1 @@
+ALTER TABLE "bot_config" ADD COLUMN "order_sizing_tolerance_pct" numeric;

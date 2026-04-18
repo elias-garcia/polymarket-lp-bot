@@ -60,12 +60,15 @@ const FILL_RISK_WINDOW_SEC = 86400;
 const TRADES_PAGE_SIZE = 1000;
 
 /**
- * Hard cap enforced by data-api on the `offset` parameter. If we hit this
- * while the oldest trade in the last batch is still inside the 24h window,
- * we have provably incomplete coverage and the caller treats the market as
- * having no volume data (filtered out — never extrapolated).
+ * Hard cap enforced by data-api on the `offset` parameter. Requests with
+ * offset >= 4_000 return {"error":"max historical activity offset of 3000 exceeded"}.
+ * The last valid page is at offset=3_000 (records 3001–4000), so the maximum
+ * retrievable history is 4_000 records. If we hit this cap while the oldest
+ * trade in the last batch is still inside the 24h window, we have provably
+ * incomplete coverage and the caller treats the market as having no volume
+ * data (filtered out — never extrapolated).
  */
-const TRADES_OFFSET_CAP = 10_000;
+const TRADES_OFFSET_CAP = 4_000;
 
 // ─── fetchTrades24h (module-level for testability) ──────────────────
 //
@@ -91,7 +94,7 @@ export type FetchTrades24hOptions = {
  *   • the API returned fewer records than we asked for (end of history —
  *     we have literally every trade that exists for this market).
  *
- * `complete: false` means we hit the API's hard 10_000-record offset cap
+ * `complete: false` means we hit the API's hard 4_000-record offset cap
  * while the oldest trade in the last batch was still inside the 24h
  * window. The caller treats this as "no volume data" — we do NOT
  * extrapolate from a partial window onto shield / fill-risk math.
@@ -109,7 +112,7 @@ export type Trades24hResult = {
  * the last `FILL_RISK_WINDOW_SEC` (24h).
  *
  * Pagination: data-api's `/trades` endpoint has no time filter — it sorts
- * newest-first and supports `offset` up to 10_000. We page in batches of
+ * newest-first and supports `offset` up to 3_000 (4_000 records total). We page in batches of
  * `TRADES_PAGE_SIZE` (1000) until one of the termination conditions fires
  * (see {@link Trades24hResult} doc for the complete vs incomplete split).
  *
@@ -1244,6 +1247,7 @@ export function createHttpRewardsAdapter({
       feeCostPerDay,
       compositeScore,
       shieldUsdc,
+      allocatedCapital: capitalPerMarket,
     };
 
     const config: LpMarketConfig = clobMarket.negRisk

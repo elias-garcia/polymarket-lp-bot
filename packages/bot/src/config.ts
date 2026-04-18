@@ -33,12 +33,15 @@ export const config: Config = {
   orderSizing: {
     totalCapital: 25000,
     bypassMinOrderSizeCheck: false,
+    // Allow up to 25% size drift before cancelling + replacing an order.
+    // Absorbs allocatedCapital oscillations (active-set ±1 market ≈ 7% swing).
+    orderSizingTolerancePct: 0.25,
   },
 
   // ─── Reward Scanner ──────────────────────────────────────────────
   rewardScanner: {
-    pollIntervalMs: 5 * 60 * 1_000, // 5 min — full refresh
-    fastScanIntervalMs: 30_000,     // 30 s — book-only re-evaluate of active set
+    pollIntervalMs: 15 * 60 * 1_000, // 15 min — full refresh
+    fastScanIntervalMs: 2 * 60 * 1_000,     // 2 min — book-only re-evaluate of active set
     minRatePerDay: 50,              // skip micro-reward markets
     maxActiveMarkets: 15,
 
@@ -65,7 +68,7 @@ export const config: Config = {
     maxMakerFeeBps: 1000,
 
     // Challenger must beat incumbent by 15% of score to evict it.
-    hysteresisMarginPct: 15,
+    hysteresisMarginPct: 50,
   },
 
   // ─── Risk (global hard stops + anomaly cooldown) ─────────────────
