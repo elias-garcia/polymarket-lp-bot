@@ -6,8 +6,9 @@
  *      order:filled + market:phase-changed → FILL_TRIPPED + position:opened.
  *   2. State reducer grows state.openPositions[tokenId].
  *   3. Unwind-engine tick reads openPositions, fetches the orderbook, calls
- *      selectDumpPrice, signs a FAK SELL, posts it, and emits position:dumped
- *      + lp:dump-completed when the response includes a settlement tx hash.
+ *      selectDumpPrice, signs a FAK SELL, posts it, emits position:dumped
+ *      immediately, and emits dump:submitted to hand off to the fill-handler.
+ *      The fill-handler emits lp:dump-completed only on WS MINED confirmation.
  *   4. State reducer subtracts matched size (deleting below dust).
  *
  * Uses real createStateStore + createFillHandlerEngine + createUnwindEngine
@@ -106,6 +107,10 @@ function makeLog() {
   return log as unknown as Parameters<typeof createFillHandlerEngine>[0]["log"];
 }
 
+function makeNotifier() {
+  return { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createFillHandlerEngine>[0]["notifier"];
+}
+
 function makeWsAdapter() {
   let handler: ((msg: unknown) => void) | undefined;
   return {
@@ -144,6 +149,7 @@ describe("fill → unwind integration", () => {
       store,
       wsAdapter: ws as unknown as Parameters<typeof createFillHandlerEngine>[0]["wsAdapter"],
       auth: { credentials: { key: "k", secret: "s", passphrase: "p" }, markets: [YES_TOKEN_ID] } as unknown as Parameters<typeof createFillHandlerEngine>[0]["auth"],
+      notifier: makeNotifier(),
       log,
     });
 
@@ -275,6 +281,7 @@ describe("fill → unwind integration", () => {
       store,
       wsAdapter: ws as unknown as Parameters<typeof createFillHandlerEngine>[0]["wsAdapter"],
       auth: { credentials: { key: "k", secret: "s", passphrase: "p" }, markets: [YES_TOKEN_ID] } as unknown as Parameters<typeof createFillHandlerEngine>[0]["auth"],
+      notifier: makeNotifier(),
       log,
     });
 
@@ -390,6 +397,7 @@ describe("fill → unwind integration", () => {
       store,
       wsAdapter: ws as unknown as Parameters<typeof createFillHandlerEngine>[0]["wsAdapter"],
       auth: { credentials: { key: "k", secret: "s", passphrase: "p" }, markets: [YES_TOKEN_ID] } as unknown as Parameters<typeof createFillHandlerEngine>[0]["auth"],
+      notifier: makeNotifier(),
       log,
     });
 
@@ -523,6 +531,7 @@ describe("fill → unwind integration", () => {
         credentials: { key: "k", secret: "s", passphrase: "p" },
         markets: [YES_TOKEN_ID, YES_TOKEN_ID_2],
       } as unknown as Parameters<typeof createFillHandlerEngine>[0]["auth"],
+      notifier: makeNotifier(),
       log,
     });
 
@@ -691,5 +700,344 @@ describe("fill → unwind integration", () => {
     expect(store.getState().openPositions[YES_TOKEN_ID]).toBeUndefined();
 
     await unwind.stop();
+  });
+
+  // ─── Two-phase dump confirmation (new behaviour) ─────────────────────────
+  //
+  // After the FAK HTTP POST:
+  //   • position:dumped fires immediately (clears openPositions).
+  //   • dump:submitted fires (fill-handler registers the pending dump by orderId).
+  //   • lp:dump-completed and Telegram ONLY fire once WS MINED arrives.
+  //   • On WS FAILED the position is restored via position:opened so the next
+  //     unwind tick can retry.
+
+  it("dump:submitted is emitted after a FAK match; lp:dump-completed fires on WS MINED", async () => {
+    const DUMP_ORDER_ID = "dump_two_phase_ok";
+    const bus = new EventEmitter<BotEvents>();
+    const store = createStateStore(bus, CONFIG, buildInitialState());
+    const log = makeLog();
+    const ws = makeWsAdapter();
+    const notifier = makeNotifier();
+
+    const fillHandler = createFillHandlerEngine({
+      bus, store,
+      wsAdapter: ws as unknown as Parameters<typeof createFillHandlerEngine>[0]["wsAdapter"],
+      auth: { credentials: { key: "k", secret: "s", passphrase: "p" }, markets: [YES_TOKEN_ID] } as unknown as Parameters<typeof createFillHandlerEngine>[0]["auth"],
+      notifier,
+      log,
+    });
+
+    const postOrder = vi.fn(async () => ({
+      orderId: DUMP_ORDER_ID,
+      status: "matched",
+      makingAmount: 10,
+      takingAmount: 10 * 0.48,
+      transactionsHashes: ["0xunconfirmed_hash"],
+    }));
+    const signOrder = vi.fn(async () => ({
+      salt: 1, maker: "0x1", signer: "0x2", taker: "0x0",
+      tokenId: YES_TOKEN_ID, makerAmount: "10", takerAmount: "4.8",
+      expiration: "0", nonce: "0", feeRateBps: "0",
+      side: "SELL" as const, signatureType: 0, signature: "0x",
+    }));
+    const unwind = createUnwindEngine({
+      bus, store,
+      clobAdapter: {
+        getOrderbook: vi.fn(async () => ({
+          marketId: MARKET_ID, tokenId: YES_TOKEN_ID,
+          bids: [{ price: 0.48, size: 500 }], asks: [{ price: 0.51, size: 500 }],
+          timestamp: new Date(),
+        })),
+        postOrder,
+      } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 100,
+      maxDumpSlippage: 0.05,
+    });
+
+    await fillHandler.start();
+    await unwind.start();
+
+    // Open a position via a two-phase BUY fill.
+    bus.emit("order:placed", {
+      orderId: ORDER_ID, marketId: MARKET_ID, tokenId: YES_TOKEN_ID,
+      side: "BUY", price: 0.50, size: 10, layer: 0, timestamp: new Date(),
+    });
+    ws.deliver({
+      event_type: "trade", id: "trade_fill_1", status: "MATCHED",
+      market: MARKET_ID, asset_id: YES_TOKEN_ID, side: "BUY",
+      price: 0.50, size: 10, timestamp: Date.now().toString(),
+      maker_orders: [{ order_id: ORDER_ID, matched_amount: 10, price: 0.50 }],
+      taker_order_id: "counterparty",
+    });
+    ws.deliver({
+      event_type: "trade", id: "trade_fill_1", status: "MINED",
+      transaction_hash: "0xbuy_confirmed", timestamp: Date.now().toString(),
+    });
+    expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(10);
+
+    // Listen for dump events.
+    const dumpSubmitted = vi.fn();
+    const dumpCompleted = vi.fn();
+    bus.on("dump:submitted", dumpSubmitted);
+    bus.on("lp:dump-completed", dumpCompleted);
+
+    // Trigger the unwind tick — POSTs the FAK.
+    await vi.advanceTimersByTimeAsync(150);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // position:dumped fired → openPositions cleared immediately.
+    expect(store.getState().openPositions[YES_TOKEN_ID]).toBeUndefined();
+
+    // dump:submitted fired with the correct orderId and size.
+    expect(dumpSubmitted).toHaveBeenCalledTimes(1);
+    expect(dumpSubmitted.mock.calls[0]![0]).toMatchObject({
+      orderId: DUMP_ORDER_ID,
+      size: 10,
+      originalSize: 10,
+    });
+
+    // lp:dump-completed has NOT fired yet (waiting for WS MINED).
+    expect(dumpCompleted).toHaveBeenCalledTimes(0);
+
+    // Telegram notifier NOT called yet.
+    expect((notifier.notify as ReturnType<typeof vi.fn>).mock.calls.length).toBe(0);
+
+    // Deliver WS MINED for the dump — fill-handler should now emit lp:dump-completed.
+    ws.deliver({
+      event_type: "trade", id: "trade_dump_1", status: "MINED",
+      transaction_hash: "0xdump_confirmed",
+      timestamp: Date.now().toString(),
+      taker_order_id: DUMP_ORDER_ID,
+      // maker_orders not needed for dump MINED path
+      asset_id: YES_TOKEN_ID,
+      market: MARKET_ID,
+      side: "SELL",
+      price: 0.48,
+      size: 10,
+    });
+
+    expect(dumpCompleted).toHaveBeenCalledTimes(1);
+    expect(dumpCompleted.mock.calls[0]![0]).toMatchObject({
+      marketId: MARKET_ID,
+      size: 10,
+      transactionHashes: ["0xdump_confirmed"],
+    });
+
+    // Telegram notifier still NOT called — dump:completed triggers it via event-notifier,
+    // which is wired separately; here we just verify the bus event fired correctly.
+
+    await unwind.stop();
+    await fillHandler.stop();
+  });
+
+  it("WS FAILED for dump restores the position via position:opened and calls notifier", async () => {
+    const DUMP_ORDER_ID = "dump_two_phase_fail";
+    const bus = new EventEmitter<BotEvents>();
+    const store = createStateStore(bus, CONFIG, buildInitialState());
+    const log = makeLog();
+    const ws = makeWsAdapter();
+    const notifier = makeNotifier();
+
+    const fillHandler = createFillHandlerEngine({
+      bus, store,
+      wsAdapter: ws as unknown as Parameters<typeof createFillHandlerEngine>[0]["wsAdapter"],
+      auth: { credentials: { key: "k", secret: "s", passphrase: "p" }, markets: [YES_TOKEN_ID] } as unknown as Parameters<typeof createFillHandlerEngine>[0]["auth"],
+      notifier,
+      log,
+    });
+
+    const postOrder = vi.fn(async () => ({
+      orderId: DUMP_ORDER_ID,
+      status: "matched",
+      makingAmount: 10,
+      takingAmount: 10 * 0.48,
+      transactionsHashes: ["0xwill_revert"],
+    }));
+    const signOrder = vi.fn(async () => ({
+      salt: 1, maker: "0x1", signer: "0x2", taker: "0x0",
+      tokenId: YES_TOKEN_ID, makerAmount: "10", takerAmount: "4.8",
+      expiration: "0", nonce: "0", feeRateBps: "0",
+      side: "SELL" as const, signatureType: 0, signature: "0x",
+    }));
+    const unwind = createUnwindEngine({
+      bus, store,
+      clobAdapter: {
+        getOrderbook: vi.fn(async () => ({
+          marketId: MARKET_ID, tokenId: YES_TOKEN_ID,
+          bids: [{ price: 0.48, size: 500 }], asks: [{ price: 0.51, size: 500 }],
+          timestamp: new Date(),
+        })),
+        postOrder,
+      } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 100,
+      maxDumpSlippage: 0.05,
+    });
+
+    await fillHandler.start();
+    await unwind.start();
+
+    // Open a position via fill.
+    bus.emit("order:placed", {
+      orderId: ORDER_ID, marketId: MARKET_ID, tokenId: YES_TOKEN_ID,
+      side: "BUY", price: 0.50, size: 10, layer: 0, timestamp: new Date(),
+    });
+    ws.deliver({
+      event_type: "trade", id: "trade_fill_fail", status: "MATCHED",
+      market: MARKET_ID, asset_id: YES_TOKEN_ID, side: "BUY",
+      price: 0.50, size: 10, timestamp: Date.now().toString(),
+      maker_orders: [{ order_id: ORDER_ID, matched_amount: 10, price: 0.50 }],
+      taker_order_id: "counterparty",
+    });
+    ws.deliver({
+      event_type: "trade", id: "trade_fill_fail", status: "MINED",
+      transaction_hash: "0xbuy_ok", timestamp: Date.now().toString(),
+    });
+    expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(10);
+
+    // Trigger unwind tick — FAK is posted and position:dumped fires immediately.
+    await vi.advanceTimersByTimeAsync(150);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Immediately after the tick: position appears cleared (optimistic).
+    expect(store.getState().openPositions[YES_TOKEN_ID]).toBeUndefined();
+
+    // Now deliver WS FAILED for the dump — on-chain tx reverted.
+    const dumpCompleted = vi.fn();
+    bus.on("lp:dump-completed", dumpCompleted);
+
+    ws.deliver({
+      event_type: "trade", id: "trade_dump_fail", status: "FAILED",
+      timestamp: Date.now().toString(),
+      taker_order_id: DUMP_ORDER_ID,
+      asset_id: YES_TOKEN_ID,
+      market: MARKET_ID,
+      side: "SELL",
+      price: 0.48,
+      size: 10,
+    });
+
+    // lp:dump-completed must NOT fire on FAILED.
+    expect(dumpCompleted).toHaveBeenCalledTimes(0);
+
+    // Position must be restored — fill-handler re-emitted position:opened with originalSize.
+    expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(10);
+    expect(store.getState().openPositions[YES_TOKEN_ID]?.avgFillPrice).toBeCloseTo(0.50);
+
+    // Notifier must have been called with a failure alert.
+    expect((notifier.notify as ReturnType<typeof vi.fn>)).toHaveBeenCalledTimes(1);
+    const alertMsg = ((notifier.notify as ReturnType<typeof vi.fn>).mock.calls[0]![0]) as string;
+    expect(alertMsg).toContain("Dump failed on-chain");
+
+    await unwind.stop();
+    await fillHandler.stop();
+  });
+
+  it("originalSize is used for restoration when partial FAK dump left dust below minOrderSize", async () => {
+    // Position size = 10; FAK partially fills 7 (remaining = 3 < minOrderSize = 5).
+    // reducePositionDumped deletes the entry (dust). On WS FAILED the fill-handler
+    // must restore originalSize (10) not matchedSize (7) so no tokens are lost.
+    const DUMP_ORDER_ID = "dump_partial_fail";
+    const bus = new EventEmitter<BotEvents>();
+    const store = createStateStore(bus, CONFIG, buildInitialState());
+    const log = makeLog();
+    const ws = makeWsAdapter();
+    const notifier = makeNotifier();
+
+    const fillHandler = createFillHandlerEngine({
+      bus, store,
+      wsAdapter: ws as unknown as Parameters<typeof createFillHandlerEngine>[0]["wsAdapter"],
+      auth: { credentials: { key: "k", secret: "s", passphrase: "p" }, markets: [YES_TOKEN_ID] } as unknown as Parameters<typeof createFillHandlerEngine>[0]["auth"],
+      notifier,
+      log,
+    });
+
+    // FAK partially fills 7 out of 10 — remaining = 3 < minOrderSize (5) → dust drop.
+    const postOrder = vi.fn(async () => ({
+      orderId: DUMP_ORDER_ID,
+      status: "matched",
+      makingAmount: 7,   // partial fill
+      takingAmount: 7 * 0.48,
+      transactionsHashes: ["0xpartial_will_revert"],
+    }));
+    const signOrder = vi.fn(async () => ({
+      salt: 1, maker: "0x1", signer: "0x2", taker: "0x0",
+      tokenId: YES_TOKEN_ID, makerAmount: "10", takerAmount: "4.8",
+      expiration: "0", nonce: "0", feeRateBps: "0",
+      side: "SELL" as const, signatureType: 0, signature: "0x",
+    }));
+    const unwind = createUnwindEngine({
+      bus, store,
+      clobAdapter: {
+        getOrderbook: vi.fn(async () => ({
+          marketId: MARKET_ID, tokenId: YES_TOKEN_ID,
+          bids: [{ price: 0.48, size: 500 }], asks: [{ price: 0.51, size: 500 }],
+          timestamp: new Date(),
+        })),
+        postOrder,
+      } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 100,
+      maxDumpSlippage: 0.05,
+    });
+
+    await fillHandler.start();
+    await unwind.start();
+
+    // Seed position directly (size 10, avgFillPrice 0.50).
+    bus.emit("order:placed", {
+      orderId: ORDER_ID, marketId: MARKET_ID, tokenId: YES_TOKEN_ID,
+      side: "BUY", price: 0.50, size: 10, layer: 0, timestamp: new Date(),
+    });
+    ws.deliver({
+      event_type: "trade", id: "trade_fill_dust", status: "MATCHED",
+      market: MARKET_ID, asset_id: YES_TOKEN_ID, side: "BUY",
+      price: 0.50, size: 10, timestamp: Date.now().toString(),
+      maker_orders: [{ order_id: ORDER_ID, matched_amount: 10, price: 0.50 }],
+      taker_order_id: "counterparty",
+    });
+    ws.deliver({
+      event_type: "trade", id: "trade_fill_dust", status: "MINED",
+      transaction_hash: "0xbuy_dust", timestamp: Date.now().toString(),
+    });
+    expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(10);
+
+    // Trigger unwind — FAK partially fills 7, leaving remainder 3 < minOrderSize.
+    // reducePositionDumped deletes the entry entirely (dust).
+    await vi.advanceTimersByTimeAsync(150);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Entry should be gone (3 < minOrderSize = 5, treated as dust by reducer).
+    expect(store.getState().openPositions[YES_TOKEN_ID]).toBeUndefined();
+
+    // WS FAILED arrives — fill-handler must restore the FULL originalSize (10),
+    // not just the matchedSize (7), because the 3-token dust was accounting-deleted.
+    ws.deliver({
+      event_type: "trade", id: "trade_dump_dust_fail", status: "FAILED",
+      timestamp: Date.now().toString(),
+      taker_order_id: DUMP_ORDER_ID,
+      asset_id: YES_TOKEN_ID,
+      market: MARKET_ID,
+      side: "SELL",
+      price: 0.48,
+      size: 7,
+    });
+
+    // Must restore 10, not 7.
+    expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(10);
+    expect(store.getState().openPositions[YES_TOKEN_ID]?.avgFillPrice).toBeCloseTo(0.50);
+
+    await unwind.stop();
+    await fillHandler.stop();
   });
 });

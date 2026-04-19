@@ -95,6 +95,52 @@ export type LpSpreadCalculatedEvent = Readonly<{
 // scanner to replace with a safer market. The market is never re-quoted
 // this session.
 
+/**
+ * Emitted by the unwind engine immediately after a FAK SELL order is matched
+ * by the CLOB (HTTP POST response confirms `makingAmount > 0`). At this point
+ * `position:dumped` has already fired to clear the position from state and
+ * prevent double-dumping, but the on-chain settlement has NOT been confirmed.
+ *
+ * The fill handler subscribes to this event, stashes the dump details keyed
+ * by `orderId`, and waits for the WS trade feed to deliver:
+ *   - MINED  → emit `lp:dump-completed` (Telegram "Dump done" + DB write)
+ *   - FAILED → emit `position:opened` to restore position + send Telegram alert
+ *
+ * This mirrors the two-phase approach used for BUY fills (MATCHED → stash,
+ * MINED → act, FAILED → discard) so that `lp:dump-completed` is always
+ * tied to a real on-chain event — never to a matched-but-reverted tx.
+ */
+export type DumpSubmittedEvent = Readonly<{
+  orderId: string;
+  tokenId: TokenId;
+  marketId: MarketId;
+  /** Matched size from the FAK response (makingAmount). */
+  size: number;
+  /**
+   * Full position size at the time of the dump attempt — may be larger than
+   * `size` when the FAK partially fills. Stored for position restoration on
+   * FAILED: if `reducePositionDumped` deleted the entry because the un-filled
+   * remainder was below `minOrderSize`, we must restore `originalSize` (not
+   * just `size`) so the accounting is correct.
+   */
+  originalSize: number;
+  /** Actual price achieved: takingAmount / makingAmount. */
+  dumpPrice: number;
+  /** Spread cost vs. original fill price: max(0, (avgFillPrice − dumpPrice) × size). */
+  spreadCost: number;
+  /** Weighted-avg fill price of the BUY position being dumped.
+   *  Stored so the fill handler can restore the position on FAILED with the
+   *  correct cost basis. */
+  avgFillPrice: number;
+  /** Position metadata needed for position:opened restoration on FAILED. */
+  negRisk: boolean;
+  makerFeeRate: number;
+  tickSize: number;
+  minOrderSize: number;
+  /** Transaction hash(es) returned by the CLOB — present but NOT yet confirmed. */
+  transactionHashes: ReadonlyArray<string>;
+}>;
+
 export type LpDumpCompletedEvent = Readonly<{
   marketId: MarketId;
   /** tokenId that was dumped (the YES token we held). */
@@ -340,6 +386,7 @@ export type BotEvents = {
   // LP spread (replaces spread:calculated)
   "lp:spread-calculated": [event: LpSpreadCalculatedEvent];
   "lp:dump-completed": [event: LpDumpCompletedEvent];
+  "dump:submitted": [event: DumpSubmittedEvent];
   // Positions (inventory tracking, independent of market lifecycle)
   "position:opened": [event: PositionOpenedEvent];
   "position:dumped": [event: PositionDumpedEvent];

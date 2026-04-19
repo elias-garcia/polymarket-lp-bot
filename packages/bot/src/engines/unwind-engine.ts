@@ -26,9 +26,19 @@ import { selectDumpPrice, ceilToTick, floorDumpSize, type OrderbookLevel } from 
  *   unwind-engine →  setInterval(intervalMs)
  *                 →  for each position:
  *                      fetch book  →  selectDumpPrice  →  sign FAK SELL  →  post
- *                      on match:   emit position:dumped + lp:dump-completed
+ *                      on match:   emit position:dumped (clears state immediately)
+ *                                  emit dump:submitted  (fill-handler awaits WS MINED/FAILED)
  *                      on error:   notifier.notify (Telegram)
  *                 →  reducer subtracts matched size, deletes at dust
+ *
+ * Two-phase dump confirmation (mirrors BUY fill flow):
+ *   position:dumped fires immediately on HTTP match → clears openPositions,
+ *     prevents double-dump on the next unwind tick.
+ *   dump:submitted → fill-handler stashes orderId, waits for WS status:
+ *     MINED  → emit lp:dump-completed (Telegram "Dump done" + DB write)
+ *     FAILED → emit position:opened (restore) + Telegram "Dump failed" alert
+ *   This ensures lp:dump-completed is always tied to a real on-chain settlement,
+ *   not to a matched-but-reverted transaction.
  *
  * Concurrency:
  *   `inFlightUnwinds` gates against the same tokenId being dumped twice
@@ -244,10 +254,12 @@ export function createUnwindEngine({
           spreadCost: spreadCost.toFixed(4),
           hashCount: hashes.length,
         },
-        "Unwind: FAK matched — emitting position:dumped",
+        "Unwind: FAK matched — clearing position, awaiting on-chain confirmation",
       );
 
-      // Inventory reducer subtracts matched size (deletes at dust).
+      // Immediately clear the position from state so the next unwind tick
+      // doesn't try to re-dump the same tokens. The inventory reducer subtracts
+      // matched size (deletes the entry at dust).
       bus.emit("position:dumped", {
         tokenId,
         size: matchedSize,
@@ -255,15 +267,28 @@ export function createUnwindEngine({
         timestamp: now,
       });
 
-      // Audit log event — written to DB by event-logger, dashboards read this.
-      bus.emit("lp:dump-completed", {
-        marketId,
+      // Notify the fill handler that a dump order is in flight. It will wait
+      // for the WS MINED event before emitting lp:dump-completed (Telegram +
+      // DB write). On WS FAILED it restores the position and sends an alert.
+      // This prevents false "Dump done" notifications for reverted transactions.
+      bus.emit("dump:submitted", {
+        orderId: response.orderId,
         tokenId,
-        dumpPrice: actualDumpPrice,
+        marketId,
         size: matchedSize,
+        // Full position size before the dump — may differ from matchedSize on a
+        // partial FAK fill. Used by the fill handler to restore the correct amount
+        // on WS FAILED (reducePositionDumped deletes dust, so we can't just
+        // restore matchedSize if the un-filled remainder fell below minOrderSize).
+        originalSize: size,
+        dumpPrice: actualDumpPrice,
         spreadCost,
+        avgFillPrice,
+        negRisk,
+        makerFeeRate,
+        tickSize,
+        minOrderSize,
         transactionHashes: hashes,
-        timestamp: now,
       });
     } finally {
       inFlightUnwinds.delete(tokenId);

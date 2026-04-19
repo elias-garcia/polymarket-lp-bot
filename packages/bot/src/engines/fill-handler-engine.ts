@@ -1,7 +1,8 @@
 import type EventEmitter from "eventemitter3";
-import type { BotEvents, OrderPlacedEvent } from "../domain/events";
+import type { BotEvents, OrderPlacedEvent, DumpSubmittedEvent } from "../domain/events";
 import type { StateStore } from "../core/state";
 import type { WsClobUserAdapter, WsClobUserAuth, UserMessage } from "../adapters/ws-clob";
+import type { NotifierAdapter } from "../adapters/notifier";
 import type { LogAdapter } from "../domain/log";
 import type { Engine } from "./index";
 import { computeWeightedFillPrice, computeFillCost } from "../pure/fill-math";
@@ -43,6 +44,7 @@ export type FillHandlerEngineDeps = {
   store: StateStore;
   wsAdapter: WsClobUserAdapter;
   auth: WsClobUserAuth;
+  notifier: NotifierAdapter;
   log: LogAdapter;
 };
 
@@ -51,6 +53,7 @@ export function createFillHandlerEngine({
   store,
   wsAdapter,
   auth,
+  notifier,
   log,
 }: FillHandlerEngineDeps): Engine {
   /**
@@ -93,6 +96,18 @@ export function createFillHandlerEngine({
   };
   const pendingFills = new Map<string, PendingFill>();
 
+  /**
+   * Dump orders awaiting on-chain confirmation, keyed by the FAK SELL orderId.
+   *
+   * Populated by the `dump:submitted` event (emitted by the unwind engine after
+   * a successful HTTP POST). Entries are removed on WS MINED (success) or FAILED.
+   *
+   * Note: `position:dumped` was already emitted by the unwind engine when this
+   * entry was created, so the position is already cleared from state. On FAILED
+   * we re-emit `position:opened` to restore it for the next unwind retry.
+   */
+  const pendingDumpByOrderId = new Map<string, DumpSubmittedEvent>();
+
   // ─── Trade message handler ───────────────────────────────────────
 
   function handleTrade(msg: TradeMessage): void {
@@ -127,6 +142,17 @@ export function createFillHandlerEngine({
   function handleMatched(msg: TradeMessage): void {
     if (pendingFills.has(msg.id)) {
       log.warn({ tradeId: msg.id }, "Fill handler: duplicate MATCHED — ignoring");
+      return;
+    }
+
+    // Dump FAK MATCHED: our dump orderId is the taker, not in placedOrders.
+    // We don't need to stash anything — pendingDumpByOrderId already has the
+    // details from dump:submitted. Just log so there's an observable trace.
+    if (pendingDumpByOrderId.has(msg.taker_order_id)) {
+      log.debug(
+        { tradeId: msg.id, orderId: msg.taker_order_id },
+        "Fill handler: dump FAK MATCHED — awaiting MINED confirmation",
+      );
       return;
     }
 
@@ -238,8 +264,41 @@ export function createFillHandlerEngine({
   /**
    * MINED — the transaction landed on-chain. Act on the pending fill:
    * emit order:filled (with tx hash), trip the market, record the position.
+   *
+   * Also handles dump confirmation: if the taker_order_id matches a pending
+   * dump entry, emit lp:dump-completed (Telegram "Dump done" + DB write).
    */
   function handleMined(msg: TradeMessage): void {
+    // ── Check for pending dump confirmation ───────────────────────────
+    const dumpPending = pendingDumpByOrderId.get(msg.taker_order_id);
+    if (dumpPending !== undefined) {
+      pendingDumpByOrderId.delete(msg.taker_order_id);
+      const txHash = msg.transaction_hash ?? "";
+      log.info(
+        {
+          tradeId: msg.id,
+          txHash,
+          orderId: msg.taker_order_id,
+          marketId: dumpPending.marketId,
+          size: dumpPending.size,
+          dumpPrice: dumpPending.dumpPrice.toFixed(4),
+        },
+        "Fill handler: dump MINED on-chain — emitting lp:dump-completed",
+      );
+      bus.emit("lp:dump-completed", {
+        marketId: dumpPending.marketId,
+        tokenId: dumpPending.tokenId,
+        dumpPrice: dumpPending.dumpPrice,
+        size: dumpPending.size,
+        spreadCost: dumpPending.spreadCost,
+        // Use the WS tx hash if present; fall back to the one from the HTTP response.
+        transactionHashes: txHash ? [txHash] : [...dumpPending.transactionHashes],
+        timestamp: new Date(msg.timestamp),
+      });
+      return;
+    }
+
+    // ── Regular BUY fill MINED ────────────────────────────────────────
     const pending = pendingFills.get(msg.id);
     if (pending === undefined) {
       log.debug({ tradeId: msg.id }, "Fill handler: MINED for untracked trade — ignoring");
@@ -288,10 +347,60 @@ export function createFillHandlerEngine({
   }
 
   /**
-   * FAILED — the tx was permanently rejected by the chain. The fill never
-   * actually happened; drop the pending entry and move on. No events, no DB writes.
+   * FAILED — the tx was permanently rejected by the chain.
+   *
+   * For BUY fills: the fill never actually happened; drop the pending entry.
+   *   No events, no DB writes — as if the match never occurred.
+   *
+   * For dump (SELL FAK): `position:dumped` was already emitted optimistically
+   *   to clear the position from state. We must reverse that by re-emitting
+   *   `position:opened` with the original cost basis so the unwind engine can
+   *   retry on its next tick.
    */
   function handleFailed(msg: TradeMessage): void {
+    // ── Check for pending dump failure ────────────────────────────────
+    const dumpPending = pendingDumpByOrderId.get(msg.taker_order_id);
+    if (dumpPending !== undefined) {
+      pendingDumpByOrderId.delete(msg.taker_order_id);
+      log.warn(
+        {
+          tradeId: msg.id,
+          orderId: msg.taker_order_id,
+          marketId: dumpPending.marketId,
+          tokenId: dumpPending.tokenId,
+          size: dumpPending.size,
+        },
+        "Fill handler: dump FAILED on-chain — restoring position for unwind retry",
+      );
+      // Re-open the position so the unwind engine retries on its next tick.
+      // Use originalSize (full pre-dump position size), not size (matched amount).
+      //
+      // Why originalSize: reducePositionDumped deletes the entry when the
+      // un-filled remainder falls below minOrderSize (treats it as dust).
+      // In that case restoring only `size` (matchedSize) would leave the dust
+      // tokens permanently missing from accounting. Restoring `originalSize`
+      // recreates the full position as if the dump never happened.
+      bus.emit("position:opened", {
+        marketId: dumpPending.marketId,
+        tokenId: dumpPending.tokenId,
+        negRisk: dumpPending.negRisk,
+        makerFeeRate: dumpPending.makerFeeRate,
+        tickSize: dumpPending.tickSize,
+        minOrderSize: dumpPending.minOrderSize,
+        size: dumpPending.originalSize,
+        price: dumpPending.avgFillPrice,
+        timestamp: new Date(msg.timestamp),
+      });
+      void notifier.notify(
+        `⚠️ <b>Dump failed on-chain</b> — position restored, will retry\n` +
+        `market: <code>${dumpPending.marketId}</code>\n` +
+        `SELL ${dumpPending.size.toFixed(2)} YES @ $${dumpPending.dumpPrice.toFixed(4)}\n` +
+        `tx reverted (TRANSFER_FROM_FAILED or similar)`,
+      );
+      return;
+    }
+
+    // ── Regular BUY fill FAILED ───────────────────────────────────────
     const pending = pendingFills.get(msg.id);
     if (pending === undefined) {
       log.debug({ tradeId: msg.id }, "Fill handler: FAILED for untracked trade — ignoring");
@@ -371,9 +480,20 @@ export function createFillHandlerEngine({
     );
   }
 
+  // ─── Dump Submitted Listener ────────────────────────────────────
+
+  function onDumpSubmitted(event: DumpSubmittedEvent): void {
+    pendingDumpByOrderId.set(event.orderId, event);
+    log.debug(
+      { orderId: event.orderId, tokenId: event.tokenId, marketId: event.marketId, size: event.size },
+      "Fill handler: pending dump registered — awaiting WS MINED/FAILED",
+    );
+  }
+
   return {
     async start(): Promise<void> {
       bus.on("order:placed", onOrderPlaced);
+      bus.on("dump:submitted", onDumpSubmitted);
 
       await wsAdapter.connect(auth, (message) => {
         if (message.event_type === "trade") {
@@ -386,9 +506,11 @@ export function createFillHandlerEngine({
 
     async stop(): Promise<void> {
       bus.removeListener("order:placed", onOrderPlaced);
+      bus.removeListener("dump:submitted", onDumpSubmitted);
       await wsAdapter.disconnect();
       pendingFills.clear();
       placedOrders.clear();
+      pendingDumpByOrderId.clear();
       log.info({}, "LP Fill handler engine stopped");
     },
   };
