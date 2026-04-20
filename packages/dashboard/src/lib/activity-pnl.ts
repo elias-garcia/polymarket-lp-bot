@@ -53,28 +53,37 @@ export type CashflowPnlResult = Readonly<{
  * Trades with empty/missing conditionId are bucketed under "unknown" so
  * they're still reflected in the total — silently dropping them would hide
  * money movement from the operator.
+ *
+ * Only markets with BOTH a BUY and a SELL in the window are included:
+ *
+ *   BUY-only  (fill with no dump yet): position is still open — no realized
+ *     P&L. Counting the BUY cost would show a large loss that disappears
+ *     tomorrow when the dump arrives, making daily figures misleading.
+ *
+ *   SELL-only (dump whose fill was before the window): the buy cost is not
+ *     in the window, so counting just the proceeds would show phantom profit.
+ *
+ * Both cases are excluded so the metric only reflects completed round-trips.
  */
 export function computeCashflowPnl(
   trades: ReadonlyArray<RawTradeActivity>,
 ): CashflowPnlResult {
   const perMarket: Record<string, number> = {};
 
-  // Only include markets that have at least one BUY in the window.
-  // A SELL with no corresponding BUY means the buy happened outside the
-  // window — counting it would produce phantom profit (we see the dump
-  // proceeds but not the original fill cost).
-  const marketsWithBuy = new Set<string>();
+  const marketsWithBuy  = new Set<string>();
+  const marketsWithSell = new Set<string>();
   for (const t of trades) {
     if (!Number.isFinite(t.usdcSize) || t.usdcSize === 0) continue;
-    if (t.side === "BUY") {
-      marketsWithBuy.add(t.conditionId !== "" ? t.conditionId : "unknown");
-    }
+    const key = t.conditionId !== "" ? t.conditionId : "unknown";
+    if (t.side === "BUY")  marketsWithBuy.add(key);
+    if (t.side === "SELL") marketsWithSell.add(key);
   }
 
   for (const t of trades) {
     if (!Number.isFinite(t.usdcSize) || t.usdcSize === 0) continue;
     const key = t.conditionId !== "" ? t.conditionId : "unknown";
-    if (!marketsWithBuy.has(key)) continue;
+    // Require both sides in the window — incomplete round-trips are excluded.
+    if (!marketsWithBuy.has(key) || !marketsWithSell.has(key)) continue;
     const signed = t.side === "SELL"
       ? t.usdcSize
       : t.side === "BUY"

@@ -125,11 +125,11 @@ export function createFillHandlerEngine({
     );
 
     switch (msg.status) {
-      case "MATCHED": return handleMatched(msg);
-      case "MINED":   return handleMined(msg);
-      case "FAILED":  return handleFailed(msg);
+      case "MATCHED":   return handleMatched(msg);
+      case "MINED":     return handleMined(msg);
+      case "CONFIRMED": return handleConfirmed(msg);
+      case "FAILED":    return handleFailed(msg);
       // RETRYING: tx failed but Polymarket will resubmit — keep pending fill alive.
-      // CONFIRMED: terminal success, already handled on MINED.
       default:
         log.debug({ tradeId: msg.id, status: msg.status }, "Fill handler: status ignored");
     }
@@ -262,14 +262,21 @@ export function createFillHandlerEngine({
   }
 
   /**
-   * MINED — the transaction landed on-chain. Act on the pending fill:
-   * emit order:filled (with tx hash), trip the market, record the position.
+   * MINED — transaction landed in a block.
    *
-   * Also handles dump confirmation: if the taker_order_id matches a pending
-   * dump entry, emit lp:dump-completed (Telegram "Dump done" + DB write).
+   * For dump FAK SELL orders: on-chain settlement is confirmed — emit
+   * lp:dump-completed (Telegram "Dump done" + DB write). Dump MINED is
+   * sufficient here because we are not immediately spending the received
+   * USDC; there is no downstream race condition.
+   *
+   * For BUY fills: do NOT act yet. The tokens are in a block but may not
+   * be fully propagated across Polymarket's RPC infrastructure. Acting on
+   * MINED was the root cause of TRANSFER_FROM_FAILED on the subsequent dump
+   * FAK: the SELL tx was submitted while the BUY settlement was still racing
+   * on-chain. We keep the pending fill entry alive and wait for CONFIRMED.
    */
   function handleMined(msg: TradeMessage): void {
-    // ── Check for pending dump confirmation ───────────────────────────
+    // ── Dump FAK SELL: confirm on-chain ───────────────────────────────
     const dumpPending = pendingDumpByOrderId.get(msg.taker_order_id);
     if (dumpPending !== undefined) {
       pendingDumpByOrderId.delete(msg.taker_order_id);
@@ -298,22 +305,48 @@ export function createFillHandlerEngine({
       return;
     }
 
-    // ── Regular BUY fill MINED ────────────────────────────────────────
+    // ── BUY fill MINED: keep pending, wait for CONFIRMED ─────────────
     const pending = pendingFills.get(msg.id);
     if (pending === undefined) {
       log.debug({ tradeId: msg.id }, "Fill handler: MINED for untracked trade — ignoring");
+      return;
+    }
+
+    log.info(
+      { tradeId: msg.id, marketId: pending.marketId, totalSize: pending.totalSize },
+      "Fill handler: fill MINED — awaiting CONFIRMED before opening position",
+    );
+    // pendingFills entry intentionally kept alive — handleConfirmed will act on it.
+  }
+
+  /**
+   * CONFIRMED — trade achieved finality. Act on the pending BUY fill:
+   * emit order:filled (with tx hash), trip the market, record the position.
+   *
+   * Acting on CONFIRMED (rather than MINED) guarantees the YES tokens are
+   * fully settled and available on-chain before the unwind engine attempts
+   * a FAK SELL dump, eliminating the TRANSFER_FROM_FAILED race condition.
+   *
+   * If CONFIRMED arrives for an unknown trade ID (bot restart between MINED
+   * and CONFIRMED, or CONFIRMED fires after a duplicate MINED already cleared
+   * the entry), it is silently ignored — correct and safe behaviour.
+   */
+  function handleConfirmed(msg: TradeMessage): void {
+    const pending = pendingFills.get(msg.id);
+    if (pending === undefined) {
+      log.debug({ tradeId: msg.id }, "Fill handler: CONFIRMED for untracked trade — ignoring");
       return;
     }
     pendingFills.delete(msg.id);
 
     const txHash = msg.transaction_hash ?? "";
     if (!txHash) {
-      log.warn({ tradeId: msg.id }, "Fill handler: MINED has no transaction_hash — acting anyway");
+      log.warn({ tradeId: msg.id }, "Fill handler: CONFIRMED has no transaction_hash — acting anyway");
     }
 
     log.info(
       { tradeId: msg.id, txHash, marketId: pending.marketId, totalSize: pending.totalSize },
-      "Fill handler: fill MINED — emitting domain events",
+      "Fill handler: fill CONFIRMED — emitting domain events",
     );
 
     // Emit one order:filled per individual maker order (granular event log).

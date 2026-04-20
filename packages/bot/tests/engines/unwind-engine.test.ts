@@ -206,8 +206,11 @@ describe("unwind-engine decision logic", () => {
     }));
     const signOrder = vi.fn(async () => signedOrder());
 
-    const completedEvents: BotEvents["lp:dump-completed"][0][] = [];
-    bus.on("lp:dump-completed", (e) => completedEvents.push(e));
+    // The unwind engine emits dump:submitted (not lp:dump-completed directly —
+    // that fires from the fill-handler on WS MINED). spreadCost is computed and
+    // stored in dump:submitted; here we verify the clamp-to-0 logic.
+    const submittedEvents: BotEvents["dump:submitted"][0][] = [];
+    bus.on("dump:submitted", (e) => submittedEvents.push(e));
 
     const engine = createUnwindEngine({
       bus,
@@ -225,8 +228,8 @@ describe("unwind-engine decision logic", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(completedEvents).toHaveLength(1);
-    expect(completedEvents[0]!.spreadCost).toBe(0);
+    expect(submittedEvents).toHaveLength(1);
+    expect(submittedEvents[0]!.spreadCost).toBe(0);
 
     await engine.stop();
   });
