@@ -807,12 +807,14 @@ describe("fill → unwind integration", () => {
     expect((notifier.notify as ReturnType<typeof vi.fn>).mock.calls.length).toBe(0);
 
     // Deliver WS MINED for the dump — fill-handler should now emit lp:dump-completed.
+    // Include maker_orders so the fill-handler uses the accurate weighted-average
+    // price path instead of falling back to the HTTP limit-price takingAmount.
     ws.deliver({
       event_type: "trade", id: "trade_dump_1", status: "MINED",
       transaction_hash: "0xdump_confirmed",
       timestamp: Date.now().toString(),
       taker_order_id: DUMP_ORDER_ID,
-      // maker_orders not needed for dump MINED path
+      maker_orders: [{ order_id: "bid_1", asset_id: YES_TOKEN_ID, matched_amount: 10, price: 0.48, outcome: "YES", owner: "0xbuyer" }],
       asset_id: YES_TOKEN_ID,
       market: MARKET_ID,
       side: "SELL",
@@ -824,6 +826,10 @@ describe("fill → unwind integration", () => {
     expect(dumpCompleted.mock.calls[0]![0]).toMatchObject({
       marketId: MARKET_ID,
       size: 10,
+      // dumpPrice comes from WS maker_orders WAAP (0.48), not from HTTP takingAmount.
+      // avgFillPrice=0.50, dumpPrice=0.48 → spreadCost = (0.50-0.48)*10 = 0.20.
+      dumpPrice: 0.48,
+      spreadCost: expect.closeTo(0.20, 5),
       transactionHashes: ["0xdump_confirmed"],
     });
 

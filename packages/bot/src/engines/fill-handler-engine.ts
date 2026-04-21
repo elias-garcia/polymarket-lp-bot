@@ -281,6 +281,36 @@ export function createFillHandlerEngine({
     if (dumpPending !== undefined) {
       pendingDumpByOrderId.delete(msg.taker_order_id);
       const txHash = msg.transaction_hash ?? "";
+
+      // Compute accurate dump price from WS fill data — NOT from dumpPending.dumpPrice.
+      //
+      // The HTTP POST /order response's `takingAmount` reflects the signed order
+      // struct's limit-price takerAmount (limitPrice × size). For a FAK SELL at
+      // limit $0.61 that actually fills at $0.603 against the best bids, the HTTP
+      // response returns takingAmount = 0.61 × 179.48 = $109.48 — the USDC we
+      // ASKED for, not the USDC we RECEIVED. This makes dumpPrice = $0.61 and
+      // spreadCost = $0, both wrong.
+      //
+      // The WS MINED maker_orders carry the real matched bid prices, giving us the
+      // true weighted-average fill price and, from that, the correct spread cost.
+      const makerOrders = msg.maker_orders ?? [];
+      let actualDumpPrice: number;
+      if (makerOrders.length > 0) {
+        // Weighted-average across all matched maker orders (most accurate).
+        let totalUsdc = 0;
+        let totalTokens = 0;
+        for (const mo of makerOrders) {
+          totalUsdc += mo.price * mo.matched_amount;
+          totalTokens += mo.matched_amount;
+        }
+        actualDumpPrice = totalTokens > 0 ? totalUsdc / totalTokens : dumpPending.dumpPrice;
+      } else {
+        // Fallback: top-level trade price from the WS message (less granular
+        // for multi-level fills, but still more accurate than the HTTP limit price).
+        actualDumpPrice = msg.price > 0 ? msg.price : dumpPending.dumpPrice;
+      }
+      const actualSpreadCost = Math.max(0, (dumpPending.avgFillPrice - actualDumpPrice) * dumpPending.size);
+
       log.info(
         {
           tradeId: msg.id,
@@ -288,16 +318,18 @@ export function createFillHandlerEngine({
           orderId: msg.taker_order_id,
           marketId: dumpPending.marketId,
           size: dumpPending.size,
-          dumpPrice: dumpPending.dumpPrice.toFixed(4),
+          actualDumpPrice: actualDumpPrice.toFixed(4),
+          httpDumpPrice: dumpPending.dumpPrice.toFixed(4),
+          actualSpreadCost: actualSpreadCost.toFixed(4),
         },
         "Fill handler: dump MINED on-chain — emitting lp:dump-completed",
       );
       bus.emit("lp:dump-completed", {
         marketId: dumpPending.marketId,
         tokenId: dumpPending.tokenId,
-        dumpPrice: dumpPending.dumpPrice,
+        dumpPrice: actualDumpPrice,
         size: dumpPending.size,
-        spreadCost: dumpPending.spreadCost,
+        spreadCost: actualSpreadCost,
         // Use the WS tx hash if present; fall back to the one from the HTTP response.
         transactionHashes: txHash ? [txHash] : [...dumpPending.transactionHashes],
         timestamp: new Date(msg.timestamp),
