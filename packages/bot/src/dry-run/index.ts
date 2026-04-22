@@ -83,7 +83,22 @@ async function main(): Promise<void> {
     log: log.child("dry-run-clob"),
   });
 
-  // 3. Reconcile: cancel any stale CLOB orders + disable all DB market rows
+  // 3a. Persist credentials to DB so the dashboard can read live order book
+  // and earnings data without needing POLY_* env vars set in the dashboard.
+  // Same write as live mode (index.ts) — real credentials are available here
+  // because we already initialised realChain and realClob above.
+  await db.upsertWalletCredentials({
+    address: realChain.address,
+    apiKey: realClob.credentials.key,
+    apiSecret: realClob.credentials.secret,
+    apiPassphrase: realClob.credentials.passphrase,
+    clobUrl: config.api.clobUrl,
+    signatureType: realChain.signatureType,
+    ...(env.PROXY_WALLET_ADDRESS !== undefined ? { proxyAddress: env.PROXY_WALLET_ADDRESS } : {}),
+  });
+  log.info({ address: realChain.address }, "Wallet credentials persisted to DB (paper mode)");
+
+  // 3b. Reconcile: cancel any stale CLOB orders + disable all DB market rows
   // so the scanner starts from a clean slate.
   await reconcile({
     clob: dryRunClob,

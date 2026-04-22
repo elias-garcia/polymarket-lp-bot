@@ -333,6 +333,13 @@ export type SkippedMarket = {
   competitiveness: number;
   /** 24-hour trading volume in USDC (two-sided, diagnostic only). */
   volume24h?: number;
+  /**
+   * 24-hour bid-consuming notional. For normally-evaluated markets this is the
+   * exact value derived from the full trade history. For incomplete_volume_data
+   * skips it is an estimate: partial trades when pagination was truncated, or
+   * volume24h/2 when the fetch failed entirely.
+   */
+  bidVol24h?: number;
   depthBidUsdc?: number;
   depthAskUsdc?: number;
   /** USDC queued ahead of our order at the shielded placement tick. */
@@ -725,12 +732,40 @@ export function createHttpRewardsAdapter({
     // This skip fires BEFORE any shield/fill-risk math so we never make a
     // decision with stale or partial volume data.
     if (trades24h === undefined || !trades24h.complete) {
-      // Compute a best-effort queueAheadUsdc for the Markets scanner view even
-      // though we can't place an order here. We use depthShieldMinUsdc as a
-      // conservative shield fallback (bidVol24h is unknown at this point).
-      // This ensures the scanner shows a non-zero queue-ahead for markets that
-      // have real depth but were skipped solely due to missing trade data.
-      let preliminaryQueueAheadUsdc: number | undefined;
+      // Compute estimated display metrics for the scanner view.
+      // These values are DISPLAY-ONLY — the market is still skipped for trading
+      // because the full 24h trade history is required to size the shield safely.
+      // fillRisk and expectedFillsPerDay remain 0 (they require complete trade data).
+      //
+      // bidVol24h estimate strategy:
+      //   • trades24h defined (truncated pagination): compute the real bid-consuming
+      //     notional from the partial trades we already fetched. This is a true
+      //     lower bound — same formula as the normal path, just on an incomplete
+      //     window. More accurate than any proxy for lightly-truncated fetches.
+      //   • trades24h undefined (fetch failed entirely): fall back to volume24h/2
+      //     since we have no trade-level data at all.
+      let bidVol24hEstimate: number;
+      if (trades24h !== undefined && yesTokenIdForRisk !== undefined && noTokenIdForRisk !== undefined) {
+        const partialBidTrades = filterBidConsumingTrades(
+          trades24h.trades,
+          yesTokenIdForRisk,
+          noTokenIdForRisk,
+        );
+        bidVol24hEstimate = sumBidConsumingNotional(partialBidTrades, FILL_RISK_WINDOW_SEC);
+      } else {
+        // Complete fetch failure — no trade data at all; use two-sided volume halved.
+        bidVol24hEstimate = volume24h / 2;
+      }
+
+      const shieldUsdcEstimate = computeShieldThreshold(
+        bidVol24hEstimate,
+        depthShieldMultiplier,
+        depthShieldMinUsdc,
+      );
+
+      // Compute queueAheadUsdc using the estimated shield so the scanner shows
+      // a realistic queue position rather than the old depthShieldMinUsdc fallback.
+      let estimatedQueueAheadUsdc: number | undefined;
       if (bookData?.yesBook && liveBestBid !== undefined && liveBestAsk !== undefined) {
         const rawBids = bookData.yesBook.bids;
         if (rawBids.length > 0) {
@@ -741,20 +776,20 @@ export function createHttpRewardsAdapter({
             liveBestAsk,
             tickSizeForDepth,
             market.rewardsMaxSpread / 100,
-            depthShieldMinUsdc,
+            shieldUsdcEstimate,
             lookup,
           );
           if (hypotheticalPrice !== null) {
-            preliminaryQueueAheadUsdc = computeQueueAheadUsdc(
+            estimatedQueueAheadUsdc = computeQueueAheadUsdc(
               liveBestBid,
               hypotheticalPrice,
               tickSizeForDepth,
               lookup,
             );
           } else {
-            // Shield unsatisfiable even at minimum threshold: fall back to
+            // Shield unsatisfiable even at estimated threshold: fall back to
             // depth at the best bid level (FIFO peers who would be ahead of us).
-            preliminaryQueueAheadUsdc = computeQueueAheadUsdc(
+            estimatedQueueAheadUsdc = computeQueueAheadUsdc(
               liveBestBid,
               liveBestBid,
               tickSizeForDepth,
@@ -764,14 +799,40 @@ export function createHttpRewardsAdapter({
         }
       }
 
+      // Market-share factor: use capitalPerMarket (same as the normal path).
+      const estBidsForShare = bookData?.yesBook?.bids;
+      const estAsksForShare = bookData?.yesBook?.asks ?? [];
+      const estMarketShareFactor =
+        estBidsForShare && liveBestBid !== undefined && liveBestAsk !== undefined
+          ? computeMarketShareFactor(
+              estBidsForShare,
+              estAsksForShare,
+              liveBestBid,
+              liveBestAsk,
+              tickSizeForDepth,
+              market.rewardsMaxSpread / 100,
+              shieldUsdcEstimate,
+              capitalPerMarket,
+              false, // no active order — this market is being skipped
+            )
+          : 1;
+
+      const estExpectedDailyReward = computeExpectedDailyReward(market.ratePerDay, estMarketShareFactor);
+      // No fill-dependent costs: fillRisk=0 → expectedFillsPerDay=0 → dump/fee cost=0
+      const estCompositeScore = computeCompositeScore(estExpectedDailyReward, 0, 0);
+
+      const incompleteReason = trades24h === undefined ? "fetch_failed" : "offset_cap_truncated";
       log.debug(
         {
           conditionId: market.conditionId,
           title: market.question,
           tradesCollected: trades24h?.trades.length ?? 0,
-          reason: trades24h === undefined ? "fetch_failed" : "offset_cap_truncated",
+          reason: incompleteReason,
+          bidVol24hEstimate,
+          bidVol24hSource: trades24h !== undefined ? "partial_trades" : "volume24h_half",
+          estExpectedDailyReward,
         },
-        "Skipping market — 24h trade data incomplete (cannot size shield safely)",
+        "Skipping market — 24h trade data incomplete (cannot size shield safely); using partial-trade estimate for display",
       );
       return {
         ok: false,
@@ -784,7 +845,19 @@ export function createHttpRewardsAdapter({
           volume24h,
           reason: "incomplete_volume_data",
           rewardsMaxSpread: market.rewardsMaxSpread / 100,
-          ...(preliminaryQueueAheadUsdc !== undefined ? { queueAheadUsdc: preliminaryQueueAheadUsdc } : {}),
+          // Estimated display metrics (partial trades used as bidVol24h source)
+          bidVol24h: bidVol24hEstimate,
+          depthBidUsdc,
+          depthAskUsdc,
+          shieldUsdc: shieldUsdcEstimate,
+          marketShareFactor: estMarketShareFactor,
+          expectedDailyReward: estExpectedDailyReward,
+          fillRisk: 0,
+          expectedFillsPerDay: 0,
+          dumpCostPerDay: 0,
+          feeCostPerDay: 0,
+          compositeScore: estCompositeScore,
+          ...(estimatedQueueAheadUsdc !== undefined ? { queueAheadUsdc: estimatedQueueAheadUsdc } : {}),
         },
       };
     }

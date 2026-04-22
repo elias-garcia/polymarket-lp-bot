@@ -819,7 +819,7 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
                       : `${displaySharePct.toFixed(2)}%`}
                   </span>
                 ) : (
-                  <span className="text-indigo-300 dark:text-white/40 font-mono">—</span>
+                  <span className="text-indigo-300 dark:text-white/40 font-mono">0%</span>
                 )}
               </div>
             </div>
@@ -951,10 +951,10 @@ export function CockpitView(): React.JSX.Element {
           />
           <StatCard
             label="Today's P&L"
-            value={activityStats ? fmtUsdc(activityStats.h24.pnlUsdc, true) : "—"}
+            value={activityStats?.h24 ? fmtUsdc(activityStats.h24.pnlUsdc, true) : "—"}
             sub="realized from trades"
             positive={
-              activityStats
+              activityStats?.h24
                 ? activityStats.h24.pnlUsdc > 0 ? true : activityStats.h24.pnlUsdc < 0 ? false : null
                 : null
             }
@@ -962,7 +962,7 @@ export function CockpitView(): React.JSX.Element {
           />
           <StatCard
             label="Today's Fills"
-            value={activityStats ? activityStats.h24.fillCount.toString() : "—"}
+            value={activityStats?.h24 ? activityStats.h24.fillCount.toString() : "—"}
             sub="markets filled today"
             positive={null}
             icon={Activity}

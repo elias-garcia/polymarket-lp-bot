@@ -119,7 +119,7 @@ function fmtFillRisk(n: number): string {
 }
 
 function fmtShare(n: number): string {
-  if (n === 0) return "—";
+  if (n === 0) return "0%";
   if (n < 0.0001) return "<0.01%";
   if (n >= 0.10) return `${(n * 100).toFixed(1)}%`;
   return `${(n * 100).toFixed(2)}%`;
@@ -461,7 +461,7 @@ export function MarketsView() {
                         <span className={cn(
                           c.expectedDailyReward === 0 ? "text-muted-foreground/40" : "text-foreground",
                         )}>
-                          {c.expectedDailyReward > 0 ? `$${c.expectedDailyReward.toFixed(2)}` : "—"}
+                          {`$${c.expectedDailyReward.toFixed(2)}`}
                         </span>
                       </td>
 
