@@ -17,10 +17,9 @@ CREATE TABLE "bot_config" (
 	"absent_scan_tolerance" integer,
 	"max_maker_fee_bps" integer,
 	"hysteresis_margin_pct" numeric,
-	"anomaly_cooldown_ms" integer NOT NULL,
-	"anomaly_threshold" numeric NOT NULL,
 	"tick_interval_ms" integer NOT NULL,
-	"unwind_interval_ms" integer NOT NULL
+	"unwind_interval_ms" integer NOT NULL,
+	"passive_unwind_timeout_ms" integer
 );
 --> statement-breakpoint
 CREATE TABLE "bot_control" (
@@ -32,20 +31,6 @@ CREATE TABLE "bot_control" (
 	"last_stopped_at" timestamp with time zone,
 	"crash_reason" text,
 	"updated_at" timestamp with time zone NOT NULL
-);
---> statement-breakpoint
-CREATE TABLE "circuit_reset_events" (
-	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "circuit_reset_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
-	"market_id" text NOT NULL,
-	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
-);
---> statement-breakpoint
-CREATE TABLE "circuit_tripped_events" (
-	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "circuit_tripped_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
-	"market_id" text NOT NULL,
-	"reason" text NOT NULL,
-	"details" text NOT NULL,
-	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
 CREATE TABLE "fill_events" (
@@ -67,6 +52,7 @@ CREATE TABLE "lp_dump_completed_events" (
 	"dump_price" numeric NOT NULL,
 	"size" numeric NOT NULL,
 	"spread_cost" numeric NOT NULL,
+	"transaction_hashes" text[],
 	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
@@ -123,9 +109,6 @@ CREATE TABLE "market_removed_events" (
 CREATE TABLE "market_runtime_state" (
 	"market_id" text PRIMARY KEY NOT NULL,
 	"midpoint" numeric DEFAULT '0' NOT NULL,
-	"tripped" boolean DEFAULT false NOT NULL,
-	"reason" text,
-	"tripped_at" timestamp with time zone,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
@@ -161,9 +144,11 @@ CREATE TABLE "order_placed_events" (
 --> statement-breakpoint
 CREATE TABLE "position_dumped_events" (
 	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "position_dumped_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
+	"order_id" text,
 	"token_id" text NOT NULL,
 	"size" numeric NOT NULL,
 	"dump_price" numeric NOT NULL,
+	"transaction_hashes" text[],
 	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
@@ -287,10 +272,6 @@ CREATE TABLE "wallet_credentials" (
 	"updated_at" timestamp with time zone NOT NULL
 );
 --> statement-breakpoint
-CREATE INDEX "idx_circuit_reset_market" ON "circuit_reset_events" USING btree ("market_id");--> statement-breakpoint
-CREATE INDEX "idx_circuit_reset_timestamp" ON "circuit_reset_events" USING btree ("timestamp");--> statement-breakpoint
-CREATE INDEX "idx_circuit_tripped_market" ON "circuit_tripped_events" USING btree ("market_id");--> statement-breakpoint
-CREATE INDEX "idx_circuit_tripped_timestamp" ON "circuit_tripped_events" USING btree ("timestamp");--> statement-breakpoint
 CREATE INDEX "idx_fill_events_market" ON "fill_events" USING btree ("market_id");--> statement-breakpoint
 CREATE INDEX "idx_fill_events_order" ON "fill_events" USING btree ("order_id");--> statement-breakpoint
 CREATE INDEX "idx_fill_events_timestamp" ON "fill_events" USING btree ("timestamp");--> statement-breakpoint

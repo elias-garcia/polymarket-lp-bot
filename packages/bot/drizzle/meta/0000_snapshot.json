@@ -1,5 +1,5 @@
 {
-  "id": "0bfbcb44-a4f6-4039-9edf-d838de297a65",
+  "id": "9b0cac2a-aaf3-401f-8be6-1660ce3f95c8",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -116,18 +116,6 @@
           "primaryKey": false,
           "notNull": false
         },
-        "anomaly_cooldown_ms": {
-          "name": "anomaly_cooldown_ms",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "anomaly_threshold": {
-          "name": "anomaly_threshold",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": true
-        },
         "tick_interval_ms": {
           "name": "tick_interval_ms",
           "type": "integer",
@@ -139,6 +127,12 @@
           "type": "integer",
           "primaryKey": false,
           "notNull": true
+        },
+        "passive_unwind_timeout_ms": {
+          "name": "passive_unwind_timeout_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
         }
       },
       "indexes": {},
@@ -205,166 +199,6 @@
         }
       },
       "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.circuit_reset_events": {
-      "name": "circuit_reset_events",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "integer",
-          "primaryKey": true,
-          "notNull": true,
-          "identity": {
-            "type": "always",
-            "name": "circuit_reset_events_id_seq",
-            "schema": "public",
-            "increment": "1",
-            "startWith": "1",
-            "minValue": "1",
-            "maxValue": "2147483647",
-            "cache": "1",
-            "cycle": false
-          }
-        },
-        "market_id": {
-          "name": "market_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "timestamp": {
-          "name": "timestamp",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "idx_circuit_reset_market": {
-          "name": "idx_circuit_reset_market",
-          "columns": [
-            {
-              "expression": "market_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "idx_circuit_reset_timestamp": {
-          "name": "idx_circuit_reset_timestamp",
-          "columns": [
-            {
-              "expression": "timestamp",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.circuit_tripped_events": {
-      "name": "circuit_tripped_events",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "integer",
-          "primaryKey": true,
-          "notNull": true,
-          "identity": {
-            "type": "always",
-            "name": "circuit_tripped_events_id_seq",
-            "schema": "public",
-            "increment": "1",
-            "startWith": "1",
-            "minValue": "1",
-            "maxValue": "2147483647",
-            "cache": "1",
-            "cycle": false
-          }
-        },
-        "market_id": {
-          "name": "market_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "reason": {
-          "name": "reason",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "details": {
-          "name": "details",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "timestamp": {
-          "name": "timestamp",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "idx_circuit_tripped_market": {
-          "name": "idx_circuit_tripped_market",
-          "columns": [
-            {
-              "expression": "market_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "idx_circuit_tripped_timestamp": {
-          "name": "idx_circuit_tripped_timestamp",
-          "columns": [
-            {
-              "expression": "timestamp",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
       "foreignKeys": {},
       "compositePrimaryKeys": {},
       "uniqueConstraints": {},
@@ -547,6 +381,12 @@
           "type": "numeric",
           "primaryKey": false,
           "notNull": true
+        },
+        "transaction_hashes": {
+          "name": "transaction_hashes",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": false
         },
         "timestamp": {
           "name": "timestamp",
@@ -1001,25 +841,6 @@
           "notNull": true,
           "default": "'0'"
         },
-        "tripped": {
-          "name": "tripped",
-          "type": "boolean",
-          "primaryKey": false,
-          "notNull": true,
-          "default": false
-        },
-        "reason": {
-          "name": "reason",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "tripped_at": {
-          "name": "tripped_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
         "updated_at": {
           "name": "updated_at",
           "type": "timestamp with time zone",
@@ -1353,6 +1174,12 @@
             "cycle": false
           }
         },
+        "order_id": {
+          "name": "order_id",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "token_id": {
           "name": "token_id",
           "type": "text",
@@ -1370,6 +1197,12 @@
           "type": "numeric",
           "primaryKey": false,
           "notNull": true
+        },
+        "transaction_hashes": {
+          "name": "transaction_hashes",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": false
         },
         "timestamp": {
           "name": "timestamp",
