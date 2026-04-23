@@ -52,7 +52,7 @@ const MARKET_CONFIG: LpMarketConfig = {
   maxPosition: 10_000,
   eventStartTime: null,
   volume24h: 10_000,
-  bidVol24h: 5_000,
+  bidVol12h: 5_000,
   depthBidUsdc: 5_000,
   depthAskUsdc: 5_000,
   queueAheadUsdc: 0,

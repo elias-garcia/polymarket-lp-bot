@@ -214,11 +214,11 @@ export const marketConfigs = pgTable("market_configs", {
    */
   makerFeeRate: integer("maker_fee_rate").notNull().default(0),
   /**
-   * 24-hour bid-consuming notional in USDC, derived from public trades.
+   * 12-hour bid-consuming notional in USDC, derived from public trades.
    * The base metric for depth-shield computation and fill-risk scoring.
    * Refreshed every scanner cycle; 0 when unknown (pre-first-scan or legacy rows).
    */
-  bidVol24h: numeric("bid_vol_24h").notNull().default("0"),
+  bidVol12h: numeric("bid_vol_12h").notNull().default("0"),
   /**
    * Estimated fraction of the reward pool our capital will capture,
    * based on S(v,s) scoring at the shielded tick. ∈ [0, 1].
@@ -496,11 +496,11 @@ export const scannerCandidates = pgTable(
     /** 24-hour USDC trading volume from rewards API (two-sided; diagnostic only). */
     volume24h: numeric("volume_24h").notNull().default("0"),
     /**
-     * 24-hour bid-consuming notional in USDC, derived from public trades.
+     * 12-hour bid-consuming notional in USDC, derived from public trades.
      * This is the base for the depth-shield threshold and the flow metric
      * that actually threatens a resting BUY order.
      */
-    bidVol24h: numeric("bid_vol_24h").notNull().default("0"),
+    bidVol12h: numeric("bid_vol_12h").notNull().default("0"),
     /** USDC depth at best bid level. */
     depthBidUsdc: numeric("depth_bid_usdc").notNull().default("0"),
     /** USDC depth at best ask level. */

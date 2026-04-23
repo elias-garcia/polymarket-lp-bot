@@ -170,8 +170,8 @@ export function createOrderManagerEngine({
     const marketCfg = state.marketConfigs[spread.marketId];
     const rewardsMaxSpread = marketCfg?.rewardsMaxSpread ?? 0.05;
 
-    const bidVol24h = marketCfg?.bidVol24h ?? 0;
-    const shield = computeShieldThreshold(bidVol24h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
+    const bidVol12h = marketCfg?.bidVol12h ?? 0;
+    const shield = computeShieldThreshold(bidVol12h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
 
     // Build a depth lookup that excludes our OWN resting BUY orders.
     //
@@ -221,7 +221,7 @@ export function createOrderManagerEngine({
           liveBestAsk,
           slackTicks,
           depthShield: Math.round(shield),
-          bidVol24h: Math.round(bidVol24h),
+          bidVol12h: Math.round(bidVol12h),
           rewardsMaxSpread,
         },
         "BUY placement suppressed — no valid shield-safe price in reward zone",

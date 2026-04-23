@@ -190,7 +190,13 @@ const clobMarketSchema = z
      * Present on sports markets — this is when the event begins, NOT when it resolves.
      */
     game_start_time: z.string().nullable().optional(),
-    end_date_iso: z.string(),
+    /**
+     * Market's scheduled end/resolution time (ISO 8601).
+     * API occasionally returns `null` for markets without a hard end date
+     * (e.g. open-ended sports markets). Not consumed downstream — kept
+     * permissive so one null field doesn't poison the whole market fetch.
+     */
+    end_date_iso: z.string().nullable().optional(),
     neg_risk: z.boolean().optional(),
     neg_risk_market_id: z.string().nullable().optional(),
     /**

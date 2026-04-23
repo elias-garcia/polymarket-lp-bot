@@ -73,7 +73,7 @@ function buildTestHarness(initialMarketSt: MarketState) {
           ratePerDay: 100,
           competitiveness: 1.0,
           volume24h: 10000,
-          bidVol24h: 5000,
+          bidVol12h: 5000,
           makerFeeRate: 0,
   allocatedCapital: 1000,
         },

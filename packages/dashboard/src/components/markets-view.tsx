@@ -23,7 +23,7 @@ type Candidate = {
   eventStartTime: string | null;
   minOrderSize: number | null;
   volume24h: number;
-  bidVol24h: number;
+  bidVol12h: number;
   depthBidUsdc: number;
   depthAskUsdc: number;
   queueAheadUsdc: number;
@@ -136,7 +136,7 @@ const fetcher = (url: string) => fetch(url).then((r) => r.json()) as Promise<Sca
 
 // ─── Sorting ──────────────────────────────────────────────────────
 
-type SortKey = "rank" | "ratePerDay" | "competitiveness" | "compositeScore" | "rewardScore" | "fillRisk" | "marketShareFactor" | "bidVol24h" | "depthBidUsdc" | "queueAheadUsdc";
+type SortKey = "rank" | "ratePerDay" | "competitiveness" | "compositeScore" | "rewardScore" | "fillRisk" | "marketShareFactor" | "bidVol12h" | "depthBidUsdc" | "queueAheadUsdc";
 type SortDir = "asc" | "desc";
 
 function sortCandidates(candidates: Candidate[], key: SortKey, dir: SortDir): Candidate[] {
@@ -355,7 +355,7 @@ export function MarketsView() {
                   <Th col="rewardScore"      label="R.Score"     sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="fillRisk"         label="Fill Risk"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="marketShareFactor" label="Share · Reward $/d" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="bidVol24h"        label="Bid Vol 24h" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="bidVol12h"        label="Bid Vol 12h" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="depthBidUsdc"     label="Bid Depth"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="queueAheadUsdc"   label="Queue Ahead" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <th className="px-4 py-3 text-right text-sm font-medium text-muted-foreground w-28">Starts In</th>
@@ -465,15 +465,15 @@ export function MarketsView() {
                         </span>
                       </td>
 
-                      {/* 24h bid-consuming notional — the shield base */}
+                      {/* 12h bid-consuming notional — the shield base */}
                       <td className={cn(
                         "px-4 py-3 text-right tabular-nums font-mono text-sm",
-                        c.bidVol24h === 0 ? "text-muted-foreground/40" :
-                        c.bidVol24h < 500 ? "text-emerald-600 dark:text-emerald-400" :
-                        c.bidVol24h < 5_000 ? "text-muted-foreground" :
+                        c.bidVol12h === 0 ? "text-muted-foreground/40" :
+                        c.bidVol12h < 500 ? "text-emerald-600 dark:text-emerald-400" :
+                        c.bidVol12h < 5_000 ? "text-muted-foreground" :
                         "text-amber-500",
                       )}>
-                        {fmtVolume(c.bidVol24h)}
+                        {fmtVolume(c.bidVol12h)}
                       </td>
 
                       {/* In-zone BUY-side depth (USDC) */}

@@ -50,7 +50,7 @@ const LIVE_BOOK: BookSide = {
 
 /**
  * Build a market config with the given allocatedCapital.
- * bidVol24h = 0 → shield threshold from depthShieldMinUsdc only (100 USDC).
+ * bidVol12h = 0 → shield threshold from depthShieldMinUsdc only (100 USDC).
  * depthShieldMultiplier = 0.01 → shield = max(0, 0.01) = negligible vs 100k.
  */
 function makeMarketConfig(allocatedCapital: number) {
@@ -70,7 +70,7 @@ function makeMarketConfig(allocatedCapital: number) {
     maxPosition: 100_000,
     eventStartTime: null,
     volume24h: 10_000,
-    bidVol24h: 0,      // shield = depthShieldMinUsdc (100) only
+    bidVol12h: 0,      // shield = depthShieldMinUsdc (100) only
     depthBidUsdc: 50_000,
     depthAskUsdc: 50_000,
     queueAheadUsdc: 0,
@@ -155,7 +155,7 @@ function buildHarness(tolerancePct: number, allocatedCapital: number, restingSiz
   const config: Config = {
     tickIntervalMs: 1000,
     lp: {
-      depthShieldMultiplier: 0.001, // tiny multiplier so bidVol24h=0 doesn't block
+      depthShieldMultiplier: 0.001, // tiny multiplier so bidVol12h=0 doesn't block
       depthShieldMinUsdc: 100,
       dumpMinFillRatio: 0.5,
       dumpFakTimeout: 5000,

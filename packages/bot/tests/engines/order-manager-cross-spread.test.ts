@@ -47,7 +47,7 @@ const MARKET_CONFIG = {
   maxPosition: 10_000,
   eventStartTime: null,
   volume24h: 10_000,
-  bidVol24h: 5_000,
+  bidVol12h: 5_000,
   depthBidUsdc: 5_000,
   depthAskUsdc: 5_000,
   queueAheadUsdc: 0,
@@ -351,29 +351,29 @@ describe("order-manager-engine: cross-spread BUY guard uses live book (regressio
   });
 });
 
-describe("order-manager-engine: runtime shield uses bidVol24h (regression)", () => {
+describe("order-manager-engine: runtime shield uses bidVol12h (regression)", () => {
   /**
    * Regression: the runtime depth-shield in order-manager used `volume24h`
-   * (two-sided, ~2× actual) instead of `bidVol24h` (bid-consuming only).
-   * Markets that passed scanner admission (based on bidVol24h) then failed
+   * (two-sided, ~2× actual) instead of `bidVol12h` (bid-consuming only).
+   * Markets that passed scanner admission (based on bidVol12h) then failed
    * the runtime shield every tick → 0 orders placed → "picked up but no orders".
    *
-   * Blues vs. Utah (0xd30b849998) was the poster child: bidVol24h ≈ 6k → scanner
+   * Blues vs. Utah (0xd30b849998) was the poster child: bidVol12h ≈ 6k → scanner
    * admits, volume24h ≈ 12k → runtime shield = 12k ≈ 2× too high → always fails.
    *
-   * Fix: order-manager now reads `marketCfg.bidVol24h` for the shield computation.
+   * Fix: order-manager now reads `marketCfg.bidVol12h` for the shield computation.
    *
    * This test injects a market where:
-   *   bidVol24h = 2000 → shield = max(2000 × 0.1, 100) = 200 USDC
+   *   bidVol12h = 2000 → shield = max(2000 × 0.1, 100) = 200 USDC
    *   volume24h = 8000 → OLD shield = max(8000 × 0.1, 100) = 800 USDC
    *
    * Bid depth = 500 USDC (enough for 200, not for 800). With the fix, BUY
    * should be placed. Under the old code it would be skipped.
    */
-  it("places BUY using bidVol24h shield (not inflated volume24h)", async () => {
+  it("places BUY using bidVol12h shield (not inflated volume24h)", async () => {
     const cfg = {
       ...MARKET_CONFIG,
-      bidVol24h: 2_000,   // shield = max(2000 × 0.1, 100) = 200
+      bidVol12h: 2_000,   // shield = max(2000 × 0.1, 100) = 200
       volume24h: 8_000,   // OLD bug: shield = max(8000 × 0.1, 100) = 800
     };
 

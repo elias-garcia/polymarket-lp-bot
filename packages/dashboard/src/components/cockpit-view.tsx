@@ -54,7 +54,7 @@ type MarketConfig = {
   yesTokenId: string;
   noTokenId: string;
   volume24h: number;
-  bidVol24h: number;
+  bidVol12h: number;
   /**
    * Reward pool share (0–1). Preferred source: real-time computation from
    * actual open orders + live book (both YES bids and NO bids).
@@ -536,12 +536,12 @@ function ActivityPanel({
   trades,
   shieldUsdc,
   queueAheadUsdc,
-  bidVol24h,
+  bidVol12h,
 }: {
   trades: MarketTrade[];
   shieldUsdc: number;
   queueAheadUsdc: number;
-  bidVol24h: number;
+  bidVol12h: number;
 }): React.JSX.Element {
   const notionals = trades.map((t) => t.size * t.price);
   // Scale bars against queue-ahead: what % of our actual FIFO protection does this trade eat?
@@ -560,7 +560,7 @@ function ActivityPanel({
     return n < 1 ? `${(n * 100).toFixed(0)}¢` : fmtUsdc(n);
   }
 
-  const fillRate = queueAheadUsdc > 0 ? bidVol24h / 24 / queueAheadUsdc : null;
+  const fillRate = queueAheadUsdc > 0 ? bidVol12h / 12 / queueAheadUsdc : null;
   const fillRateStr = fillRate === null ? null
     : fillRate < 0.1 ? "<0.1"
     : fillRate < 10 ? fillRate.toFixed(1)
@@ -585,13 +585,13 @@ function ActivityPanel({
         </div>
       </div>
 
-      {/* ── Stats row: traded · bid/24h · fill rate ───────────────── */}
+      {/* ── Stats row: traded · bid/12h · fill rate ───────────────── */}
       <div className="flex items-center gap-1.5 text-xs font-mono text-muted-foreground">
         <span className="text-foreground font-semibold">{fmtNotional(totalNotional)}</span>
         <span>traded</span>
         <span className="text-border">·</span>
-        <span className="text-foreground font-medium">${fmtTokenSize(bidVol24h)}</span>
-        <span>bid/24h</span>
+        <span className="text-foreground font-medium">${fmtTokenSize(bidVol12h)}</span>
+        <span>bid/12h</span>
         {fillRateStr !== null && (
           <>
             <span className="text-border">·</span>
@@ -602,7 +602,7 @@ function ActivityPanel({
                   : fillRate! >= 0.5 ? "text-amber-500"
                   : "text-emerald-600 dark:text-emerald-400",
               )}
-              title="Estimated queue-eats per hour: (bid vol / 24h) ÷ queue ahead"
+              title="Estimated queue-eats per hour: (bid vol / 12h) ÷ queue ahead"
             >
               {fillRateStr}×/hr
             </span>
@@ -1220,7 +1220,7 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
                 trades={recentTrades}
                 shieldUsdc={shieldUsdc}
                 queueAheadUsdc={queueAheadUsdc}
-                bidVol24h={config.bidVol24h}
+                bidVol12h={config.bidVol12h}
               />
             </div>
           </div>

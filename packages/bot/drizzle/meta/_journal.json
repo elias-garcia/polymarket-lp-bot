@@ -8,6 +8,13 @@
       "when": 1776967961185,
       "tag": "0000_flowery_millenium_guard",
       "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1776976772591,
+      "tag": "0001_eager_toro",
+      "breakpoints": true
     }
   ]
 }

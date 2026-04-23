@@ -203,7 +203,7 @@ export type DbAdapter = {
       eventStartTime?: string | null;
       minOrderSize?: number | null;
       volume24h?: number;
-      bidVol24h?: number;
+      bidVol12h?: number;
       depthBidUsdc?: number;
       depthAskUsdc?: number;
       queueAheadUsdc?: number;
@@ -299,7 +299,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           eventStartTime: row.eventStartTime ?? null,
           makerFeeRate: row.makerFeeRate ?? 0,
           volume24h: 0, // two-sided, diagnostic only — not persisted
-          bidVol24h: Number(row.bidVol24h ?? 0),
+          bidVol12h: Number(row.bidVol12h ?? 0),
           depthBidUsdc: 0, // live book state — refreshed on next tick
           depthAskUsdc: 0,
           queueAheadUsdc: 0,
@@ -310,7 +310,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           dumpCostPerDay: 0,
           feeCostPerDay: 0,
           compositeScore: Number(row.compositeScore ?? row.rewardScore),
-          shieldUsdc: 0, // derived from bidVol24h — recomputed on next tick
+          shieldUsdc: 0, // derived from bidVol12h — recomputed on next tick
           allocatedCapital: 0, // runtime-only — NOT stored in DB.
           // Zero here is intentional: on boot the order manager reads 0,
           // computes buySize = floor(0 / price) = 0, and produces no desired
@@ -349,7 +349,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         maxPosition: config.maxPosition,
         eventStartTime: config.eventStartTime ?? null,
         makerFeeRate: config.makerFeeRate,
-        bidVol24h: String(config.bidVol24h),
+        bidVol12h: String(config.bidVol12h),
         marketShareFactor: String(config.marketShareFactor),
         compositeScore: String(config.compositeScore),
         negRisk: config.negRisk,
@@ -618,7 +618,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         eventStartTime?: string | null;
         minOrderSize?: number | null;
         volume24h?: number;
-        bidVol24h?: number;
+        bidVol12h?: number;
         depthBidUsdc?: number;
         depthAskUsdc?: number;
         queueAheadUsdc?: number;
@@ -649,7 +649,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           eventStartTime: c.eventStartTime ?? null,
           minOrderSize: c.minOrderSize ?? null,
           volume24h: String(c.volume24h ?? 0),
-          bidVol24h: String(c.bidVol24h ?? 0),
+          bidVol12h: String(c.bidVol12h ?? 0),
           depthBidUsdc: String(c.depthBidUsdc ?? 0),
           depthAskUsdc: String(c.depthAskUsdc ?? 0),
           queueAheadUsdc: String(c.queueAheadUsdc ?? 0),

@@ -686,7 +686,7 @@ export async function GET(): Promise<Response> {
       db.execute<{
         market_id: string;
         volume_24h: string;
-        bid_vol_24h: string;
+        bid_vol_12h: string;
         fill_risk: string;
         market_share_factor: string;
         expected_daily_reward: string;
@@ -698,7 +698,7 @@ export async function GET(): Promise<Response> {
         queue_ahead_usdc: string;
       }>(sql`
         SELECT DISTINCT ON (market_id) market_id, volume_24h,
-               COALESCE(bid_vol_24h, 0) AS bid_vol_24h,
+               COALESCE(bid_vol_12h, 0) AS bid_vol_12h,
                fill_risk,
                COALESCE(market_share_factor, 0) AS market_share_factor,
                COALESCE(expected_daily_reward, 0) AS expected_daily_reward,
@@ -836,7 +836,7 @@ export async function GET(): Promise<Response> {
 
     // Latest scanner metrics per market, sourced from scanner_candidates.
     const volumeMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.volume_24h)]));
-    const bidVol24hMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.bid_vol_24h)]));
+    const bidVol12hMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.bid_vol_12h)]));
     const fillRiskMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.fill_risk)]));
     const marketShareFactorMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.market_share_factor)]));
     const expectedDailyRewardMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.expected_daily_reward)]));
@@ -918,7 +918,7 @@ export async function GET(): Promise<Response> {
       const liveBestAsk = liveBook?.asks[0]?.price ?? null;
 
       const volume24h = volumeMap.get(c.marketId) ?? 0;
-      const bidVol24h = bidVol24hMap.get(c.marketId) ?? 0;
+      const bidVol12h = bidVol12hMap.get(c.marketId) ?? 0;
       const fillRisk = fillRiskMap.get(c.marketId) ?? 0;
       const scannerShareFactor = marketShareFactorMap.get(c.marketId) ?? 0;
       const shieldUsdc = shieldUsdcMap.get(c.marketId) ?? 0;
@@ -966,7 +966,7 @@ export async function GET(): Promise<Response> {
           yesTokenId: c.yesTokenId,
           noTokenId: c.noTokenId,
           volume24h,
-          bidVol24h,
+          bidVol12h,
           /** Real-time share from actual orders + live book. Falls back to scanner estimate. */
           marketShareFactor,
           /** Raw scanner estimate (stale, bid-side only). Kept for debug context. */

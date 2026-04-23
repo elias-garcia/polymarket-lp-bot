@@ -48,7 +48,7 @@ import {
  * the market is flagged as having incomplete volume data and is skipped
  * upstream — we never extrapolate or fall back to a partial window.
  */
-const FILL_RISK_WINDOW_SEC = 86400;
+const FILL_RISK_WINDOW_SEC = 43200;
 
 /**
  * Per-page size for the data-api `/trades` pagination. The endpoint
@@ -64,20 +64,20 @@ const TRADES_PAGE_SIZE = 1000;
  * offset >= 4_000 return {"error":"max historical activity offset of 3000 exceeded"}.
  * The last valid page is at offset=3_000 (records 3001–4000), so the maximum
  * retrievable history is 4_000 records. If we hit this cap while the oldest
- * trade in the last batch is still inside the 24h window, we have provably
+ * trade in the last batch is still inside the 12h window, we have provably
  * incomplete coverage and the caller treats the market as having no volume
  * data (filtered out — never extrapolated).
  */
 const TRADES_OFFSET_CAP = 4_000;
 
-// ─── fetchTrades24h (module-level for testability) ──────────────────
+// ─── fetchTrades12h (module-level for testability) ──────────────────
 //
 // Lifted out of `createHttpRewardsAdapter` so tests can exercise the
 // pagination state machine with an injected `fetchImpl` and deterministic
 // `nowSec`, without having to build a full adapter around it. The closure
 // inside the adapter is a thin shim that calls through with defaults.
 
-export type FetchTrades24hOptions = {
+export type FetchTrades12hOptions = {
   /** Injectable fetch (defaults to global fetch). Test-only. */
   fetchImpl?: typeof fetch;
   /** Injectable "now" in seconds (defaults to Date.now()/1000). Test-only. */
@@ -85,43 +85,43 @@ export type FetchTrades24hOptions = {
 };
 
 /**
- * Result of a 24h trade fetch.
+ * Result of a 12h trade fetch.
  *
  * `complete: true` means one of the following held before we ran out of
  * pages:
- *   • the oldest trade in a batch was older than our 24h cutoff (we walked
+ *   • the oldest trade in a batch was older than our 12h cutoff (we walked
  *     off the end of the window — every remaining page is older), or
  *   • the API returned fewer records than we asked for (end of history —
  *     we have literally every trade that exists for this market).
  *
  * `complete: false` means we hit the API's hard 4_000-record offset cap
- * while the oldest trade in the last batch was still inside the 24h
+ * while the oldest trade in the last batch was still inside the 12h
  * window. The caller treats this as "no volume data" — we do NOT
  * extrapolate from a partial window onto shield / fill-risk math.
  *
  * `undefined` return means the very first page failed (network error,
  * malformed response) — the market is treated as unavailable.
  */
-export type Trades24hResult = {
+export type Trades12hResult = {
   trades: ReadonlyArray<RawFillRiskTrade>;
   complete: boolean;
 };
 
 /**
  * Fetch all public trades for a market from data-api.polymarket.com over
- * the last `FILL_RISK_WINDOW_SEC` (24h).
+ * the last `FILL_RISK_WINDOW_SEC` (12h).
  *
  * Pagination: data-api's `/trades` endpoint has no time filter — it sorts
  * newest-first and supports `offset` up to 3_000 (4_000 records total). We page in batches of
  * `TRADES_PAGE_SIZE` (1000) until one of the termination conditions fires
- * (see {@link Trades24hResult} doc for the complete vs incomplete split).
+ * (see {@link Trades12hResult} doc for the complete vs incomplete split).
  *
  * Returns `undefined` on FIRST-page failure (data unavailable).
  */
-export async function fetchTrades24h(
+export async function fetchTrades12h(
   conditionId: string,
-  { fetchImpl = fetch, nowSec = Date.now() / 1000 }: FetchTrades24hOptions = {},
-): Promise<Trades24hResult | undefined> {
+  { fetchImpl = fetch, nowSec = Date.now() / 1000 }: FetchTrades12hOptions = {},
+): Promise<Trades12hResult | undefined> {
   const cutoffSec = nowSec - FILL_RISK_WINDOW_SEC;
   const collected: RawFillRiskTrade[] = [];
   let complete = false;
@@ -178,7 +178,7 @@ export async function fetchTrades24h(
     }
 
     const batchLen = (json as unknown[]).length;
-    // Walked past the 24h cutoff — every older page would also be outside,
+    // Walked past the 12h cutoff — every older page would also be outside,
     // so we have the full window covered.
     if (oldestInBatch < cutoffSec) {
       complete = true;
@@ -339,7 +339,7 @@ export type SkippedMarket = {
    * skips it is an estimate: partial trades when pagination was truncated, or
    * volume24h/2 when the fetch failed entirely.
    */
-  bidVol24h?: number;
+  bidVol12h?: number;
   depthBidUsdc?: number;
   depthAskUsdc?: number;
   /** USDC queued ahead of our order at the shielded placement tick. */
@@ -415,7 +415,7 @@ export type HttpRewardsAdapterDeps = {
    */
   bypassMinOrderSizeCheck: boolean;
   /**
-   * Fraction of the market's 24h volume used as the BUY-side depth shield.
+   * Fraction of the market's 12h bid-consuming notional used as the BUY-side depth shield.
    * Markets where this threshold can't be met are skipped during scanning.
    * When 0, the depth-shield filter is disabled. Default: 0.
    */
@@ -594,7 +594,7 @@ export function createHttpRewardsAdapter({
   /**
    * Bundle of per-market data used by `evaluate()`. Holds everything the
    * evaluator needs — rewards metadata, CLOB metadata, book snapshot, and
-   * 24h trade history — in a single object so callers can assemble snapshots
+   * 12h trade history — in a single object so callers can assemble snapshots
    * from fresh fetches (5-min tick) or by mutating individual fields of a
    * cached snapshot (30-sec tick).
    */
@@ -605,16 +605,16 @@ export function createHttpRewardsAdapter({
     clobError: string | undefined;
     bookData: BookData | undefined;
     /**
-     * Result of the 24h trade fetch.
+     * Result of the 12h trade fetch.
      *   • `undefined`       → first-page fetch failed (data unavailable).
      *   • `{ complete: false, ... }` → pagination truncated by API offset
-     *       cap while still inside the 24h window. We do NOT extrapolate —
+     *       cap while still inside the 12h window. We do NOT extrapolate —
      *       the market is skipped with reason `incomplete_volume_data`.
      *   • `{ complete: true, trades: [] }` → genuine "no activity" signal
      *       (empty, or short-history market fully walked).
-     *   • `{ complete: true, trades: [...] }` → full 24h coverage.
+     *   • `{ complete: true, trades: [...] }` → full 12h coverage.
      */
-    trades24h: Trades24hResult | undefined;
+    trades12h: Trades12hResult | undefined;
   };
 
   function computeDepthMetrics(
@@ -695,7 +695,7 @@ export function createHttpRewardsAdapter({
      */
     activeBuyOrders: ReadonlyMap<string, { price: number; remainingSize: number }>,
   ): BuildResult {
-    const { market, clobMarket, clobError, bookData, trades24h } = snapshot;
+    const { market, clobMarket, clobError, bookData, trades12h } = snapshot;
     // volume24h is guaranteed defined here — Phase 2 filtered markets without it.
     const volume24h = market.volume24h!;
     // Use clobMarket tickSize when available; fall back to 0.01 (most common on Polymarket).
@@ -716,11 +716,11 @@ export function createHttpRewardsAdapter({
     // ── Bid-consuming flow (base for both shield and fill-risk) ───────
     // Polymarket's `volume_24hr` field is two-sided and over-counts ask-side
     // flow that doesn't threaten our resting BUY. We instead derive the
-    // bid-consuming 24h notional directly from public trades:
+    // bid-consuming 12h notional directly from public trades:
     //   • YES taker-SELL hits the YES bid directly.
     //   • NO  taker-BUY  matches YES bid at (1 − q) under merged-book rules.
     //
-    // We REQUIRE the full 24h trade history to compute this — no extrapolation
+    // We REQUIRE the full 12h trade history to compute this — no extrapolation
     // from a truncated window, no fallback to `volume24h/2`. A market we can't
     // measure is a market we don't trade: any partial sample would under-count
     // flow on high-activity markets (the exact case where the shield matters
@@ -731,34 +731,34 @@ export function createHttpRewardsAdapter({
     // Reject: first-page fetch failed, or pagination truncated inside window.
     // This skip fires BEFORE any shield/fill-risk math so we never make a
     // decision with stale or partial volume data.
-    if (trades24h === undefined || !trades24h.complete) {
+    if (trades12h === undefined || !trades12h.complete) {
       // Compute estimated display metrics for the scanner view.
       // These values are DISPLAY-ONLY — the market is still skipped for trading
-      // because the full 24h trade history is required to size the shield safely.
+      // because the full 12h trade history is required to size the shield safely.
       // fillRisk and expectedFillsPerDay remain 0 (they require complete trade data).
       //
-      // bidVol24h estimate strategy:
-      //   • trades24h defined (truncated pagination): compute the real bid-consuming
+      // bidVol12h estimate strategy:
+      //   • trades12h defined (truncated pagination): compute the real bid-consuming
       //     notional from the partial trades we already fetched. This is a true
       //     lower bound — same formula as the normal path, just on an incomplete
       //     window. More accurate than any proxy for lightly-truncated fetches.
-      //   • trades24h undefined (fetch failed entirely): fall back to volume24h/2
+      //   • trades12h undefined (fetch failed entirely): fall back to volume24h/2
       //     since we have no trade-level data at all.
-      let bidVol24hEstimate: number;
-      if (trades24h !== undefined && yesTokenIdForRisk !== undefined && noTokenIdForRisk !== undefined) {
+      let bidVol12hEstimate: number;
+      if (trades12h !== undefined && yesTokenIdForRisk !== undefined && noTokenIdForRisk !== undefined) {
         const partialBidTrades = filterBidConsumingTrades(
-          trades24h.trades,
+          trades12h.trades,
           yesTokenIdForRisk,
           noTokenIdForRisk,
         );
-        bidVol24hEstimate = sumBidConsumingNotional(partialBidTrades, FILL_RISK_WINDOW_SEC);
+        bidVol12hEstimate = sumBidConsumingNotional(partialBidTrades, FILL_RISK_WINDOW_SEC);
       } else {
         // Complete fetch failure — no trade data at all; use two-sided volume halved.
-        bidVol24hEstimate = volume24h / 2;
+        bidVol12hEstimate = volume24h / 2;
       }
 
       const shieldUsdcEstimate = computeShieldThreshold(
-        bidVol24hEstimate,
+        bidVol12hEstimate,
         depthShieldMultiplier,
         depthShieldMinUsdc,
       );
@@ -821,18 +821,18 @@ export function createHttpRewardsAdapter({
       // No fill-dependent costs: fillRisk=0 → expectedFillsPerDay=0 → dump/fee cost=0
       const estCompositeScore = computeCompositeScore(estExpectedDailyReward, 0, 0);
 
-      const incompleteReason = trades24h === undefined ? "fetch_failed" : "offset_cap_truncated";
+      const incompleteReason = trades12h === undefined ? "fetch_failed" : "offset_cap_truncated";
       log.debug(
         {
           conditionId: market.conditionId,
           title: market.question,
-          tradesCollected: trades24h?.trades.length ?? 0,
+          tradesCollected: trades12h?.trades.length ?? 0,
           reason: incompleteReason,
-          bidVol24hEstimate,
-          bidVol24hSource: trades24h !== undefined ? "partial_trades" : "volume24h_half",
+          bidVol12hEstimate,
+          bidVol12hSource: trades12h !== undefined ? "partial_trades" : "volume24h_half",
           estExpectedDailyReward,
         },
-        "Skipping market — 24h trade data incomplete (cannot size shield safely); using partial-trade estimate for display",
+        "Skipping market — 12h trade data incomplete (cannot size shield safely); using partial-trade estimate for display",
       );
       return {
         ok: false,
@@ -845,8 +845,8 @@ export function createHttpRewardsAdapter({
           volume24h,
           reason: "incomplete_volume_data",
           rewardsMaxSpread: market.rewardsMaxSpread / 100,
-          // Estimated display metrics (partial trades used as bidVol24h source)
-          bidVol24h: bidVol24hEstimate,
+          // Estimated display metrics (partial trades used as bidVol12h source)
+          bidVol12h: bidVol12hEstimate,
           depthBidUsdc,
           depthAskUsdc,
           shieldUsdc: shieldUsdcEstimate,
@@ -864,18 +864,18 @@ export function createHttpRewardsAdapter({
 
     const bidTrades: ReadonlyArray<BidConsumingTrade> =
       yesTokenIdForRisk !== undefined && noTokenIdForRisk !== undefined
-        ? filterBidConsumingTrades(trades24h.trades, yesTokenIdForRisk, noTokenIdForRisk)
+        ? filterBidConsumingTrades(trades12h.trades, yesTokenIdForRisk, noTokenIdForRisk)
         : [];
 
-    const bidVol24h = sumBidConsumingNotional(bidTrades, FILL_RISK_WINDOW_SEC);
+    const bidVol12h = sumBidConsumingNotional(bidTrades, FILL_RISK_WINDOW_SEC);
 
     // ── Shield sized against the flow that actually threatens us ──────
-    // shield = max(bidVol24h × multiplier, depthShieldMinUsdc).
+    // shield = max(bidVol12h × multiplier, depthShieldMinUsdc).
     //
     // The shield is the minimum in-zone depth we require ahead of us before
-    // we'll place an order. Scales with bidVol24h so thin markets aren't
+    // we'll place an order. Scales with bidVol12h so thin markets aren't
     // gated out by the same absolute threshold as thick markets.
-    const shieldUsdc = computeShieldThreshold(bidVol24h, depthShieldMultiplier, depthShieldMinUsdc);
+    const shieldUsdc = computeShieldThreshold(bidVol12h, depthShieldMultiplier, depthShieldMinUsdc);
 
     // ── Queue ahead of our order (FIFO-correct protection metric) ─────
     // Sum USDC in the live bid book at prices ≥ our actual resting BUY price.
@@ -948,12 +948,12 @@ export function createHttpRewardsAdapter({
 
     // ── Fill risk (queue-eats/hour) ────────────────────────────────────
     // 1 queue-eat/h ≈ 1 fill/h. Denominator is the real USDC ahead of us in
-    // FIFO (independent of bidVol24h), so the ratio scales with actual flow
+    // FIFO (independent of bidVol12h), so the ratio scales with actual flow
     // pressure rather than collapsing to a constant as the shield-based
     // denominator did.
     // Trade data is guaranteed complete at this point (truncation was
     // rejected above with reason=incomplete_volume_data), so fill-risk
-    // always uses the full 24h window as the denominator.
+    // always uses the full 12h window as the denominator.
     let fillRisk = 0;
     if (bidTrades.length > 0 && queueAheadUsdc > 0) {
       fillRisk = computeFillRiskQueueEatsPerHour(bidTrades, FILL_RISK_WINDOW_SEC, queueAheadUsdc);
@@ -1017,7 +1017,7 @@ export function createHttpRewardsAdapter({
       ratePerDay: market.ratePerDay,
       competitiveness: market.competitiveness,
       volume24h,
-      bidVol24h,
+      bidVol12h,
       depthBidUsdc,
       depthAskUsdc,
       queueAheadUsdc,
@@ -1197,7 +1197,7 @@ export function createHttpRewardsAdapter({
           conditionId: market.conditionId,
           title: market.question,
           depthShieldUsdc: Math.round(shieldUsdc),
-          bidVol24h: Math.round(bidVol24h),
+          bidVol12h: Math.round(bidVol12h),
           volume24h: Math.round(volume24h),
           tickSize: clobMarket.tickSize,
           rewardsMaxSpread: (market.rewardsMaxSpread / 100).toFixed(4),
@@ -1308,7 +1308,7 @@ export function createHttpRewardsAdapter({
       // LP reward markets are almost always 0; carry the real value from the CLOB.
       makerFeeRate: clobMarket.makerFeeRate,
       volume24h,
-      bidVol24h,
+      bidVol12h,
       depthBidUsdc,
       depthAskUsdc,
       queueAheadUsdc,
@@ -1495,11 +1495,11 @@ export function createHttpRewardsAdapter({
 
       const enriched = await Promise.all(
         batch.map(async (market) => {
-          // Fetch CLOB market and 24h public-trade history in parallel.
+          // Fetch CLOB market and 12h public-trade history in parallel.
           // Trade fetch internally paginates up to the 10k API cap.
-          const [clobResult, trades24h] = await Promise.all([
+          const [clobResult, trades12h] = await Promise.all([
             clobAdapter.getMarket(market.conditionId),
-            fetchTrades24h(market.conditionId),
+            fetchTrades12h(market.conditionId),
           ]);
 
           // Unpack the discriminated union so we retain the failure reason when
@@ -1533,7 +1533,7 @@ export function createHttpRewardsAdapter({
               );
             }
           }
-          return { market, clobMarket, clobError, bookData, trades24h };
+          return { market, clobMarket, clobError, bookData, trades12h };
         }),
       );
 

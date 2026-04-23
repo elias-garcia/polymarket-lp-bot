@@ -5,14 +5,15 @@ export const config: Config = {
 
   // ─── LP Strategy ─────────────────────────────────────────────────
   lp: {
-    // Depth shield scales with bid-consuming 24h notional: bidVol24h × multiplier.
-    // Interpretation: multiplier ≈ target days-per-fill, so 0.5 ⇒ ~2 fills/day
-    // of bid-side flow must arrive before our shield-sized depth is consumed.
+    // Depth shield scales with bid-consuming 12h notional: bidVol12h × multiplier.
+    // Interpretation: multiplier × (12h/24h) ≈ target days-per-fill, so 0.4 over a
+    // 12h window ⇒ ~1.25 fills/day of bid-side flow before our shield is consumed.
+    // Higher multiplier ⇒ thicker shield ⇒ fewer markets qualify, fewer fills.
     // Higher multiplier ⇒ thicker shield ⇒ fewer markets qualify, fewer fills.
     depthShieldMultiplier: 0.4,
     
     // Floor for quiet markets with near-zero volume.
-    depthShieldMinUsdc: 5000,
+    depthShieldMinUsdc: 1000,
 
     // Periodic cancel-and-repost. Every 30s per market, offset by a deterministic
     // per-market random number of seconds in [1, 29], so the fleet isn't synced
@@ -45,8 +46,8 @@ export const config: Config = {
 
   // ─── Order Sizing ────────────────────────────────────────────────
   orderSizing: {
-    totalCapital: 25000,
-    bypassMinOrderSizeCheck: false,
+    totalCapital: 20,
+    bypassMinOrderSizeCheck: true,
     // Allow up to 25% size drift before cancelling + replacing an order.
     // Absorbs allocatedCapital oscillations (active-set ±1 market ≈ 7% swing).
     orderSizingTolerancePct: 0.25,
@@ -57,7 +58,7 @@ export const config: Config = {
     pollIntervalMs: 15 * 60 * 1_000, // 15 min — full refresh
     fastScanIntervalMs: 2 * 60 * 1_000,     // 2 min — book-only re-evaluate of active set
     minRatePerDay: 50,              // skip micro-reward markets
-    maxActiveMarkets: 10,
+    maxActiveMarkets: 1,
 
     // Category filter: one API call is made per slug (results are rate-sorted
     // per slug — combining them in a single request breaks the sort order).

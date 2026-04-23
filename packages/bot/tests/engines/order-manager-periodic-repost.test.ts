@@ -64,7 +64,7 @@ function makeMarketConfig() {
     maxPosition: 100_000,
     eventStartTime: null,
     volume24h: 10_000,
-    bidVol24h: 0,
+    bidVol12h: 0,
     depthBidUsdc: 50_000,
     depthAskUsdc: 50_000,
     queueAheadUsdc: 0,

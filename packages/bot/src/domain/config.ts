@@ -251,8 +251,10 @@ type LpMarketConfigBase = {
    * This is the base used for the depth-shield threshold and the flow
    * metric that actually threatens a resting BUY order. Falls back to
    * `volume24h / 2` when the /trades fetch is unavailable.
+   *
+   * Computed over the last 12h (`FILL_RISK_WINDOW_SEC` in http-rewards).
    */
-  bidVol24h: number;
+  bidVol12h: number;
   /**
    * USDC depth at the best bid level (sum of tokens × price for all orders at best bid).
    * Measures how much capital shields our BUY order from being filled.

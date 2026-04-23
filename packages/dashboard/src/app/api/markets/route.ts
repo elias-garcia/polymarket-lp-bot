@@ -33,7 +33,7 @@ export async function GET(): Promise<Response> {
       event_start_time: string | null;
       min_order_size: number | null;
       volume_24h: string;
-      bid_vol_24h: string;
+      bid_vol_12h: string;
       depth_bid_usdc: string;
       depth_ask_usdc: string;
       queue_ahead_usdc: string;
@@ -59,7 +59,7 @@ export async function GET(): Promise<Response> {
         event_start_time,
         min_order_size,
         COALESCE(volume_24h, 0) AS volume_24h,
-        COALESCE(bid_vol_24h, 0) AS bid_vol_24h,
+        COALESCE(bid_vol_12h, 0) AS bid_vol_12h,
         COALESCE(depth_bid_usdc, 0) AS depth_bid_usdc,
         COALESCE(depth_ask_usdc, 0) AS depth_ask_usdc,
         COALESCE(queue_ahead_usdc, 0) AS queue_ahead_usdc,
@@ -94,7 +94,7 @@ export async function GET(): Promise<Response> {
       eventStartTime: r.event_start_time ?? null,
       minOrderSize: r.min_order_size ?? null,
       volume24h: Number(r.volume_24h),
-      bidVol24h: Number(r.bid_vol_24h),
+      bidVol12h: Number(r.bid_vol_12h),
       depthBidUsdc: Number(r.depth_bid_usdc),
       depthAskUsdc: Number(r.depth_ask_usdc),
       queueAheadUsdc: Number(r.queue_ahead_usdc),
