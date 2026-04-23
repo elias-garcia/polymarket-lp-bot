@@ -5,22 +5,8 @@
     {
       "idx": 0,
       "version": "7",
-      "when": 1776475709564,
-      "tag": "0000_ancient_champions",
-      "breakpoints": true
-    },
-    {
-      "idx": 1,
-      "version": "7",
-      "when": 1776523317507,
-      "tag": "0001_striped_marauders",
-      "breakpoints": true
-    },
-    {
-      "idx": 2,
-      "version": "7",
-      "when": 1776908459359,
-      "tag": "0002_add_periodic_repost_interval",
+      "when": 1776967887092,
+      "tag": "0000_steady_silhouette",
       "breakpoints": true
     }
   ]

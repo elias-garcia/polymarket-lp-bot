@@ -260,7 +260,14 @@ export function createRewardScannerEngine({
         eventStartTime: sk.eventStartTime ?? null,
         minOrderSize: sk.minOrderSize ?? null,
         volume24h: sk.volume24h ?? 0,
-        bidVol24h: 0,
+        // sk.bidVol24h is populated for every skip path — the http-rewards adapter
+        // supplies either the computed 24h bid-consuming notional (for skips that
+        // ran the full math, e.g. shield/zone/dump rejections) or a best-effort
+        // estimate for incomplete_volume_data (partial-trade sum when pagination
+        // truncated, volume24h/2 when the fetch failed outright). We surface that
+        // estimate so the dashboard can always display a non-zero figure when
+        // trade activity exists, rather than collapsing to $0.
+        bidVol24h: sk.bidVol24h ?? 0,
         depthBidUsdc: sk.depthBidUsdc ?? 0,
         depthAskUsdc: sk.depthAskUsdc ?? 0,
         queueAheadUsdc: sk.queueAheadUsdc ?? 0,

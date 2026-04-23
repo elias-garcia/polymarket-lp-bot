@@ -1,5 +1,5 @@
 {
-  "id": "96b402ca-5192-46e3-a312-c959e5f583de",
+  "id": "0bfbcb44-a4f6-4039-9edf-d838de297a65",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -38,6 +38,12 @@
           "primaryKey": false,
           "notNull": true
         },
+        "periodic_repost_interval_ms": {
+          "name": "periodic_repost_interval_ms",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
         "total_capital": {
           "name": "total_capital",
           "type": "numeric",
@@ -49,6 +55,12 @@
           "type": "boolean",
           "primaryKey": false,
           "notNull": true
+        },
+        "order_sizing_tolerance_pct": {
+          "name": "order_sizing_tolerance_pct",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": false
         },
         "poll_interval_ms": {
           "name": "poll_interval_ms",
