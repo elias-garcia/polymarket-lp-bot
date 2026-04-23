@@ -1316,13 +1316,23 @@ export function createHttpRewardsAdapter({
       };
     }
 
-    // Guard: skip markets that start too soon (or have already started).
-    // Long-term / futures markets (null gameStartTime) are INCLUDED — they
-    // have no imminent event to guard against, so the starts_too_soon check
-    // doesn't apply. They still earn rewards, so skipping them would forfeit
-    // volume for no safety benefit.
+    // Guard: skip markets without a scheduled event date. We previously let
+    // these through (long-term / futures markets), but in practice the lack of
+    // a game_start_time correlates with either malformed metadata or markets
+    // whose resolution criteria are unclear — both of which we'd rather not
+    // LP into. The explicit skip surfaces these in the dashboard so we can
+    // inspect them, rather than silently quoting them.
     const gameStartTime = clobMarket.gameStartTime;
-    if (isEventScheduled(gameStartTime) && !isEventNotStartingTooSoon(gameStartTime, skipMarketsStartingWithinMs)) {
+    if (!isEventScheduled(gameStartTime)) {
+      log.debug(
+        { conditionId: market.conditionId },
+        "Skipping market — no scheduled event date",
+      );
+      return { ok: false, skip: { ...clobBaseSkip, reason: "no_event_schedule" } };
+    }
+
+    // Guard: skip markets that start too soon (or have already started).
+    if (!isEventNotStartingTooSoon(gameStartTime, skipMarketsStartingWithinMs)) {
       const msUntilStart = new Date(gameStartTime).getTime() - Date.now();
       const threshold = skipMarketsStartingWithinMs;
       log.debug(
@@ -1607,11 +1617,14 @@ export function createHttpRewardsAdapter({
       };
     }
 
-    // Long-term / futures markets (null gameStartTime) are eligible for
-    // rewards — we no longer bail out with no_event_schedule. Only scheduled
-    // markets get the starts_too_soon check applied.
+    // Skip markets without a scheduled event date. Mirrors evaluate() — see
+    // the detailed rationale there. Hoisting this into preFilter avoids a
+    // wasted /trades fetch for markets that evaluate() would reject anyway.
     const gameStartTime = clobMarket.gameStartTime;
-    if (isEventScheduled(gameStartTime) && !isEventNotStartingTooSoon(gameStartTime, skipMarketsStartingWithinMs)) {
+    if (!isEventScheduled(gameStartTime)) {
+      return { proceed: false, skip: { ...clobBase, reason: "no_event_schedule" } };
+    }
+    if (!isEventNotStartingTooSoon(gameStartTime, skipMarketsStartingWithinMs)) {
       return { proceed: false, skip: { ...clobBase, reason: "starts_too_soon" } };
     }
 
