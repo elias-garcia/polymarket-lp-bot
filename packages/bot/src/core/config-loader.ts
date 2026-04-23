@@ -50,6 +50,11 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
       depthShieldMultiplier: n(row.depthShieldMultiplier),
       depthShieldMinUsdc: n(row.depthShieldMinUsdc),
       maxDumpSlippage: n(row.maxDumpSlippage),
+      // Nullable in the DB: null → use hardcoded default; 0 → feature disabled;
+      // >0 → interval in ms between scheduled reposts per market.
+      periodicRepost: {
+        intervalMs: row.periodicRepostIntervalMs ?? defaults.lp.periodicRepost.intervalMs,
+      },
     },
 
     unwind: {
@@ -124,5 +129,6 @@ export function configToDbInsert(config: Config): BotConfigInsert {
     anomalyThreshold:         s(config.risk.anomalyThreshold),
     tickIntervalMs:           config.tickIntervalMs,
     unwindIntervalMs:         config.unwind.intervalMs,
+    periodicRepostIntervalMs: config.lp.periodicRepost.intervalMs,
   };
 }

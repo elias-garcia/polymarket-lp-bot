@@ -20,6 +20,7 @@
     "format:check": "prettier --check .",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
+    "predb:export": "npm run build",
     "db:export": "node dist/scripts/export-db.js"
   },
   "dependencies": {

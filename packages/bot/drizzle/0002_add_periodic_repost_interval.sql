@@ -1,0 +1,1 @@
+ALTER TABLE "bot_config" ADD COLUMN "periodic_repost_interval_ms" integer;

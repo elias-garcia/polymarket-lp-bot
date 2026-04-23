@@ -40,6 +40,7 @@ type ConfigRow = {
   anomalyThreshold: string;
   tickIntervalMs: number | null;
   unwindIntervalMs: number | null;
+  periodicRepostIntervalMs: number | null;
 };
 
 type ControlRow = {
@@ -77,6 +78,7 @@ const EMPTY: ConfigRow = {
   anomalyThreshold: "",
   tickIntervalMs: null,
   unwindIntervalMs: null,
+  periodicRepostIntervalMs: null,
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -362,6 +364,14 @@ export function SettingsView(): React.JSX.Element {
     excl("anomalyThreshold",           form.anomalyThreshold, 0, 1,      "Anomaly threshold");
     pos("tickIntervalMs",              form.tickIntervalMs,              "Tick interval");
     pos("unwindIntervalMs",            form.unwindIntervalMs,            "Unwind interval");
+
+    // Periodic repost: null/empty = use default, 0 = disabled, otherwise must be >=1000ms.
+    if (form.periodicRepostIntervalMs !== null && form.periodicRepostIntervalMs !== undefined) {
+      const v = Number(form.periodicRepostIntervalMs);
+      if (v !== 0 && v < 1000) {
+        errs["periodicRepostIntervalMs"] = "Periodic repost interval must be 0 (disabled) or at least 1000 ms";
+      }
+    }
 
     // Cross-field: fast scan must be shorter than slow scan
     const fast = n(form.fastScanIntervalMs);
@@ -687,6 +697,15 @@ export function SettingsView(): React.JSX.Element {
             <input className={inputCls} type="number" step="100" min="100" required
               value={form.unwindIntervalMs ?? ""} onChange={numField("unwindIntervalMs")} placeholder="10000" />
             <MsHint ms={form.unwindIntervalMs} />
+          </Field>
+          <Field
+            label="Periodic repost interval (ms)"
+            hint="Cancel + re-place orders per market on this cadence, offset by a deterministic [1, intervalSec-1] second slot per market so the fleet isn't synced and no market fires at :00. Bounds FIFO-queue staleness when other LPs cancel ahead of us without a WS notification. Leave empty to use the default (30000 ms). Set to 0 to disable."
+            error={errors["periodicRepostIntervalMs"]}
+          >
+            <input className={inputCls} type="number" step="1000" min="0"
+              value={form.periodicRepostIntervalMs ?? ""} onChange={numField("periodicRepostIntervalMs")} placeholder="30000" />
+            <MsHint ms={form.periodicRepostIntervalMs} />
           </Field>
         </Section>
 

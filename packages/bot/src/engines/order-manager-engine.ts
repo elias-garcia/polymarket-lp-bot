@@ -21,6 +21,10 @@ import {
   lookupFromMap,
   shieldedBidPrice,
 } from "../pure/depth-shield";
+import {
+  computePeriodicOffsetSec,
+  computeInitialDelayMs,
+} from "../pure/periodic-repost";
 
 /**
  * Order Manager Engine (LP version).
@@ -623,7 +627,7 @@ export function createOrderManagerEngine({
 
   async function cancelAllForMarket(
     marketId: MarketId,
-    reason: "circuit_breaker" | "stale" | "exchange" | "market_disabled" | "drift" | "depth_change" | "fill_tripped",
+    reason: "circuit_breaker" | "stale" | "exchange" | "market_disabled" | "drift" | "depth_change" | "fill_tripped" | "periodic",
     logMessage: string,
   ): Promise<void> {
     const state = store.getState();
@@ -669,10 +673,78 @@ export function createOrderManagerEngine({
     }
   }
 
+  // ─── Periodic Cancel-And-Repost ─────────────────────────────────────
+  // Bounds how long our order can be queue-stale. Polymarket WS does NOT
+  // broadcast cancels by other LPs, so after placement our observed FIFO
+  // position silently degrades as the queue drains around us. Re-posting
+  // every N seconds resets that observation window at a small cost: a
+  // momentary loss of queue position on every repost.
+  //
+  // Per-market deterministic offset keeps the fleet desynced and never
+  // fires at the `:00` second (the obvious reward-snapshot candidate).
+
+  const periodicTimers = new Map<MarketId, ReturnType<typeof setTimeout>>();
+
+  function schedulePeriodicRepost(marketId: MarketId): void {
+    const intervalMs = config.lp.periodicRepost?.intervalMs ?? 0;
+    if (intervalMs <= 0) return; // feature disabled
+    if (periodicTimers.has(marketId)) return; // already scheduled
+
+    const intervalSec = Math.max(2, Math.floor(intervalMs / 1000));
+    const offsetSec = computePeriodicOffsetSec(marketId, intervalSec);
+
+    const fire = (): void => {
+      // Re-check that we still care about this market. If it was removed or
+      // fill-tripped between scheduling and firing, skip the cancel — the
+      // lifecycle handlers already cleared the orders.
+      const state = store.getState();
+      const market = state.markets[marketId];
+      if (market === undefined || market.phase !== "ACTIVE") {
+        clearPeriodicRepost(marketId);
+        return;
+      }
+      void cancelAllForMarket(
+        marketId,
+        "periodic",
+        "Periodic cancel-and-repost — resetting FIFO queue",
+      );
+      // Chain the next fire. Using setTimeout instead of setInterval so each
+      // fire's jitter (HTTP latency, event loop pressure) does NOT drift the
+      // wall-clock alignment — every schedule is a fresh offset computation.
+      const nextDelay = computeInitialDelayMs(Date.now(), intervalMs, offsetSec);
+      const nextHandle = setTimeout(fire, nextDelay);
+      periodicTimers.set(marketId, nextHandle);
+    };
+
+    const initialDelay = computeInitialDelayMs(Date.now(), intervalMs, offsetSec);
+    const handle = setTimeout(fire, initialDelay);
+    periodicTimers.set(marketId, handle);
+    log.debug(
+      { marketId, offsetSec, intervalMs, initialDelayMs: initialDelay },
+      "Periodic repost timer scheduled",
+    );
+  }
+
+  function clearPeriodicRepost(marketId: MarketId): void {
+    const handle = periodicTimers.get(marketId);
+    if (handle !== undefined) {
+      clearTimeout(handle);
+      periodicTimers.delete(marketId);
+    }
+  }
+
+  function clearAllPeriodicRepost(): void {
+    for (const handle of periodicTimers.values()) clearTimeout(handle);
+    periodicTimers.clear();
+  }
+
   // ─── Event Handlers ────────────────────────────────────────────────
 
   function onSpreadCalculated(event: LpSpreadCalculatedEvent): void {
     lastSpread.set(event.marketId, event);
+    // Schedule the periodic timer on first activity for this market.
+    // Safe to call repeatedly — schedulePeriodicRepost no-ops if already set.
+    schedulePeriodicRepost(event.marketId);
     void serializedReconcile(event);
   }
 
@@ -681,6 +753,7 @@ export function createOrderManagerEngine({
   }
 
   function onMarketRemoved(event: MarketRemovedEvent): void {
+    clearPeriodicRepost(event.marketId);
     void cancelAllForMarket(event.marketId, "market_disabled", "Market removed — cancelling orders");
   }
 
@@ -688,6 +761,7 @@ export function createOrderManagerEngine({
     // Market tripped due to a fill — cancel all resting LP orders immediately.
     // Phase is already FILL_TRIPPED in state (reducer ran synchronously before this
     // handler fires), so reconcileOrders will never re-quote this market.
+    clearPeriodicRepost(event.marketId);
     void cancelAllForMarket(event.marketId, "fill_tripped", "Market fill-tripped — cancelling all LP orders");
   }
 
@@ -734,6 +808,7 @@ export function createOrderManagerEngine({
       lastSpread.clear();
       pendingPlacements.clear();
       marketTokenIds.clear();
+      clearAllPeriodicRepost();
       log.info({}, "LP Order manager engine stopped");
       return Promise.resolve();
     },

@@ -581,6 +581,14 @@ export const botConfig = pgTable("bot_config", {
   depthShieldMultiplier: numeric("depth_shield_multiplier").notNull(),
   depthShieldMinUsdc: numeric("depth_shield_min_usdc").notNull(),
   maxDumpSlippage: numeric("max_dump_slippage").notNull(),
+  /**
+   * Periodic cancel-and-repost interval in milliseconds.
+   * Null → use hardcoded default (30_000).
+   * 0    → feature disabled (no periodic repost).
+   * >0   → cancel + re-place every N ms, per market, offset by a
+   *        deterministic [1, intervalSec-1] second slot.
+   */
+  periodicRepostIntervalMs: integer("periodic_repost_interval_ms"),
 
   // ── Order Sizing ─────────────────────────────────────────────────
   totalCapital: numeric("total_capital").notNull(),

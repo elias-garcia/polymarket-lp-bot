@@ -9,7 +9,7 @@ export const config: Config = {
     // Interpretation: multiplier ≈ target days-per-fill, so 0.5 ⇒ ~2 fills/day
     // of bid-side flow must arrive before our shield-sized depth is consumed.
     // Higher multiplier ⇒ thicker shield ⇒ fewer markets qualify, fewer fills.
-    depthShieldMultiplier: 1,
+    depthShieldMultiplier: 0.4,
     
     // Floor for quiet markets with near-zero volume.
     depthShieldMinUsdc: 5000,
@@ -19,6 +19,16 @@ export const config: Config = {
     // and ASK-only quoting unwinds the position gradually instead.
     // Example: filled at 0.52 → abort dump if best bid < 0.50.
     maxDumpSlippage: 0.025,
+
+    // Periodic cancel-and-repost. Every 30s per market, offset by a deterministic
+    // per-market random number of seconds in [1, 29], so the fleet isn't synced
+    // and no market fires at the :00 reward-snapshot second. Bounds FIFO queue
+    // staleness (other LPs cancel ahead of us without WS notification), which
+    // directly reduces unwanted-fill rate when combined with the depth shield.
+    // Set intervalMs: 0 to disable.
+    periodicRepost: {
+      intervalMs: 30_000,
+    },
   },
 
   // ─── Unwind engine ───────────────────────────────────────────────
@@ -43,7 +53,7 @@ export const config: Config = {
     pollIntervalMs: 15 * 60 * 1_000, // 15 min — full refresh
     fastScanIntervalMs: 2 * 60 * 1_000,     // 2 min — book-only re-evaluate of active set
     minRatePerDay: 50,              // skip micro-reward markets
-    maxActiveMarkets: 15,
+    maxActiveMarkets: 10,
 
     // Category filter: one API call is made per slug (results are rate-sorted
     // per slug — combining them in a single request breaks the sort order).

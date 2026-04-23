@@ -87,6 +87,26 @@ export type LpConfig = {
    * Suggested: 0.25 (25% max slippage from fill price).
    */
   maxDumpSlippage: number;
+  /**
+   * Periodic cancel-and-repost interval in milliseconds. Every `intervalMs` the
+   * order manager cancels all resting LP orders for a market and lets the next
+   * reconcile tick place fresh ones. This bounds how long our order can be
+   * queue-stale (other LPs cancel ahead of us without WS notification, so our
+   * FIFO position silently degrades over time).
+   *
+   * Each market's timer is offset by a deterministic per-market number of
+   * seconds inside `[1, intervalSec - 1]`, so the fleet never re-posts in
+   * lockstep AND never fires at `:00` where reward snapshots are more obvious.
+   *
+   * Set `intervalMs: 0` (or any non-positive value) to disable periodic repost
+   * entirely — the bot will keep orders resting indefinitely (pre-2026 behaviour).
+   *
+   * Suggested: 30_000 (30s).
+   */
+  periodicRepost: {
+    /** Base interval in ms between scheduled reposts per market. */
+    intervalMs: number;
+  };
 };
 
 // ─── Order Sizing ────────────────────────────────────────────────────

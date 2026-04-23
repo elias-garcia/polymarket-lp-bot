@@ -64,7 +64,8 @@ export type OrderCancelledEvent = Readonly<{
     | "exchange"
     | "market_disabled"
     | "fill_tripped"   // market tripped due to a fill — cancelling all orders
-    | "shutdown";      // bot shutting down — all open orders cancelled on exit
+    | "shutdown"       // bot shutting down — all open orders cancelled on exit
+    | "periodic";      // periodic cancel-and-repost to bound FIFO queue staleness
   timestamp: Date;
 }>;
 

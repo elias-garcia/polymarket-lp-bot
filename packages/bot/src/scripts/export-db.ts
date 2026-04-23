@@ -6,7 +6,8 @@
  *   node dist/scripts/export-db.js --db-url <url> --out out.json
  */
 
-import { writeFileSync } from "node:fs";
+import { createWriteStream } from "node:fs";
+import type { WriteStream } from "node:fs";
 import { resolve } from "node:path";
 import postgres from "postgres";
 
@@ -92,71 +93,96 @@ const tables = [
   { name: "midpoint_events", orderBy: "id" },
 
   // ── Tick events (can be large — included for completeness) ────
-  { name: "tick_spread_events", orderBy: "id" },
-  { name: "tick_risk_events", orderBy: "id" },
+  // { name: "tick_spread_events", orderBy: "id" },
+  // { name: "tick_risk_events", orderBy: "id" },
 
   // NOTE: wallet_credentials is intentionally excluded — it contains
   // raw API keys and credentials that must never be exported to a file.
 ] as const;
+
+// ─── Helpers ─────────────────────────────────────────────────────
+
+/**
+ * Write a chunk to the stream and wait for it to be consumed.
+ * Uses the callback form of write() rather than the boolean+drain pattern —
+ * no race where 'drain' fires before the listener is attached.
+ */
+function writeChunk(stream: WriteStream, chunk: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    stream.write(chunk, (err) => (err ? reject(err) : resolve()));
+  });
+}
 
 // ─── Export ──────────────────────────────────────────────────────
 
 async function main(): Promise<void> {
   console.log("Exporting LP bot data...\n");
 
-  const result: Record<string, unknown[]> = {};
+  const out = createWriteStream(outPath, { encoding: "utf-8" });
+  await writeChunk(out, "{\n");
+
+  const counts: Record<string, number> = {};
+  let first = true;
 
   for (const table of tables) {
+    let rows: unknown[] = [];
     try {
-      const rows = await sql_client.unsafe(
+      rows = (await sql_client.unsafe(
         `SELECT * FROM ${table.name} ORDER BY ${table.orderBy} ASC`,
-      );
-      result[table.name] = rows;
+      )) as unknown[];
+      counts[table.name] = rows.length;
       console.log(`  ${table.name}: ${String(rows.length)} rows`);
     } catch {
       console.log(`  ${table.name}: SKIPPED (table may not exist yet)`);
-      result[table.name] = [];
+      counts[table.name] = 0;
     }
+
+    // Write this table as its own JSON key-value. Each table gets its own
+    // JSON.stringify call, so no single string exceeds the V8 ~512 MB limit.
+    const key = `${first ? "" : ",\n"}  ${JSON.stringify(table.name)}: `;
+    await writeChunk(out, key + JSON.stringify(rows));
+    first = false;
+
+    // Let the row array be garbage-collected before the next table — otherwise
+    // peak RSS grows by every table's size summed together.
+    rows = [];
   }
 
+  await writeChunk(out, "\n}\n");
+  await new Promise<void>((resolve, reject) => {
+    out.end((err?: Error | null) => (err ? reject(err) : resolve()));
+  });
+
   // ── Summary stats ────────────────────────────────────────────
-  const fills = result["fill_events"] ?? [];
-  const placed = result["order_placed_events"] ?? [];
-  const cancelled = result["order_cancelled_events"] ?? [];
-  const circuits = result["circuit_tripped_events"] ?? [];
-  const lpSpreads = result["lp_spread_events"] ?? [];
-  const midpoints = result["midpoint_events"] ?? [];
-  const scannerRuns = result["scanner_run_events"] ?? [];
-  const positionsOpened = result["position_opened_events"] ?? [];
-  const positionsDumped = result["position_dumped_events"] ?? [];
-  const phaseChanges = result["market_phase_log"] ?? [];
-  const rewardFetches = result["reward_earnings_fetched_events"] ?? [];
-  const scheduleStarts = result["schedule_event_started_events"] ?? [];
-  const preGameExits = result["schedule_pre_game_exit_events"] ?? [];
+  const get = (k: string): number => counts[k] ?? 0;
   console.log("\n── Summary ──");
-  console.log(`  Midpoint updates:     ${String(midpoints.length)}`);
-  console.log(`  LP spreads calc'd:    ${String(lpSpreads.length)}`);
-  console.log(`  Orders placed:        ${String(placed.length)}`);
-  console.log(`  Orders filled:        ${String(fills.length)}`);
-  console.log(`  Orders cancelled:     ${String(cancelled.length)}`);
-  console.log(`  Positions opened:     ${String(positionsOpened.length)}`);
-  console.log(`  Positions dumped:     ${String(positionsDumped.length)}`);
-  console.log(`  Circuit trips:        ${String(circuits.length)}`);
-  console.log(`  Scanner runs:         ${String(scannerRuns.length)}`);
-  console.log(`  Phase transitions:    ${String(phaseChanges.length)}`);
-  console.log(`  Reward fetches:       ${String(rewardFetches.length)}`);
-  console.log(`  Schedule starts:      ${String(scheduleStarts.length)}`);
-  console.log(`  Pre-game exits:       ${String(preGameExits.length)}`);
+  console.log(`  Midpoint updates:     ${String(get("midpoint_events"))}`);
+  console.log(`  LP spreads calc'd:    ${String(get("lp_spread_events"))}`);
+  console.log(`  Orders placed:        ${String(get("order_placed_events"))}`);
+  console.log(`  Orders filled:        ${String(get("fill_events"))}`);
+  console.log(`  Orders cancelled:     ${String(get("order_cancelled_events"))}`);
+  console.log(`  Positions opened:     ${String(get("position_opened_events"))}`);
+  console.log(`  Positions dumped:     ${String(get("position_dumped_events"))}`);
+  console.log(`  Circuit trips:        ${String(get("circuit_tripped_events"))}`);
+  console.log(`  Scanner runs:         ${String(get("scanner_run_events"))}`);
+  console.log(`  Phase transitions:    ${String(get("market_phase_log"))}`);
+  console.log(`  Reward fetches:       ${String(get("reward_earnings_fetched_events"))}`);
+  console.log(`  Schedule starts:      ${String(get("schedule_event_started_events"))}`);
+  console.log(`  Pre-game exits:       ${String(get("schedule_pre_game_exit_events"))}`);
 
-  // ── Write JSON ───────────────────────────────────────────────
-
-  writeFileSync(outPath, JSON.stringify(result, null, 2) + "\n", "utf-8");
   console.log(`\nWrote ${outPath}`);
 
-  await sql_client.end();
+  // Bounded disconnect — in postgres.js v3, sql.end() without a timeout can
+  // wait for idle connections; `{ timeout: 5 }` force-closes after 5s.
+  await sql_client.end({ timeout: 5 });
 }
 
-main().catch((err: unknown) => {
+main().catch(async (err: unknown) => {
   console.error("Export failed:", err);
+  try {
+    await sql_client.end({ timeout: 5 });
+  } catch {
+    // ignore
+  }
   process.exit(1);
 });

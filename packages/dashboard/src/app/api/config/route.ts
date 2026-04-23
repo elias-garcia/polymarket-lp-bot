@@ -124,6 +124,9 @@ export async function POST(request: Request): Promise<Response> {
         anomalyThreshold: String(body.anomalyThreshold),
         tickIntervalMs: Number(body.tickIntervalMs),
         unwindIntervalMs: Number(body.unwindIntervalMs),
+        // Nullable: null → hardcoded default; 0 → feature disabled; >0 → repost interval.
+        periodicRepostIntervalMs: body.periodicRepostIntervalMs != null
+          ? Number(body.periodicRepostIntervalMs) : null,
       })
       .returning({ id: schema.botConfig.id });
 

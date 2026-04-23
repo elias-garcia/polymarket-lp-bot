@@ -1,6 +1,8 @@
 "use client";
 
+import { useState } from "react";
 import useSWR from "swr";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { cn, fmtTokenSize, fmtUsdc, fmtCents } from "@/lib/utils";
@@ -26,7 +28,8 @@ type CancelReason =
   | "depth_change"
   | "fill_tripped"
   | "exchange"
-  | "shutdown";
+  | "shutdown"
+  | "periodic";
 
 type CancelledOrder = {
   id: number;
@@ -66,11 +69,13 @@ type DumpedOrder = {
 type AnyOrder = PlacedOrder | CancelledOrder | FilledOrder | DumpedOrder;
 
 type OrdersData = {
-  placed: PlacedOrder[];
-  cancelled: CancelledOrder[];
-  filled: FilledOrder[];
-  dumped: DumpedOrder[];
-  all: AnyOrder[];
+  items: AnyOrder[];
+  page: number;
+  pageSize: number;
+  totalCount: number;
+  totalPages: number;
+  availableReasons: Array<{ reason: string; count: number }>;
+  reasonFilter: string;
   stats: {
     placedCount: number;
     cancelledCount: number;
@@ -80,7 +85,7 @@ type OrdersData = {
 };
 
 const CANCEL_REASON_STYLES: Record<CancelReason, { label: string; className: string }> = {
-  stale:           { label: "Stale",           className: "bg-secondary text-muted-foreground" },
+  stale:           { label: "Stale",            className: "bg-secondary text-muted-foreground" },
   drift:           { label: "Drift",            className: "bg-amber-500/15 text-amber-500" },
   depth_change:    { label: "Depth Change",     className: "bg-cyan-500/15 text-cyan-500" },
   circuit_breaker: { label: "Circuit Breaker",  className: "bg-rose-500/15 text-rose-500" },
@@ -88,7 +93,13 @@ const CANCEL_REASON_STYLES: Record<CancelReason, { label: string; className: str
   market_disabled: { label: "Market Disabled",  className: "bg-orange-500/15 text-orange-500" },
   exchange:        { label: "Exchange",         className: "bg-blue-500/15 text-blue-400" },
   shutdown:        { label: "Shutdown",         className: "bg-violet-500/15 text-violet-400" },
+  periodic:        { label: "Periodic",         className: "bg-indigo-500/15 text-indigo-400" },
 };
+
+function reasonLabel(reason: string): string {
+  const style = CANCEL_REASON_STYLES[reason as CancelReason];
+  return style?.label ?? reason;
+}
 
 function CancelReasonBadge({ reason }: { reason: string }): React.JSX.Element {
   const style = CANCEL_REASON_STYLES[reason as CancelReason];
@@ -110,13 +121,34 @@ function fetcher<T>(url: string): Promise<T> {
   return fetch(url).then((r) => r.json() as Promise<T>);
 }
 
+const PAGE_SIZE_OPTIONS = [25, 50, 100, 200] as const;
+
 export function OrdersView(): React.JSX.Element {
-  const { data, isLoading } = useSWR<OrdersData>("/api/orders?limit=200", fetcher, {
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(50);
+  const [reason, setReason] = useState<string>("all");
+
+  const qs = new URLSearchParams({
+    page: String(page),
+    pageSize: String(pageSize),
+    reason,
+  });
+  const { data, isLoading } = useSWR<OrdersData>(`/api/orders?${qs.toString()}`, fetcher, {
     refreshInterval: 10_000,
+    keepPreviousData: true,
   });
 
-  const all = data?.all ?? [];
+  const items = data?.items ?? [];
   const stats = data?.stats;
+  const totalCount = data?.totalCount ?? 0;
+  const totalPages = data?.totalPages ?? 1;
+  const currentPage = data?.page ?? page;
+  const availableReasons = data?.availableReasons ?? [];
+
+  const firstRow = totalCount === 0 ? 0 : (currentPage - 1) * pageSize + 1;
+  const lastRow = Math.min(currentPage * pageSize, totalCount);
+
+  const resetToPage1 = () => setPage(1);
 
   return (
     <div className="space-y-4">
@@ -139,11 +171,70 @@ export function OrdersView(): React.JSX.Element {
         )}
       </div>
 
+      {/* Filter + page-size controls */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-wrap items-center gap-2">
+          <label className="text-sm text-muted-foreground" htmlFor="reason-filter">
+            Reason
+          </label>
+          <select
+            id="reason-filter"
+            value={reason}
+            onChange={(e) => {
+              setReason(e.target.value);
+              resetToPage1();
+            }}
+            className={cn(
+              "h-8 rounded-md border border-input bg-background px-2 text-sm text-foreground",
+              "focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-1",
+            )}
+          >
+            <option value="all">All events</option>
+            {availableReasons.map((r) => (
+              <option key={r.reason} value={r.reason}>
+                {reasonLabel(r.reason)} ({r.count})
+              </option>
+            ))}
+          </select>
+          {reason !== "all" && (
+            <button
+              type="button"
+              onClick={() => { setReason("all"); resetToPage1(); }}
+              className="text-xs text-muted-foreground underline hover:text-foreground"
+            >
+              clear
+            </button>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          <label className="text-sm text-muted-foreground" htmlFor="page-size">
+            Rows per page
+          </label>
+          <select
+            id="page-size"
+            value={pageSize}
+            onChange={(e) => {
+              setPageSize(Number(e.target.value));
+              resetToPage1();
+            }}
+            className={cn(
+              "h-8 rounded-md border border-input bg-background px-2 text-sm text-foreground",
+              "focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-1",
+            )}
+          >
+            {PAGE_SIZE_OPTIONS.map((n) => (
+              <option key={n} value={n}>{n}</option>
+            ))}
+          </select>
+        </div>
+      </div>
+
       <Card className="overflow-hidden">
-        {isLoading ? (
+        {isLoading && !data ? (
           <p className="p-5 text-base text-muted-foreground">Loading…</p>
         ) : (
-          <div className="overflow-x-auto md:overflow-auto md:max-h-[calc(100vh-10rem)]">
+          <div className="overflow-x-auto md:overflow-auto md:max-h-[calc(100vh-14rem)]">
             <table className="w-full text-base">
               <thead className="sticky top-0 z-10">
                 <tr className="border-b bg-muted/30 backdrop-blur-sm">
@@ -157,7 +248,14 @@ export function OrdersView(): React.JSX.Element {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/50">
-                {all.map((order) => {
+                {items.length === 0 && (
+                  <tr>
+                    <td colSpan={7} className="px-4 py-6 text-center text-sm text-muted-foreground">
+                      No orders match the current filter.
+                    </td>
+                  </tr>
+                )}
+                {items.map((order) => {
                   const timeCell = (
                     <td className="px-4 py-2 text-sm text-muted-foreground whitespace-nowrap">
                       {new Date(order.timestamp).toLocaleTimeString()}
@@ -289,6 +387,48 @@ export function OrdersView(): React.JSX.Element {
           </div>
         )}
       </Card>
+
+      {/* Pagination footer */}
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <p className="text-xs text-muted-foreground tabular-nums">
+          {totalCount === 0
+            ? "0 rows"
+            : `${firstRow.toLocaleString()}–${lastRow.toLocaleString()} of ${totalCount.toLocaleString()}`}
+        </p>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={currentPage <= 1}
+            onClick={() => setPage((p) => Math.max(1, p - 1))}
+            className={cn(
+              "inline-flex h-8 items-center gap-1 rounded-md border border-input px-2.5 text-sm",
+              "hover:bg-secondary transition-colors",
+              "disabled:opacity-40 disabled:cursor-not-allowed",
+            )}
+            aria-label="Previous page"
+          >
+            <ChevronLeft className="h-4 w-4" />
+            Prev
+          </button>
+          <span className="text-sm tabular-nums text-muted-foreground">
+            Page {currentPage} / {totalPages}
+          </span>
+          <button
+            type="button"
+            disabled={currentPage >= totalPages}
+            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+            className={cn(
+              "inline-flex h-8 items-center gap-1 rounded-md border border-input px-2.5 text-sm",
+              "hover:bg-secondary transition-colors",
+              "disabled:opacity-40 disabled:cursor-not-allowed",
+            )}
+            aria-label="Next page"
+          >
+            Next
+            <ChevronRight className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

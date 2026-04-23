@@ -81,6 +81,11 @@ export type BotConfigRow = {
   anomalyThreshold: string;
   tickIntervalMs: number;
   unwindIntervalMs: number;
+  /**
+   * Periodic cancel-and-repost interval in milliseconds.
+   * null → use hardcoded default; 0 → feature disabled; >0 → repost every N ms.
+   */
+  periodicRepostIntervalMs: number | null;
 };
 
 /** Values required to insert a new bot-config row. */
@@ -715,6 +720,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         anomalyThreshold: r.anomalyThreshold,
         tickIntervalMs: r.tickIntervalMs,
         unwindIntervalMs: r.unwindIntervalMs,
+        periodicRepostIntervalMs: r.periodicRepostIntervalMs ?? null,
       };
     },
 
@@ -742,6 +748,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           anomalyThreshold: cfg.anomalyThreshold,
           tickIntervalMs: cfg.tickIntervalMs,
           unwindIntervalMs: cfg.unwindIntervalMs,
+          periodicRepostIntervalMs: cfg.periodicRepostIntervalMs ?? null,
         })
         .returning({ id: schema.botConfig.id });
       return rows[0]!.id;
