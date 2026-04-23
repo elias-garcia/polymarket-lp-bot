@@ -82,6 +82,13 @@ export type FetchTrades12hOptions = {
   fetchImpl?: typeof fetch;
   /** Injectable "now" in seconds (defaults to Date.now()/1000). Test-only. */
   nowSec?: number;
+  /**
+   * Optional logger. When supplied, each failure mode (first-page error,
+   * later-page error, non-array body) emits a warn-level record with the
+   * HTTP status / thrown error / payload shape so we can diagnose why
+   * `data-api.polymarket.com/trades` is refusing us in production.
+   */
+  log?: LogAdapter;
 };
 
 /**
@@ -120,7 +127,7 @@ export type Trades12hResult = {
  */
 export async function fetchTrades12h(
   conditionId: string,
-  { fetchImpl = fetch, nowSec = Date.now() / 1000 }: FetchTrades12hOptions = {},
+  { fetchImpl = fetch, nowSec = Date.now() / 1000, log }: FetchTrades12hOptions = {},
 ): Promise<Trades12hResult | undefined> {
   const cutoffSec = nowSec - FILL_RISK_WINDOW_SEC;
   const collected: RawFillRiskTrade[] = [];
@@ -137,18 +144,47 @@ export async function fetchTrades12h(
     try {
       const res = await fetchImpl(url);
       if (!res.ok) {
+        log?.warn(
+          {
+            conditionId,
+            offset,
+            status: res.status,
+            statusText: res.statusText,
+            stage: offset === 0 ? "first_page" : "later_page",
+          },
+          "fetchTrades12h: non-OK response from data-api",
+        );
         if (offset === 0) return undefined;
         // Subsequent-page failure — we cannot verify coverage so treat as
         // incomplete rather than silently trusting a partial window.
         return { trades: collected, complete: false };
       }
       json = await res.json();
-    } catch {
+    } catch (err) {
+      log?.warn(
+        {
+          conditionId,
+          offset,
+          errorClass: err instanceof Error ? err.constructor.name : typeof err,
+          errorMessage: err instanceof Error ? err.message : String(err),
+          stage: offset === 0 ? "first_page" : "later_page",
+        },
+        "fetchTrades12h: fetch threw",
+      );
       if (offset === 0) return undefined;
       return { trades: collected, complete: false };
     }
 
     if (!Array.isArray(json)) {
+      log?.warn(
+        {
+          conditionId,
+          offset,
+          bodyType: typeof json,
+          stage: offset === 0 ? "first_page" : "later_page",
+        },
+        "fetchTrades12h: response body was not a JSON array",
+      );
       if (offset === 0) return undefined;
       return { trades: collected, complete: false };
     }
@@ -1499,7 +1535,7 @@ export function createHttpRewardsAdapter({
           // Trade fetch internally paginates up to the 10k API cap.
           const [clobResult, trades12h] = await Promise.all([
             clobAdapter.getMarket(market.conditionId),
-            fetchTrades12h(market.conditionId),
+            fetchTrades12h(market.conditionId, { log }),
           ]);
 
           // Unpack the discriminated union so we retain the failure reason when

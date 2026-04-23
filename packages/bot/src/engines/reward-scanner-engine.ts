@@ -246,7 +246,7 @@ export function createRewardScannerEngine({
       } else if (sk.reason === "thin_dump_book") {
         outcomeDetail = "bid book too thin to dump safely after a fill";
       } else if (sk.reason === "incomplete_volume_data") {
-        outcomeDetail = "24h trade history truncated — cannot size shield safely";
+        outcomeDetail = "12h trade history truncated — cannot size shield safely";
       }
       rows.push({
         marketId: sk.conditionId,
