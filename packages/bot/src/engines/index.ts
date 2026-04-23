@@ -30,5 +30,4 @@ export { createUnwindEngine } from "./unwind-engine";
 // Reused as-is from MM bot (copy these files from polymarket-mm-bot):
 export { createDataFeedEngine, type DataFeedEngine, type BookSide } from "./data-feed-engine";
 export { createSnapshotEngine } from "./snapshot-engine";
-export { createCircuitBreakerEngine } from "./circuit-breaker-engine";
 export { createTickEngine } from "./tick-engine";

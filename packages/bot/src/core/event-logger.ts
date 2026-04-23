@@ -56,12 +56,6 @@ export function createEventLogger({
     "position:dumped": (e: BotEvents["position:dumped"][0]) => {
       db.insertPositionDumpedEvent(e).catch(err("position:dumped"));
     },
-    "circuit:tripped": (e: BotEvents["circuit:tripped"][0]) => {
-      db.insertCircuitTrippedEvent(e).catch(err("circuit:tripped"));
-    },
-    "circuit:reset": (e: BotEvents["circuit:reset"][0]) => {
-      db.insertCircuitResetEvent(e).catch(err("circuit:reset"));
-    },
     "market:phase-changed": (e: BotEvents["market:phase-changed"][0]) => {
       db.insertMarketPhaseChangedEvent(e).catch(err("market:phase-changed"));
     },
@@ -93,8 +87,6 @@ export function createEventLogger({
   bus.on("lp:dump-completed", handlers["lp:dump-completed"]);
   bus.on("position:opened", handlers["position:opened"]);
   bus.on("position:dumped", handlers["position:dumped"]);
-  bus.on("circuit:tripped", handlers["circuit:tripped"]);
-  bus.on("circuit:reset", handlers["circuit:reset"]);
   bus.on("market:phase-changed", handlers["market:phase-changed"]);
   bus.on("market:removed", handlers["market:removed"]);
   bus.on("market:fill-tripped", handlers["market:fill-tripped"]);
@@ -113,8 +105,6 @@ export function createEventLogger({
       bus.off("lp:dump-completed", handlers["lp:dump-completed"]);
       bus.off("position:opened", handlers["position:opened"]);
       bus.off("position:dumped", handlers["position:dumped"]);
-      bus.off("circuit:tripped", handlers["circuit:tripped"]);
-      bus.off("circuit:reset", handlers["circuit:reset"]);
       bus.off("market:phase-changed", handlers["market:phase-changed"]);
       bus.off("market:removed", handlers["market:removed"]);
       bus.off("market:fill-tripped", handlers["market:fill-tripped"]);

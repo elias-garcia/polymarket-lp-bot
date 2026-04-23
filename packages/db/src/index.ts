@@ -94,38 +94,6 @@ export const orderCancelledEvents = pgTable(
   ],
 );
 
-// ─── circuit:tripped ─────────────────────────────────────────────
-
-export const circuitTrippedEvents = pgTable(
-  "circuit_tripped_events",
-  {
-    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
-    marketId: text("market_id").notNull(),
-    reason: text("reason").notNull(),
-    details: text("details").notNull(),
-    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    index("idx_circuit_tripped_market").on(table.marketId),
-    index("idx_circuit_tripped_timestamp").on(table.timestamp),
-  ],
-);
-
-// ─── circuit:reset ───────────────────────────────────────────────
-
-export const circuitResetEvents = pgTable(
-  "circuit_reset_events",
-  {
-    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
-    marketId: text("market_id").notNull(),
-    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    index("idx_circuit_reset_market").on(table.marketId),
-    index("idx_circuit_reset_timestamp").on(table.timestamp),
-  ],
-);
-
 // ═══════════════════════════════════════════════════════════════════
 // Market Runtime State — actual state written by bot only
 // ═══════════════════════════════════════════════════════════════════
@@ -136,12 +104,8 @@ export const marketRuntimeState = pgTable("market_runtime_state", {
   marketId: text("market_id").primaryKey(),
   // LP bot is BUY-only; any acquired YES inventory is dumped immediately via
   // FAK and the market is FILL_TRIPPED, so we do not persist token balances
-  // or P&L. Only midpoint + circuit-breaker state are restored across runs.
+  // or P&L. Only midpoint is restored across runs.
   midpoint: numeric("midpoint").notNull().default("0"),
-  // Circuit breaker (per-market anomaly only)
-  tripped: boolean("tripped").notNull().default(false),
-  reason: text("reason"),
-  trippedAt: timestamp("tripped_at", { withTimezone: true }),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 });
 
@@ -308,6 +272,12 @@ export const lpDumpCompletedEvents = pgTable(
     size: numeric("size").notNull(),
     /** Absolute spread cost = |avgFillPrice - dumpPrice| × size. */
     spreadCost: numeric("spread_cost").notNull(),
+    /**
+     * On-chain settlement tx hash(es) from the WS MINED message (FAK path)
+     * or the WS CONFIRMED message (passive-ASK path). Nullable for pre-
+     * migration rows (added in 0005_add_dump_tx_hashes).
+     */
+    transactionHashes: text("transaction_hashes").array(),
     timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -352,9 +322,23 @@ export const positionDumpedEvents = pgTable(
   "position_dumped_events",
   {
     id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
+    /**
+     * The order ID that executed the dump. For FAK (taker) dumps this is the
+     * unwind-engine's market-order ID; for passive-ASK (maker) fills, this is
+     * the resting order ID. Pairs with `lp_dump_completed_events` rows via
+     * (tokenId, timestamp) and gives a direct join to `fill_events` /
+     * `order_placed_events` / `order_cancelled_events`. Nullable for
+     * pre-migration rows (added in 0005_add_dump_tx_hashes).
+     */
+    orderId: text("order_id"),
     tokenId: text("token_id").notNull(),
     size: numeric("size").notNull(),
     dumpPrice: numeric("dump_price").notNull(),
+    /**
+     * On-chain settlement tx hash(es). Nullable for pre-migration rows
+     * (added in 0005_add_dump_tx_hashes).
+     */
+    transactionHashes: text("transaction_hashes").array(),
     timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
@@ -364,8 +348,9 @@ export const positionDumpedEvents = pgTable(
 );
 
 // ─── market:removed ───────────────────────────────────────────────
-// Written when a market is evicted — by the reward scanner, circuit breaker,
-// or any other engine. Useful for auditing why a market stopped quoting.
+// Written when a market is evicted — by the reward scanner, event-schedule
+// engine (midpoint out of safe range), or any other engine. Useful for
+// auditing why a market stopped quoting.
 
 export const marketRemovedEvents = pgTable(
   "market_removed_events",
@@ -608,13 +593,18 @@ export const botConfig = pgTable("bot_config", {
   maxMakerFeeBps: integer("max_maker_fee_bps"),
   hysteresisMarginPct: numeric("hysteresis_margin_pct"),
 
-  // ── Risk ─────────────────────────────────────────────────────────
-  anomalyCooldownMs: integer("anomaly_cooldown_ms").notNull(),
-  anomalyThreshold: numeric("anomaly_threshold").notNull(),
-
   // ── Timing ───────────────────────────────────────────────────────
   tickIntervalMs: integer("tick_interval_ms").notNull(),
   unwindIntervalMs: integer("unwind_interval_ms").notNull(),
+
+  // ── Unwind engine ────────────────────────────────────────────────
+  /**
+   * Phase-1 passive ASK time budget in milliseconds.
+   * Null → use hardcoded default (90 min).
+   * >0   → if the passive ASK hasn't fully filled within this window the
+   *        engine escalates to a Phase-2 FAK dump regardless of slippage.
+   */
+  passiveUnwindTimeoutMs: integer("passive_unwind_timeout_ms"),
 });
 
 // ─── Bot control (supervisor singleton) ──────────────────────────────────

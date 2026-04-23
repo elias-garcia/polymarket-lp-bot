@@ -6,6 +6,7 @@ import type { NotifierAdapter } from "../adapters/notifier";
 import type { LogAdapter } from "../domain/log";
 import type { Engine } from "./index";
 import { computeWeightedFillPrice, computeFillCost } from "../pure/fill-math";
+import { parseWsTimestamp } from "../pure/time";
 
 type TradeMessage = Extract<UserMessage, { event_type: "trade" }>;
 
@@ -200,7 +201,9 @@ export function createFillHandlerEngine({
         totalSize: msg.size,
         side: takerEntry.side,
         phaseAtMatch: market.phase,
-        matchTimestamp: new Date(msg.timestamp),
+        matchTimestamp: parseWsTimestamp(msg.timestamp, (raw) =>
+          log.warn({ raw, tradeId: msg.id, path: "A.matchTimestamp" }, "Fill handler: unparseable WS timestamp — defaulted to now()"),
+        ),
       });
       return;
     }
@@ -257,7 +260,9 @@ export function createFillHandlerEngine({
       totalSize,
       side,
       phaseAtMatch: market.phase,
-      matchTimestamp: new Date(msg.timestamp),
+      matchTimestamp: parseWsTimestamp(msg.timestamp, (raw) =>
+        log.warn({ raw, tradeId: msg.id, path: "B.matchTimestamp" }, "Fill handler: unparseable WS timestamp — defaulted to now()"),
+      ),
     });
   }
 
@@ -332,7 +337,9 @@ export function createFillHandlerEngine({
         spreadCost: actualSpreadCost,
         // Use the WS tx hash if present; fall back to the one from the HTTP response.
         transactionHashes: txHash ? [txHash] : [...dumpPending.transactionHashes],
-        timestamp: new Date(msg.timestamp),
+        timestamp: parseWsTimestamp(msg.timestamp, (raw) =>
+          log.warn({ raw, tradeId: msg.id, path: "dump.MINED" }, "Fill handler: unparseable WS timestamp — defaulted to now()"),
+        ),
       });
       return;
     }
@@ -382,6 +389,9 @@ export function createFillHandlerEngine({
     );
 
     // Emit one order:filled per individual maker order (granular event log).
+    const confirmedTs = parseWsTimestamp(msg.timestamp, (raw) =>
+      log.warn({ raw, tradeId: msg.id, path: "CONFIRMED" }, "Fill handler: unparseable WS timestamp — defaulted to now()"),
+    );
     for (const fill of pending.fills) {
       bus.emit("order:filled", {
         orderId: fill.orderId,
@@ -391,12 +401,17 @@ export function createFillHandlerEngine({
         price: fill.price,
         filledSize: fill.size,
         transactionHash: txHash,
-        timestamp: new Date(msg.timestamp),
+        timestamp: confirmedTs,
       });
     }
 
     // Read current phase — could differ from phaseAtMatch if another fill landed first.
     const currentPhase = store.getState().markets[pending.marketId]?.phase ?? pending.phaseAtMatch;
+    // For SELL (passive ASK drain) we emit a single position:dumped / lp:dump-completed pair
+    // per CONFIRMED trade. In practice the bot only maintains one passive ASK per tokenId,
+    // so there is a single resting maker order per trade — we pass its ID through for
+    // correlation. (If pending.fills is somehow empty we fall back to empty string.)
+    const makerOrderId = pending.fills[0]?.orderId ?? "";
     tripAndRecord({
       marketId: pending.marketId,
       tokenId: pending.tokenId,
@@ -408,6 +423,9 @@ export function createFillHandlerEngine({
       price: pending.avgPrice,
       size: pending.totalSize,
       currentPhase,
+      orderId: makerOrderId,
+      transactionHash: txHash,
+      timestamp: confirmedTs,
     });
   }
 
@@ -454,7 +472,9 @@ export function createFillHandlerEngine({
         minOrderSize: dumpPending.minOrderSize,
         size: dumpPending.originalSize,
         price: dumpPending.avgFillPrice,
-        timestamp: new Date(msg.timestamp),
+        timestamp: parseWsTimestamp(msg.timestamp, (raw) =>
+          log.warn({ raw, tradeId: msg.id, path: "dump.FAILED" }, "Fill handler: unparseable WS timestamp — defaulted to now()"),
+        ),
       });
       void notifier.notify(
         `⚠️ <b>Dump failed on-chain</b> — position restored, will retry\n` +
@@ -480,7 +500,28 @@ export function createFillHandlerEngine({
 
   // ─── Helpers ─────────────────────────────────────────────────────
 
-  /** Emit market:fill-tripped (once) + position:opened. */
+  /**
+   * Route a CONFIRMED fill to the right set of domain events.
+   *
+   * BUY fills (original LP entry):
+   *   - emit market:phase-changed → FILL_TRIPPED (first fill only)
+   *   - emit market:fill-tripped
+   *   - emit position:opened
+   *
+   * SELL fills (passive ASK drain posted by the unwind engine):
+   *   - the market is already FILL_TRIPPED from the original BUY, so no
+   *     phase events are emitted.
+   *   - emit position:dumped so reducePositionDumped subtracts the matched
+   *     size (deleting the entry at dust).
+   *   - emit lp:dump-completed so the DB writer records the settlement and
+   *     the notifier publishes the Telegram confirmation.
+   *   - send a notifier message for visibility — passive drains can occur
+   *     over minutes, so operators benefit from a per-fill ping.
+   *
+   * FAK-based dumps are handled by the parallel `pendingDumpByOrderId` path
+   * (the taker orderId matches our dump submission, not a maker order), so
+   * they bypass this function entirely.
+   */
   function tripAndRecord(p: {
     marketId: string;
     tokenId: string;
@@ -492,31 +533,30 @@ export function createFillHandlerEngine({
     price: number;
     size: number;
     currentPhase: import("../domain/state").MarketPhase;
+    /**
+     * For SELL (passive-ASK drain) this is the resting maker order ID —
+     * propagated onto the `position:dumped` event so dump events join cleanly
+     * to fill / order_placed / order_cancelled. Unused for BUY fills.
+     */
+    orderId: string;
+    transactionHash: string;
+    timestamp: Date;
   }): void {
-    const now = new Date();
-
-    if (p.currentPhase !== "FILL_TRIPPED") {
-      bus.emit("market:phase-changed", {
-        marketId: p.marketId,
-        oldPhase: p.currentPhase,
-        newPhase: "FILL_TRIPPED",
-        reason: "fill_tripped",
-        timestamp: now,
-      });
-      bus.emit("market:fill-tripped", {
-        marketId: p.marketId,
-        timestamp: now,
-      });
-    }
-
-    // The LP bot is BUY-only, so any fill that reaches here opens (or grows)
-    // a long YES position. If `side` is SELL we are flattening an existing
-    // position via a resting ask — that path is handled by position:dumped
-    // in the unwind engine, not here; this engine only fires for fills on
-    // our resting BUYs (and negRisk taker BUYs). We still emit
-    // `position:opened` for any recognised fill — the reducer only grows
-    // positions for BUY-side fills and ignores SELL-side entries.
     if (p.side === "BUY") {
+      if (p.currentPhase !== "FILL_TRIPPED") {
+        bus.emit("market:phase-changed", {
+          marketId: p.marketId,
+          oldPhase: p.currentPhase,
+          newPhase: "FILL_TRIPPED",
+          reason: "fill_tripped",
+          timestamp: p.timestamp,
+        });
+        bus.emit("market:fill-tripped", {
+          marketId: p.marketId,
+          timestamp: p.timestamp,
+        });
+      }
+
       bus.emit("position:opened", {
         marketId: p.marketId,
         tokenId: p.tokenId,
@@ -526,9 +566,59 @@ export function createFillHandlerEngine({
         minOrderSize: p.minOrderSize,
         size: p.size,
         price: p.price,
-        timestamp: now,
+        timestamp: p.timestamp,
       });
+      return;
     }
+
+    // SELL fill — passive ASK drain.
+    //
+    // Read the open position BEFORE emitting position:dumped so we have the
+    // original avgFillPrice for spread-cost accounting. The reducer subtracts
+    // size on the event; reading after would miss it or return the deleted
+    // entry.
+    const openPosition = store.getState().openPositions[p.tokenId];
+    const avgFillPrice = openPosition?.avgFillPrice ?? p.price;
+    const spreadCost = Math.max(0, (avgFillPrice - p.price) * p.size);
+
+    log.info(
+      {
+        marketId: p.marketId,
+        tokenId: p.tokenId,
+        size: p.size,
+        dumpPrice: p.price.toFixed(4),
+        avgFillPrice: avgFillPrice.toFixed(4),
+        spreadCost: spreadCost.toFixed(4),
+        txHash: p.transactionHash,
+      },
+      "Fill handler: passive ASK drained — emitting position:dumped + lp:dump-completed",
+    );
+
+    bus.emit("position:dumped", {
+      orderId: p.orderId,
+      tokenId: p.tokenId,
+      size: p.size,
+      dumpPrice: p.price,
+      transactionHashes: p.transactionHash ? [p.transactionHash] : [],
+      timestamp: p.timestamp,
+    });
+
+    bus.emit("lp:dump-completed", {
+      marketId: p.marketId,
+      tokenId: p.tokenId,
+      dumpPrice: p.price,
+      size: p.size,
+      spreadCost,
+      transactionHashes: p.transactionHash ? [p.transactionHash] : [],
+      timestamp: p.timestamp,
+    });
+
+    void notifier.notify(
+      `💰 <b>Passive unwind filled</b>\n` +
+      `market: <code>${p.marketId}</code>\n` +
+      `SELL ${p.size.toFixed(2)} YES @ $${p.price.toFixed(4)}\n` +
+      `avg entry: $${avgFillPrice.toFixed(4)}  spread cost: $${spreadCost.toFixed(4)}`,
+    );
   }
 
   // ─── Order Placed Listener ──────────────────────────────────────

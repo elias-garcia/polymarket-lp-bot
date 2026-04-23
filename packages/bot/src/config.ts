@@ -13,30 +13,34 @@ export const config: Config = {
     
     // Floor for quiet markets with near-zero volume.
     depthShieldMinUsdc: 5000,
-    
-    // Maximum slippage tolerated when dumping a filled position.
-    // If the best bid is more than 2.5% below the fill price, the dump is aborted
-    // and ASK-only quoting unwinds the position gradually instead.
-    // Example: filled at 0.52 → abort dump if best bid < 0.50.
-    maxDumpSlippage: 0.025,
 
     // Periodic cancel-and-repost. Every 30s per market, offset by a deterministic
     // per-market random number of seconds in [1, 29], so the fleet isn't synced
     // and no market fires at the :00 reward-snapshot second. Bounds FIFO queue
     // staleness (other LPs cancel ahead of us without WS notification), which
     // directly reduces unwanted-fill rate when combined with the depth shield.
-    // Set intervalMs: 0 to disable.
+    // Set intervalMs: 0 to disable. BUY-side only — unwind SELLs are immune.
     periodicRepost: {
       intervalMs: 30_000,
     },
   },
 
   // ─── Unwind engine ───────────────────────────────────────────────
-  // Poll interval for the unwind loop. Every tick it tries to FAK-dump
-  // every entry in state.openPositions. Shorter = faster exit, more API
-  // traffic; longer = slower exit, more slippage exposure on adverse drift.
+  // Passive-first unwind: post a GTC postOnly SELL at max(bestAsk − 1¢, fillPrice)
+  // and re-quote as the book moves. Escalate to FAK on timeout, panic slippage,
+  // or market lifecycle events. Poll interval doubles as the retry cadence.
   unwind: {
     intervalMs: 5_000,
+
+    // Phase-2 panic trigger: if bestBid < fillPrice × (1 − maxDumpSlippage),
+    // bail on the passive leg and FAK immediately. Also used by the scanner
+    // for expected-cost ranking.
+    maxDumpSlippage: 0.05,
+
+    // Phase-1 time budget (90 min). If the passive ASK hasn't fully filled by
+    // then, escalate to FAK regardless of slippage. Sized for the 24h–8h
+    // quoting window where adverse selection is minimal.
+    passiveUnwindTimeoutMs: 90 * 60 * 1_000,
   },
 
   // ─── Order Sizing ────────────────────────────────────────────────
@@ -79,12 +83,6 @@ export const config: Config = {
 
     // Challenger must beat incumbent by 15% of score to evict it.
     hysteresisMarginPct: 50,
-  },
-
-  // ─── Risk (global hard stops + anomaly cooldown) ─────────────────
-  risk: {
-    anomalyCooldownMs: 300_000,        // 5 min pause after anomaly trip
-    anomalyThreshold: 0.15,            // pause market on 15%+ single-tick midpoint move
   },
 
   // ─── API ─────────────────────────────────────────────────────────

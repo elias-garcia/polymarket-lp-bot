@@ -68,7 +68,6 @@ export type Reducer<E extends keyof BotEvents> = (
  * (acquired YES inventory) or — rare — a cross-spread taker match on
  * negRisk. Either way the market is immediately fill-tripped and dumped
  * via FAK, so state doesn't track token balances.
- * Increments dailyFillCount so the circuit breaker can detect fill storms.
  */
 export const reduceOrderFilled: Reducer<"order:filled"> = (state, payload, _config) => {
   const market = getMarket(state, payload.marketId);
@@ -160,31 +159,6 @@ export const reduceOrderCancelled: Reducer<"order:cancelled"> = (state, payload)
   return setMarket(state, payload.marketId, {
     ...market,
     activeOrders: removeOrder(market.activeOrders, payload.orderId),
-  });
-};
-
-export const reduceCircuitTripped: Reducer<"circuit:tripped"> = (state, payload) => {
-  const market = getMarket(state, payload.marketId);
-
-  return setMarket(state, payload.marketId, {
-    ...market,
-    circuitBreaker: {
-      tripped: true,
-      reason: payload.reason,
-      trippedAt: payload.timestamp,
-    },
-  });
-};
-
-export const reduceCircuitReset: Reducer<"circuit:reset"> = (state, payload) => {
-  const market = getMarket(state, payload.marketId);
-  return setMarket(state, payload.marketId, {
-    ...market,
-    circuitBreaker: {
-      tripped: false,
-      reason: undefined,
-      trippedAt: undefined,
-    },
   });
 };
 
@@ -283,8 +257,8 @@ export const reduceMarketsRefreshed: Reducer<"markets:refreshed"> = (state, payl
  * market:removed reducer.
  *
  * Immediately removes the market from marketConfigs (so the tick engine stops
- * ticking it) and sets its phase to DISABLED (so the circuit-breaker, spread
- * engine, and event-schedule engine stop acting on it).
+ * ticking it) and sets its phase to DISABLED (so the spread engine and
+ * event-schedule engine stop acting on it).
  *
  * The market is kept in state.markets so historical P&L is preserved.
  */
@@ -458,12 +432,10 @@ export type StateStore = {
  * Events that should trigger a market snapshot after the reducer runs.
  */
 const SNAPSHOT_TRIGGERS: Partial<
-  Record<keyof BotEvents, "fill" | "dump" | "circuit_trip" | "circuit_reset" | "phase_change">
+  Record<keyof BotEvents, "fill" | "dump" | "phase_change">
 > = {
   "order:filled": "fill",
   "lp:dump-completed": "dump",
-  "circuit:tripped": "circuit_trip",
-  "circuit:reset": "circuit_reset",
   "market:phase-changed": "phase_change",
   "market:fill-tripped": "phase_change",
 };
@@ -519,8 +491,6 @@ export function createStateStore(
   wire("market:phase-changed", reduceMarketPhaseChanged);
   wire("market:removed", reduceMarketRemoved);
   wire("market:fill-tripped", reduceMarketFillTripped);
-  wire("circuit:tripped", reduceCircuitTripped);
-  wire("circuit:reset", reduceCircuitReset);
   wire("markets:refreshed", reduceMarketsRefreshed);
   wire("position:opened", reducePositionOpened);
   wire("position:dumped", reducePositionDumped);

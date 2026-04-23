@@ -81,10 +81,6 @@ const tables = [
   { name: "order_placed_events", orderBy: "id" },
   { name: "order_cancelled_events", orderBy: "id" },
 
-  // ── Risk / circuit breaker ────────────────────────────────────
-  { name: "circuit_tripped_events", orderBy: "id" },
-  { name: "circuit_reset_events", orderBy: "id" },
-
   // ── Schedule / timing ─────────────────────────────────────────
   { name: "schedule_event_started_events", orderBy: "id" },
   { name: "schedule_pre_game_exit_events", orderBy: "id" },
@@ -163,7 +159,6 @@ async function main(): Promise<void> {
   console.log(`  Orders cancelled:     ${String(get("order_cancelled_events"))}`);
   console.log(`  Positions opened:     ${String(get("position_opened_events"))}`);
   console.log(`  Positions dumped:     ${String(get("position_dumped_events"))}`);
-  console.log(`  Circuit trips:        ${String(get("circuit_tripped_events"))}`);
   console.log(`  Scanner runs:         ${String(get("scanner_run_events"))}`);
   console.log(`  Phase transitions:    ${String(get("market_phase_log"))}`);
   console.log(`  Reward fetches:       ${String(get("reward_earnings_fetched_events"))}`);

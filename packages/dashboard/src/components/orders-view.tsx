@@ -22,7 +22,6 @@ type PlacedOrder = {
 
 type CancelReason =
   | "stale"
-  | "circuit_breaker"
   | "market_disabled"
   | "drift"
   | "depth_change"
@@ -88,7 +87,6 @@ const CANCEL_REASON_STYLES: Record<CancelReason, { label: string; className: str
   stale:           { label: "Stale",            className: "bg-secondary text-muted-foreground" },
   drift:           { label: "Drift",            className: "bg-amber-500/15 text-amber-500" },
   depth_change:    { label: "Depth Change",     className: "bg-cyan-500/15 text-cyan-500" },
-  circuit_breaker: { label: "Circuit Breaker",  className: "bg-rose-500/15 text-rose-500" },
   fill_tripped:    { label: "Fill Tripped",     className: "bg-rose-500/15 text-rose-500" },
   market_disabled: { label: "Market Disabled",  className: "bg-orange-500/15 text-orange-500" },
   exchange:        { label: "Exchange",         className: "bg-blue-500/15 text-blue-400" },

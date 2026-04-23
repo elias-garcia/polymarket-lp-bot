@@ -78,8 +78,7 @@ export async function POST(request: Request): Promise<Response> {
     "depthShieldMultiplier", "depthShieldMinUsdc", "maxDumpSlippage",
     "totalCapital", "bypassMinOrderSizeCheck",
     "pollIntervalMs", "minRatePerDay", "maxActiveMarkets",
-    "anomalyCooldownMs", "anomalyThreshold",
-    "tickIntervalMs", "unwindIntervalMs",
+    "tickIntervalMs", "unwindIntervalMs", "passiveUnwindTimeoutMs",
   ] as const;
 
   for (const field of required) {
@@ -120,13 +119,14 @@ export async function POST(request: Request): Promise<Response> {
           ? String(body.hysteresisMarginPct) : null,
         orderSizingTolerancePct: body.orderSizingTolerancePct != null
           ? String(body.orderSizingTolerancePct) : null,
-        anomalyCooldownMs: Number(body.anomalyCooldownMs),
-        anomalyThreshold: String(body.anomalyThreshold),
         tickIntervalMs: Number(body.tickIntervalMs),
         unwindIntervalMs: Number(body.unwindIntervalMs),
         // Nullable: null → hardcoded default; 0 → feature disabled; >0 → repost interval.
         periodicRepostIntervalMs: body.periodicRepostIntervalMs != null
           ? Number(body.periodicRepostIntervalMs) : null,
+        // Nullable: null → hardcoded default (90 min); >0 → Phase-1 passive time budget.
+        passiveUnwindTimeoutMs: body.passiveUnwindTimeoutMs != null
+          ? Number(body.passiveUnwindTimeoutMs) : null,
       })
       .returning({ id: schema.botConfig.id });
 

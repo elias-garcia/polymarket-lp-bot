@@ -3,6 +3,8 @@ import type {
   BotEvents,
   MarketPhaseChangedEvent,
   MarketsRefreshedEvent,
+  MidpointUpdatedEvent,
+  MarketRemovedEvent,
 } from "../domain/events";
 import type { MarketId } from "../domain/market";
 import type { StateStore } from "../core/state";
@@ -12,11 +14,19 @@ import type { Engine } from "./index";
 /**
  * Event Schedule Engine.
  *
- * Responsible for the ELIGIBLE → ACTIVE phase transition only.
+ * Owns two lifecycle transitions:
  *
- * When a new market is added by the reward scanner it starts in ELIGIBLE.
- * Once the data-feed delivers the first midpoint, this engine promotes it
- * to ACTIVE so the LP spread engine begins quoting.
+ *  1. ELIGIBLE → ACTIVE
+ *     When a new market is added by the reward scanner it starts in ELIGIBLE.
+ *     Once the data-feed delivers the first midpoint, this engine promotes it
+ *     to ACTIVE so the LP spread engine begins quoting.
+ *
+ *  2. Midpoint safe-range removal
+ *     If a market's midpoint drifts outside [0.10, 0.90] the market is no
+ *     longer safe to quote (extremes imply an imminent resolution and the
+ *     book can behave erratically). The engine emits `market:phase-changed →
+ *     DISABLED` + `market:removed` with reason "midpoint_out_of_range" so the
+ *     slot can be reused by the scanner for a better market.
  *
  * Note: markets with a start time very close to now are excluded by the
  * scanner's `skipMarketsStartingWithinHours` filter, so there is no need
@@ -69,11 +79,41 @@ export function createEventScheduleEngine({
     }
   }
 
-  function onMidpointUpdated(event: { marketId: MarketId }): void {
+  function onMidpointUpdated(event: MidpointUpdatedEvent): void {
     const state = store.getState();
     const market = state.markets[event.marketId];
-    // Only react to midpoint updates for ELIGIBLE markets.
-    if (market !== undefined && market.phase === "ELIGIBLE") {
+    if (market === undefined) return;
+
+    // ─── Safe-range removal ───────────────────────────────────────
+    // Skip DISABLED markets (already removed) and the first-ever midpoint
+    // (bootstrap from 0 → real price triggers oldPrice === 0).
+    if (market.phase !== "DISABLED" && event.oldPrice !== 0) {
+      if (event.newPrice < 0.10 || event.newPrice > 0.90) {
+        log.warn(
+          { marketId: event.marketId, midpoint: event.newPrice },
+          "Midpoint outside safe range [0.10, 0.90] — removing market",
+        );
+        // Emit phase-changed first so market_phase_log captures the transition.
+        // (market.phase is narrowed to exclude DISABLED by the guard above.)
+        bus.emit("market:phase-changed", {
+          marketId: event.marketId,
+          oldPhase: market.phase,
+          newPhase: "DISABLED",
+          reason: "midpoint_out_of_range",
+          timestamp: new Date(),
+        });
+        const removedEvent: MarketRemovedEvent = {
+          marketId: event.marketId,
+          reason: "midpoint_out_of_range",
+          timestamp: new Date(),
+        };
+        bus.emit("market:removed", removedEvent);
+        return;
+      }
+    }
+
+    // ─── ELIGIBLE → ACTIVE ────────────────────────────────────────
+    if (market.phase === "ELIGIBLE") {
       checkMarket(event.marketId);
     }
   }
@@ -97,7 +137,7 @@ export function createEventScheduleEngine({
     start(): Promise<void> {
       bus.on("midpoint:updated", onMidpointUpdated);
       bus.on("markets:refreshed", onMarketsRefreshed);
-      log.info({}, "Event schedule engine started (ELIGIBLE → ACTIVE transitions only)");
+      log.info({}, "Event schedule engine started (ELIGIBLE → ACTIVE + safe-range removal)");
       return Promise.resolve();
     },
 

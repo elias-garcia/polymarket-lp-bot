@@ -60,12 +60,12 @@ export type OrderCancelledEvent = Readonly<{
     | "stale"          // size changed (capital rebalance) or other non-price reason
     | "drift"          // spread target (best bid/ask) moved
     | "depth_change"   // liquidity at our placement tick changed — shield walk stepped back
-    | "circuit_breaker"
     | "exchange"
     | "market_disabled"
     | "fill_tripped"   // market tripped due to a fill — cancelling all orders
     | "shutdown"       // bot shutting down — all open orders cancelled on exit
-    | "periodic";      // periodic cancel-and-repost to bound FIFO queue staleness
+    | "periodic"       // periodic cancel-and-repost to bound FIFO queue staleness
+    | "unwind_repost"; // unwind engine cancelled a passive SELL ASK to repost or escalate to FAK
   timestamp: Date;
 }>;
 
@@ -182,11 +182,24 @@ export type PositionOpenedEvent = Readonly<{
 }>;
 
 export type PositionDumpedEvent = Readonly<{
+  /**
+   * The CLOB order ID that executed the dump. For FAK (taker) dumps this is
+   * the unwind-engine's market-order ID; for passive-ASK (maker) fills this
+   * is the resting order ID. Gives a direct join from this event to
+   * `fill_events`, `order_placed_events`, and `order_cancelled_events`.
+   */
+  orderId: string;
   tokenId: TokenId;
   /** Size actually matched by the FAK (may be less than attempted). */
   size: number;
   /** Actual matched price (takingAmount / makingAmount from HTTP response). */
   dumpPrice: number;
+  /**
+   * On-chain settlement tx hash(es). FAK path: from the HTTP response's
+   * `transactionsHashes`. Passive-ASK path: from the WS CONFIRMED message.
+   * Empty array if not (yet) known.
+   */
+  transactionHashes: ReadonlyArray<string>;
   timestamp: Date;
 }>;
 
@@ -327,31 +340,11 @@ export type MarketFillTrippedEvent = Readonly<{
   timestamp: Date;
 }>;
 
-// ─── Circuit Breaker Events ──────────────────────────────────────────
-//
-// Only per-market anomaly breaker remains. Portfolio-level hard stops
-// (drawdown, daily loss, exposure cap) were removed — they relied on
-// valuing stranded inventory in portfolio PnL, which caused spurious
-// trips at boot. Per-market FILL_TRIPPED + capital allocator limits
-// already cover the real failure modes.
-
-export type CircuitTrippedEvent = Readonly<{
-  marketId: MarketId;
-  reason: "anomaly";
-  details: string;
-  timestamp: Date;
-}>;
-
-export type CircuitResetEvent = Readonly<{
-  marketId: MarketId;
-  timestamp: Date;
-}>;
-
 // ─── Snapshot & System Events (unchanged) ────────────────────────────
 
 export type SnapshotMarketEvent = Readonly<{
   marketId: MarketId;
-  trigger: "fill" | "dump" | "circuit_trip" | "circuit_reset" | "phase_change";
+  trigger: "fill" | "dump" | "phase_change";
   timestamp: Date;
 }>;
 
@@ -399,9 +392,6 @@ export type BotEvents = {
   "market:phase-changed": [event: MarketPhaseChangedEvent];
   "market:removed": [event: MarketRemovedEvent];
   "market:fill-tripped": [event: MarketFillTrippedEvent];
-  // Circuit breaker
-  "circuit:tripped": [event: CircuitTrippedEvent];
-  "circuit:reset": [event: CircuitResetEvent];
   // System
   "snapshot:market": [event: SnapshotMarketEvent];
   "markets:refreshed": [event: MarketsRefreshedEvent];

@@ -1,0 +1,1 @@
+ALTER TABLE "bot_config" ADD COLUMN "passive_unwind_timeout_ms" integer;

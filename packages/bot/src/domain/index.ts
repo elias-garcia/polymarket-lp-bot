@@ -12,7 +12,6 @@ export type {
 export type { OrderId, OrderStatus, OrderType, Order, Fill, ActiveOrder } from "./order";
 
 export type {
-  CircuitBreakerState,
   MarketPhase,
   LpFillMetrics,
   MarketState,
@@ -32,8 +31,6 @@ export type {
   MarketPhaseChangedEvent,
   MarketRemovedEvent,
   MarketFillTrippedEvent,
-  CircuitTrippedEvent,
-  CircuitResetEvent,
   TickSpreadEvent,
   TickRiskEvent,
 } from "./events";
@@ -43,7 +40,6 @@ export type {
   LpConfig,
   OrderSizingConfig,
   RewardScannerConfig,
-  RiskConfig,
   ApiConfig,
   ChainConfig,
   LpMarketConfig,
