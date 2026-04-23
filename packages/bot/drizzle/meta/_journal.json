@@ -15,6 +15,13 @@
       "when": 1776976772591,
       "tag": "0001_eager_toro",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1776984852876,
+      "tag": "0002_next_inertia",
+      "breakpoints": true
     }
   ]
 }

@@ -1316,24 +1316,13 @@ export function createHttpRewardsAdapter({
       };
     }
 
-    // Guard: skip long-term markets with no scheduled event.
-    // Our strategy depends on knowing the event start time for pre-game exit
-    // and phase transitions. Markets without game_start_time (e.g. tournament
-    // winner props, futures) would sit indefinitely, accumulating fill risk.
-    // Extract to a local so TypeScript narrows the type to `string` for the
-    // subsequent isEventNotStartingTooSoon call.
-    const gameStartTime = clobMarket.gameStartTime;
-    if (!isEventScheduled(gameStartTime)) {
-      log.debug(
-        { conditionId: market.conditionId, title: market.question },
-        "Skipping market — no game_start_time (long-term / futures market)",
-      );
-      return { ok: false, skip: { ...clobBaseSkip, reason: "no_event_schedule" } };
-    }
-
     // Guard: skip markets that start too soon (or have already started).
-    // gameStartTime is narrowed to `string` here by the type predicate above.
-    if (!isEventNotStartingTooSoon(gameStartTime, skipMarketsStartingWithinMs)) {
+    // Long-term / futures markets (null gameStartTime) are INCLUDED — they
+    // have no imminent event to guard against, so the starts_too_soon check
+    // doesn't apply. They still earn rewards, so skipping them would forfeit
+    // volume for no safety benefit.
+    const gameStartTime = clobMarket.gameStartTime;
+    if (isEventScheduled(gameStartTime) && !isEventNotStartingTooSoon(gameStartTime, skipMarketsStartingWithinMs)) {
       const msUntilStart = new Date(gameStartTime).getTime() - Date.now();
       const threshold = skipMarketsStartingWithinMs;
       log.debug(
@@ -1536,6 +1525,125 @@ export function createHttpRewardsAdapter({
     return { ok: true, config };
   }
 
+  /**
+   * Hoisted hard-filter gate. Applied on the slow tick BEFORE fetchTrades12h
+   * so that markets certain to be rejected downstream don't consume /trades
+   * API budget (200 req / 10s Cloudflare cap). Every filter here is also
+   * re-applied inside `evaluate()` — this is purely an optimisation to avoid
+   * wasting one /trades request per doomed market. The skip reasons emitted
+   * here mirror the reasons emitted by evaluate() so the dashboard outcome
+   * columns don't fork.
+   *
+   * Only covers filters derivable from CLOB market + orderbook (no trade
+   * history). Trade-dependent filters (shield_unsatisfiable, thin_dump_book,
+   * incomplete_volume_data) stay in evaluate().
+   */
+  function preFilter(
+    market: RewardMarket,
+    clobMarket: ClobMarket | undefined,
+    clobError: string | undefined,
+    bookData: BookData | undefined,
+    capitalPerMarket: number,
+  ): { proceed: true } | { proceed: false; skip: SkippedMarket } {
+    // volume24h is guaranteed defined here — Phase 2 filtered markets without it.
+    const baseSkip = {
+      conditionId: market.conditionId,
+      title: market.question,
+      rewardScore: market.rewardScore,
+      ratePerDay: market.ratePerDay,
+      competitiveness: market.competitiveness,
+      volume24h: market.volume24h!,
+      rewardsMaxSpread: market.rewardsMaxSpread / 100,
+    } as const;
+
+    if (clobMarket === undefined) {
+      log.warn(
+        { conditionId: market.conditionId, clobError },
+        "Skipping market — CLOB fetch failed or market not found",
+      );
+      return {
+        proceed: false,
+        skip: { ...baseSkip, reason: "clob_failed", ...(clobError !== undefined && { clobError }) },
+      };
+    }
+
+    // rewardsMinSize is guaranteed defined here — Phase 2 filtered markets without it.
+    const rewardsMinSize = market.rewardsMinSize!;
+
+    const clobBase = {
+      ...baseSkip,
+      eventStartTime: clobMarket.gameStartTime,
+      minOrderSize: rewardsMinSize,
+    } as const;
+
+    const yesTokenId = market.yesTokenId ?? clobMarket.yesTokenId;
+    const noTokenId = market.noTokenId ?? clobMarket.noTokenId;
+    if (!yesTokenId || !noTokenId) {
+      return { proceed: false, skip: { ...clobBase, reason: "token_ids" } };
+    }
+
+    const mid = market.midpointPrice;
+    if (mid === undefined || mid <= 0) {
+      const midpointClobError = mid === undefined
+        ? "midpoint price missing from rewards API"
+        : `midpoint price invalid (${mid.toString()})`;
+      return { proceed: false, skip: { ...clobBase, reason: "clob_failed", clobError: midpointClobError } };
+    }
+
+    if (!isMidpointSafeToQuote(mid)) {
+      return { proceed: false, skip: { ...clobBase, reason: "midpoint_out_of_range" } };
+    }
+
+    const capitalCheck = checkCapitalSufficiency(capitalPerMarket, rewardsMinSize, bypassMinOrderSizeCheck);
+    if (!capitalCheck.ok) {
+      return {
+        proceed: false,
+        skip: {
+          ...clobBase,
+          reason: "capital_too_low",
+          minOrderSize: rewardsMinSize,
+          capitalNeeded: capitalCheck.capitalNeeded,
+        },
+      };
+    }
+
+    // Long-term / futures markets (null gameStartTime) are eligible for
+    // rewards — we no longer bail out with no_event_schedule. Only scheduled
+    // markets get the starts_too_soon check applied.
+    const gameStartTime = clobMarket.gameStartTime;
+    if (isEventScheduled(gameStartTime) && !isEventNotStartingTooSoon(gameStartTime, skipMarketsStartingWithinMs)) {
+      return { proceed: false, skip: { ...clobBase, reason: "starts_too_soon" } };
+    }
+
+    // zone_too_narrow — needs the live book. Mirrors the check in evaluate().
+    const bestBidForZone = bookData?.yesBook?.bids?.[0]?.price;
+    const bestAskForZone = bookData?.yesBook?.asks?.[0]?.price;
+    if (bestBidForZone !== undefined && bestAskForZone !== undefined) {
+      const slack = rewardsBoundaryTicks(
+        bestBidForZone,
+        bestAskForZone,
+        clobMarket.tickSize,
+        market.rewardsMaxSpread / 100,
+      );
+      if (slack === 0 && bestAskForZone - bestBidForZone > market.rewardsMaxSpread / 100) {
+        return { proceed: false, skip: { ...clobBase, reason: "zone_too_narrow" } };
+      }
+    }
+
+    if (!isMakerFeeAcceptable(clobMarket.makerFeeRate, maxMakerFeeBps)) {
+      return {
+        proceed: false,
+        skip: {
+          ...clobBase,
+          reason: "high_maker_fee",
+          makerFeeRate: clobMarket.makerFeeRate,
+        },
+      };
+    }
+
+    return { proceed: true };
+  }
+
   // ─── Public Methods ───────────────────────────────────────────────
 
   async function fetchMarketConfigs(capitalPerMarket: number, activeMarketIds?: ReadonlySet<string>): Promise<FetchMarketConfigsResult> {
@@ -1697,23 +1805,14 @@ export function createHttpRewardsAdapter({
 
       const enriched = await Promise.all(
         batch.map(async (market) => {
-          // Fetch CLOB market and 12h public-trade history in parallel.
-          // Trade fetch internally paginates up to the 10k API cap.
-          const [clobResult, trades12h] = await Promise.all([
-            clobAdapter.getMarket(market.conditionId),
-            fetchTrades12h(market.conditionId, { log }),
-          ]);
-
-          // Unpack the discriminated union so we retain the failure reason when
-          // the CLOB fetch fails. clobError is undefined on success.
+          // ── Stage 1: CLOB market (needed before book, which requires yesTokenId).
+          const clobResult = await clobAdapter.getMarket(market.conditionId);
           const clobMarket = clobResult.ok ? clobResult.market : undefined;
           const clobError = !clobResult.ok ? clobResult.error : undefined;
 
-          // Fetch the merged order book for depth metrics.
+          // ── Stage 2: order book.
           // POST /books returns the full MERGED order book (both YES and NO token
-          // orders unified), so a single fetch is sufficient. Fetching the NO
-          // token book separately would be the complementary mirror of the same
-          // data and would double-count every level in the denominator.
+          // orders unified), so a single fetch is sufficient.
           let bookData: BookData | undefined;
           const yesTokenId = market.yesTokenId ?? clobMarket?.yesTokenId;
           if (yesTokenId) {
@@ -1735,16 +1834,50 @@ export function createHttpRewardsAdapter({
               );
             }
           }
-          return { market, clobMarket, clobError, bookData, trades12h };
+
+          // ── Stage 3: hoisted hard filters (CLOB + book only).
+          // If a market fails any of these it would be rejected by evaluate()
+          // anyway — skip without burning a /trades request. This is the single
+          // biggest lever for keeping us under the 200 req / 10s Cloudflare cap
+          // when cheapFiltered is large (~200 markets per slow tick).
+          const gate = preFilter(market, clobMarket, clobError, bookData, capitalPerMarket);
+          if (!gate.proceed) {
+            return {
+              market,
+              clobMarket,
+              clobError,
+              bookData,
+              trades12h: undefined,
+              preSkip: gate.skip,
+            };
+          }
+
+          // ── Stage 4: trade history (only for survivors).
+          // Trade fetch internally paginates up to the 10k API cap with 6-attempt
+          // exponential backoff on 429/5xx/network errors.
+          const trades12h = await fetchTrades12h(market.conditionId, { log });
+          return {
+            market,
+            clobMarket,
+            clobError,
+            bookData,
+            trades12h,
+            preSkip: undefined as SkippedMarket | undefined,
+          };
         }),
       );
 
-      for (const snapshot of enriched) {
-        const result = evaluate(snapshot, capitalPerMarket, activeMarketIds, activeBuyOrders);
-        if (result.ok) {
-          configs.push(result.config);
+      for (const item of enriched) {
+        const { preSkip, ...snapshot } = item;
+        if (preSkip !== undefined) {
+          skipped.push(preSkip);
         } else {
-          skipped.push(result.skip);
+          const result = evaluate(snapshot, capitalPerMarket, activeMarketIds, activeBuyOrders);
+          if (result.ok) {
+            configs.push(result.config);
+          } else {
+            skipped.push(result.skip);
+          }
         }
         // Cache every enriched snapshot (healthy or skipped) for the fast
         // tick. Keyed by conditionId because that's what the engine works

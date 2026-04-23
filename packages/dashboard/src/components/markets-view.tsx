@@ -10,6 +10,11 @@ import { ScanSearch, RefreshCw, ChevronUp, ChevronDown, ChevronsUpDown } from "l
 
 // ─── Types ────────────────────────────────────────────────────────
 
+// Trade-derived metrics are nullable: markets skipped before Phase 3 (CLOB
+// enrichment + trade history fetch) never computed them, and we preserve that
+// "unknown" distinction end-to-end so the UI can render `—` rather than a
+// misleading 0. Reward params (ratePerDay, competitiveness, rewardsMaxSpread,
+// rewardScore) come from the /rewards snapshot and are always defined.
 type Candidate = {
   rank: number;
   marketId: string;
@@ -23,17 +28,17 @@ type Candidate = {
   eventStartTime: string | null;
   minOrderSize: number | null;
   volume24h: number;
-  bidVol12h: number;
-  depthBidUsdc: number;
-  depthAskUsdc: number;
-  queueAheadUsdc: number;
-  fillRisk: number;
-  marketShareFactor: number;
-  expectedDailyReward: number;
-  expectedFillsPerDay: number;
-  dumpCostPerDay: number;
-  feeCostPerDay: number;
-  compositeScore: number;
+  bidVol12h: number | null;
+  depthBidUsdc: number | null;
+  depthAskUsdc: number | null;
+  queueAheadUsdc: number | null;
+  fillRisk: number | null;
+  marketShareFactor: number | null;
+  expectedDailyReward: number | null;
+  expectedFillsPerDay: number | null;
+  dumpCostPerDay: number | null;
+  feeCostPerDay: number | null;
+  compositeScore: number | null;
 };
 
 type ScanData = {
@@ -85,6 +90,9 @@ function getOutcomeStyle(outcome: string): OutcomeStyle {
 
 // ─── Helpers ──────────────────────────────────────────────────────
 
+// Formatters render "—" when the value is null (unknown — the market was
+// skipped before Phase 3 so the metric was never measured). A literal 0 is a
+// known zero and stays distinct from unknown.
 function fmtRate(n: number): string {
   return `$${n.toLocaleString("en-US", { maximumFractionDigits: 0 })}`;
 }
@@ -93,7 +101,8 @@ function fmtCompetitiveness(n: number): string {
   return `${(n * 100).toFixed(0)}%`;
 }
 
-function fmtScore(n: number): string {
+function fmtScore(n: number | null): string {
+  if (n === null) return "—";
   return n.toFixed(1);
 }
 
@@ -102,27 +111,36 @@ function _fmtSpread(n: number): string {
   return `${(n * 100).toFixed(1)}%`;
 }
 
-function fmtVolume(n: number): string {
+function fmtVolume(n: number | null): string {
+  if (n === null) return "—";
   if (n === 0) return "$0";
   if (n >= 1_000_000) return `$${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `$${(n / 1_000).toFixed(1)}K`;
   return `$${n.toFixed(0)}`;
 }
 
-function fmtDepth(n: number): string {
+function fmtDepth(n: number | null): string {
+  if (n === null) return "—";
   if (n >= 1_000) return `$${(n / 1_000).toFixed(1)}K`;
   return `$${n.toFixed(0)}`;
 }
 
-function fmtFillRisk(n: number): string {
+function fmtFillRisk(n: number | null): string {
+  if (n === null) return "—";
   return n.toFixed(1);
 }
 
-function fmtShare(n: number): string {
+function fmtShare(n: number | null): string {
+  if (n === null) return "—";
   if (n === 0) return "0%";
   if (n < 0.0001) return "<0.01%";
   if (n >= 0.10) return `${(n * 100).toFixed(1)}%`;
   return `${(n * 100).toFixed(2)}%`;
+}
+
+function fmtReward(n: number | null): string {
+  if (n === null) return "—";
+  return `$${n.toFixed(2)}`;
 }
 
 function _fmtEstEarnings(ratePerDay: number, marketShareFactor: number): string {
@@ -140,9 +158,16 @@ type SortKey = "rank" | "ratePerDay" | "competitiveness" | "compositeScore" | "r
 type SortDir = "asc" | "desc";
 
 function sortCandidates(candidates: Candidate[], key: SortKey, dir: SortDir): Candidate[] {
+  // Nullable fields: rows with `null` values sort to the bottom regardless of
+  // direction (unknown shouldn't win any ranking), so the active set — which
+  // always has full metrics — stays at the top when sorting by Fill Risk,
+  // Composite Score, etc.
   return [...candidates].sort((a, b) => {
-    const av = a[key] as number;
-    const bv = b[key] as number;
+    const av = a[key] as number | null;
+    const bv = b[key] as number | null;
+    if (av === null && bv === null) return 0;
+    if (av === null) return 1;
+    if (bv === null) return -1;
     return dir === "asc" ? av - bv : bv - av;
   });
 }
@@ -425,7 +450,10 @@ export function MarketsView() {
                       </td>
 
                       {/* Composite score */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm font-semibold">
+                      <td className={cn(
+                        "px-4 py-3 text-right tabular-nums font-mono text-sm font-semibold",
+                        c.compositeScore === null && "text-muted-foreground/40",
+                      )}>
                         {fmtScore(c.compositeScore)}
                       </td>
 
@@ -437,6 +465,7 @@ export function MarketsView() {
                       {/* Fill Risk */}
                       <td className={cn(
                         "px-4 py-3 text-right tabular-nums font-mono text-sm",
+                        c.fillRisk === null ? "text-muted-foreground/40" :
                         c.fillRisk === 0 ? "text-emerald-600 dark:text-emerald-400" :
                         c.fillRisk < 10 ? "text-muted-foreground" :
                         c.fillRisk < 50 ? "text-amber-500" :
@@ -450,6 +479,7 @@ export function MarketsView() {
                           Reward $/d = scanner-computed expected daily USDC earnings. */}
                       <td className="px-4 py-3 text-right tabular-nums font-mono text-sm whitespace-nowrap">
                         <span className={cn(
+                          c.marketShareFactor === null ? "text-muted-foreground/40" :
                           c.marketShareFactor === 0    ? "text-muted-foreground/40" :
                           c.marketShareFactor >= 0.05  ? "text-emerald-600 dark:text-emerald-400" :
                           c.marketShareFactor >= 0.01  ? "text-amber-500" :
@@ -459,15 +489,18 @@ export function MarketsView() {
                         </span>
                         <span className="text-muted-foreground/60 mx-1">·</span>
                         <span className={cn(
-                          c.expectedDailyReward === 0 ? "text-muted-foreground/40" : "text-foreground",
+                          c.expectedDailyReward === null || c.expectedDailyReward === 0
+                            ? "text-muted-foreground/40"
+                            : "text-foreground",
                         )}>
-                          {`$${c.expectedDailyReward.toFixed(2)}`}
+                          {fmtReward(c.expectedDailyReward)}
                         </span>
                       </td>
 
                       {/* 12h bid-consuming notional — the shield base */}
                       <td className={cn(
                         "px-4 py-3 text-right tabular-nums font-mono text-sm",
+                        c.bidVol12h === null ? "text-muted-foreground/40" :
                         c.bidVol12h === 0 ? "text-muted-foreground/40" :
                         c.bidVol12h < 500 ? "text-emerald-600 dark:text-emerald-400" :
                         c.bidVol12h < 5_000 ? "text-muted-foreground" :
@@ -479,6 +512,7 @@ export function MarketsView() {
                       {/* In-zone BUY-side depth (USDC) */}
                       <td className={cn(
                         "px-4 py-3 text-right tabular-nums font-mono text-sm",
+                        c.depthBidUsdc === null ? "text-muted-foreground/40" :
                         c.depthBidUsdc === 0 ? "text-muted-foreground" :
                         c.depthBidUsdc >= 300 ? "text-emerald-600 dark:text-emerald-400" :
                         "text-muted-foreground",
@@ -491,6 +525,7 @@ export function MarketsView() {
                           fillRisk (queue-eats per hour). */}
                       <td className={cn(
                         "px-4 py-3 text-right tabular-nums font-mono text-sm",
+                        c.queueAheadUsdc === null ? "text-muted-foreground/40" :
                         c.queueAheadUsdc === 0 ? "text-muted-foreground" :
                         c.queueAheadUsdc >= 300 ? "text-emerald-600 dark:text-emerald-400" :
                         "text-muted-foreground",

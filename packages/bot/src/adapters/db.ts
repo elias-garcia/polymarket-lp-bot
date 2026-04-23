@@ -203,17 +203,20 @@ export type DbAdapter = {
       eventStartTime?: string | null;
       minOrderSize?: number | null;
       volume24h?: number;
-      bidVol12h?: number;
-      depthBidUsdc?: number;
-      depthAskUsdc?: number;
-      queueAheadUsdc?: number;
-      fillRisk?: number;
-      marketShareFactor?: number;
-      expectedDailyReward?: number;
-      expectedFillsPerDay?: number;
-      dumpCostPerDay?: number;
-      feeCostPerDay?: number;
-      compositeScore?: number;
+      // Trade-derived metrics — null when the market was pre-filtered before
+      // fetchTrades12h ran, so we genuinely don't know the value (not 0).
+      bidVol12h?: number | null;
+      depthBidUsdc?: number | null;
+      depthAskUsdc?: number | null;
+      queueAheadUsdc?: number | null;
+      fillRisk?: number | null;
+      marketShareFactor?: number | null;
+      expectedDailyReward?: number | null;
+      expectedFillsPerDay?: number | null;
+      dumpCostPerDay?: number | null;
+      feeCostPerDay?: number | null;
+      compositeScore?: number | null;
+      shieldUsdc?: number | null;
     }>,
     scannedAt: Date,
   ): Promise<void>;
@@ -618,22 +621,26 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         eventStartTime?: string | null;
         minOrderSize?: number | null;
         volume24h?: number;
-        bidVol12h?: number;
-        depthBidUsdc?: number;
-        depthAskUsdc?: number;
-        queueAheadUsdc?: number;
-        fillRisk?: number;
-        marketShareFactor?: number;
-        expectedDailyReward?: number;
-        expectedFillsPerDay?: number;
-        dumpCostPerDay?: number;
-        feeCostPerDay?: number;
-        compositeScore?: number;
-        shieldUsdc?: number;
+        // Trade-derived metrics — null when the market was pre-filtered before
+        // fetchTrades12h ran, so we genuinely don't know the value (not 0).
+        bidVol12h?: number | null;
+        depthBidUsdc?: number | null;
+        depthAskUsdc?: number | null;
+        queueAheadUsdc?: number | null;
+        fillRisk?: number | null;
+        marketShareFactor?: number | null;
+        expectedDailyReward?: number | null;
+        expectedFillsPerDay?: number | null;
+        dumpCostPerDay?: number | null;
+        feeCostPerDay?: number | null;
+        compositeScore?: number | null;
+        shieldUsdc?: number | null;
       }>,
       scannedAt: Date,
     ): Promise<void> {
       if (candidates.length === 0) return;
+      const toNumeric = (n: number | null | undefined): string | null =>
+        n === null || n === undefined ? null : String(n);
       await db.insert(schema.scannerCandidates).values(
         candidates.map((c) => ({
           scannedAt,
@@ -648,19 +655,22 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           outcomeDetail: c.outcomeDetail ?? null,
           eventStartTime: c.eventStartTime ?? null,
           minOrderSize: c.minOrderSize ?? null,
+          // volume24h stays NOT NULL in the schema — Phase 2 guarantees it.
           volume24h: String(c.volume24h ?? 0),
-          bidVol12h: String(c.bidVol12h ?? 0),
-          depthBidUsdc: String(c.depthBidUsdc ?? 0),
-          depthAskUsdc: String(c.depthAskUsdc ?? 0),
-          queueAheadUsdc: String(c.queueAheadUsdc ?? 0),
-          fillRisk: String(c.fillRisk ?? 0),
-          marketShareFactor: String(c.marketShareFactor ?? 0),
-          expectedDailyReward: String(c.expectedDailyReward ?? 0),
-          expectedFillsPerDay: String(c.expectedFillsPerDay ?? 0),
-          dumpCostPerDay: String(c.dumpCostPerDay ?? 0),
-          feeCostPerDay: String(c.feeCostPerDay ?? 0),
-          compositeScore: String(c.compositeScore ?? 0),
-          shieldUsdc: String(c.shieldUsdc ?? 0),
+          // Preserve "unknown" as null so the dashboard can render "—" for
+          // preFilter skips that never fetched trades.
+          bidVol12h: toNumeric(c.bidVol12h),
+          depthBidUsdc: toNumeric(c.depthBidUsdc),
+          depthAskUsdc: toNumeric(c.depthAskUsdc),
+          queueAheadUsdc: toNumeric(c.queueAheadUsdc),
+          fillRisk: toNumeric(c.fillRisk),
+          marketShareFactor: toNumeric(c.marketShareFactor),
+          expectedDailyReward: toNumeric(c.expectedDailyReward),
+          expectedFillsPerDay: toNumeric(c.expectedFillsPerDay),
+          dumpCostPerDay: toNumeric(c.dumpCostPerDay),
+          feeCostPerDay: toNumeric(c.feeCostPerDay),
+          compositeScore: toNumeric(c.compositeScore),
+          shieldUsdc: toNumeric(c.shieldUsdc),
         })),
       );
     },

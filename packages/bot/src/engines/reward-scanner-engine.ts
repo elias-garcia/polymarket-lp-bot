@@ -132,18 +132,20 @@ export function createRewardScannerEngine({
       eventStartTime: string | null;
       minOrderSize: number | null;
       volume24h: number;
-      bidVol12h: number;
-      depthBidUsdc: number;
-      depthAskUsdc: number;
-      queueAheadUsdc: number;
-      fillRisk: number;
-      marketShareFactor: number;
-      expectedDailyReward: number;
-      expectedFillsPerDay: number;
-      dumpCostPerDay: number;
-      feeCostPerDay: number;
-      compositeScore: number;
-      shieldUsdc: number;
+      // Trade-derived metrics: null when the market was rejected by preFilter
+      // before fetchTrades12h, so we never computed them.
+      bidVol12h: number | null;
+      depthBidUsdc: number | null;
+      depthAskUsdc: number | null;
+      queueAheadUsdc: number | null;
+      fillRisk: number | null;
+      marketShareFactor: number | null;
+      expectedDailyReward: number | null;
+      expectedFillsPerDay: number | null;
+      dumpCostPerDay: number | null;
+      feeCostPerDay: number | null;
+      compositeScore: number | null;
+      shieldUsdc: number | null;
     };
 
     const rows: Row[] = [];
@@ -260,29 +262,29 @@ export function createRewardScannerEngine({
         eventStartTime: sk.eventStartTime ?? null,
         minOrderSize: sk.minOrderSize ?? null,
         volume24h: sk.volume24h ?? 0,
-        // sk.bidVol12h is populated for every skip path — the http-rewards adapter
-        // supplies either the computed 24h bid-consuming notional (for skips that
-        // ran the full math, e.g. shield/zone/dump rejections) or a best-effort
-        // estimate for incomplete_volume_data (partial-trade sum when pagination
-        // truncated, volume24h/2 when the fetch failed outright). We surface that
-        // estimate so the dashboard can always display a non-zero figure when
-        // trade activity exists, rather than collapsing to $0.
-        bidVol12h: sk.bidVol12h ?? 0,
-        depthBidUsdc: sk.depthBidUsdc ?? 0,
-        depthAskUsdc: sk.depthAskUsdc ?? 0,
-        queueAheadUsdc: sk.queueAheadUsdc ?? 0,
-        fillRisk: sk.fillRisk ?? 0,
-        marketShareFactor: sk.marketShareFactor ?? 0,
-        expectedDailyReward: sk.expectedDailyReward ?? 0,
-        expectedFillsPerDay: sk.expectedFillsPerDay ?? 0,
-        dumpCostPerDay: sk.dumpCostPerDay ?? 0,
-        feeCostPerDay: sk.feeCostPerDay ?? 0,
-        compositeScore: sk.compositeScore ?? 0,
-        shieldUsdc: sk.shieldUsdc ?? 0,
+        // sk.bidVol12h is populated when the skip ran through evaluate() (shield,
+        // thin_dump_book, incomplete_volume_data — which carries a best-effort
+        // estimate). preFilter skips never ran /trades, so every trade-derived
+        // metric stays `null` to signal "not measured" (distinct from zero).
+        bidVol12h: sk.bidVol12h ?? null,
+        depthBidUsdc: sk.depthBidUsdc ?? null,
+        depthAskUsdc: sk.depthAskUsdc ?? null,
+        queueAheadUsdc: sk.queueAheadUsdc ?? null,
+        fillRisk: sk.fillRisk ?? null,
+        marketShareFactor: sk.marketShareFactor ?? null,
+        expectedDailyReward: sk.expectedDailyReward ?? null,
+        expectedFillsPerDay: sk.expectedFillsPerDay ?? null,
+        dumpCostPerDay: sk.dumpCostPerDay ?? null,
+        feeCostPerDay: sk.feeCostPerDay ?? null,
+        compositeScore: sk.compositeScore ?? null,
+        shieldUsdc: sk.shieldUsdc ?? null,
       });
     }
 
-    rows.sort((a, b) => b.compositeScore - a.compositeScore);
+    // Sort by compositeScore DESC; rows with null compositeScore (preFilter
+    // skips — no score computed) sink to the bottom so they don't pollute the
+    // top of the table.
+    rows.sort((a, b) => (b.compositeScore ?? -Infinity) - (a.compositeScore ?? -Infinity));
     const ranked = rows.map((r, i) => ({ ...r, rank: i + 1 }));
 
     await db.insertScannerCandidates(ranked, scannedAt).catch((err: unknown) => {

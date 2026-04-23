@@ -495,52 +495,60 @@ export const scannerCandidates = pgTable(
     minOrderSize: integer("min_order_size"),
     /** 24-hour USDC trading volume from rewards API (two-sided; diagnostic only). */
     volume24h: numeric("volume_24h").notNull().default("0"),
+    // Nullable metrics below: rows where preFilter rejected the market before
+    // the /trades fetch have no trade history, so every trade-derived metric
+    // is genuinely unknown, not zero. Persisting NULL lets the UI distinguish
+    // "we didn't look" from "we looked and it was zero".
     /**
      * 12-hour bid-consuming notional in USDC, derived from public trades.
      * This is the base for the depth-shield threshold and the flow metric
-     * that actually threatens a resting BUY order.
+     * that actually threatens a resting BUY order. NULL when unknown.
      */
-    bidVol12h: numeric("bid_vol_12h").notNull().default("0"),
-    /** USDC depth at best bid level. */
-    depthBidUsdc: numeric("depth_bid_usdc").notNull().default("0"),
-    /** USDC depth at best ask level. */
-    depthAskUsdc: numeric("depth_ask_usdc").notNull().default("0"),
+    bidVol12h: numeric("bid_vol_12h"),
+    /** USDC depth at best bid level. NULL when unknown. */
+    depthBidUsdc: numeric("depth_bid_usdc"),
+    /** USDC depth at best ask level. NULL when unknown. */
+    depthAskUsdc: numeric("depth_ask_usdc"),
     /**
      * USDC queued strictly ahead of our order at the shielded placement tick.
      * The FIFO protection our order actually sits behind — denominator of
      * fillRisk. Computed after stripping the bot's own resting BUY (if any).
+     * NULL when unknown.
      */
-    queueAheadUsdc: numeric("queue_ahead_usdc").notNull().default("0"),
+    queueAheadUsdc: numeric("queue_ahead_usdc"),
     /**
      * Fill risk in queue-eats/hour, computed from the bid-consuming
      * notional of paginated public trades over the last 24 h. 1 queue-eat/h
      * ≈ 1 fill/h. Drives the expected-fills-per-day calculation.
+     * NULL when unknown.
      */
-    fillRisk: numeric("fill_risk").notNull().default("0"),
+    fillRisk: numeric("fill_risk"),
     /**
      * Estimated fraction of the rewards pool our capital captures.
      * Computed via the S(v,s) = ((v-s)/v)² scoring formula:
      *   marketShareFactor = our_Q / (existing_Q + our_Q)
      * where Q values are score-weighted token sizes across all bid levels in zone.
+     * NULL when unknown.
      */
-    marketShareFactor: numeric("market_share_factor").notNull().default("0"),
-    /** Expected daily LP reward in USDC: ratePerDay × marketShareFactor. */
-    expectedDailyReward: numeric("expected_daily_reward").notNull().default("0"),
-    /** Expected fills per day: 24 × fillRisk. */
-    expectedFillsPerDay: numeric("expected_fills_per_day").notNull().default("0"),
-    /** Expected daily USD dump-slippage cost: fills × capital × maxDumpSlippage. */
-    dumpCostPerDay: numeric("dump_cost_per_day").notNull().default("0"),
-    /** Expected daily USD maker-fee cost: fills × capital × (makerFeeRate / 10_000). */
-    feeCostPerDay: numeric("fee_cost_per_day").notNull().default("0"),
-    /** Composite score in USDC/day: expectedDailyReward − dumpCostPerDay − feeCostPerDay. May be negative. */
-    compositeScore: numeric("composite_score").notNull().default("0"),
+    marketShareFactor: numeric("market_share_factor"),
+    /** Expected daily LP reward in USDC: ratePerDay × marketShareFactor. NULL when unknown. */
+    expectedDailyReward: numeric("expected_daily_reward"),
+    /** Expected fills per day: 24 × fillRisk. NULL when unknown. */
+    expectedFillsPerDay: numeric("expected_fills_per_day"),
+    /** Expected daily USD dump-slippage cost: fills × capital × maxDumpSlippage. NULL when unknown. */
+    dumpCostPerDay: numeric("dump_cost_per_day"),
+    /** Expected daily USD maker-fee cost: fills × capital × (makerFeeRate / 10_000). NULL when unknown. */
+    feeCostPerDay: numeric("fee_cost_per_day"),
+    /** Composite score in USDC/day: expectedDailyReward − dumpCostPerDay − feeCostPerDay. May be negative. NULL when unknown. */
+    compositeScore: numeric("composite_score"),
     /**
      * Depth shield threshold in USDC — the bot-computed value of
      * `max(volume24h × depthShieldMultiplier, depthShieldMinUsdc)`.
      * Stored here so the dashboard can display the correct value without
      * needing to know the bot's config (which is not available to the dashboard process).
+     * NULL when unknown.
      */
-    shieldUsdc: numeric("shield_usdc").notNull().default("0"),
+    shieldUsdc: numeric("shield_usdc"),
   },
   (table) => [
     index("idx_scanner_candidates_scanned_at").on(table.scannedAt),
