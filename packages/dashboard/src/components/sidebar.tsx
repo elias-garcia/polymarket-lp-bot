@@ -8,7 +8,6 @@ import {
   LayoutDashboard,
   Settings,
   TrendingUp,
-  Wallet,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import useSWR from "swr";
@@ -22,7 +21,6 @@ const nav = [
   { href: "/markets", label: "Markets", icon: Activity },
   { href: "/history", label: "History", icon: Clock },
   { href: "/orders", label: "Orders", icon: TrendingUp },
-  { href: "/positions", label: "Positions", icon: Wallet },
   { href: "/settings", label: "Settings", icon: Settings },
 ] as const;
 

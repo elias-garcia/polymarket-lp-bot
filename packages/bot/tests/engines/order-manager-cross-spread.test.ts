@@ -19,7 +19,7 @@ import { describe, it, expect, vi } from "vitest";
 import EventEmitter from "eventemitter3";
 import type { BotEvents, LpSpreadCalculatedEvent } from "../../src/domain/events";
 import type { MarketState } from "../../src/domain/state";
-import { initialMarketState, initialCircuitBreakerState, initialFillMetrics } from "../../src/domain/state";
+import { initialMarketState, initialFillMetrics } from "../../src/domain/state";
 import type { BotState } from "../../src/domain/state";
 import { createOrderManagerEngine } from "../../src/engines/order-manager-engine";
 import type { BookSide } from "../../src/engines/data-feed-engine";
@@ -69,7 +69,6 @@ const CONFIG: Config = {
   lp: {
     depthShieldMultiplier: 0.1,
     depthShieldMinUsdc: 100,
-    maxDumpSlippage: 0.05,
     dumpMinFillRatio: 0.5,
     dumpFakTimeout: 5000,
     minAcceptablePrice: 0.05,
@@ -118,7 +117,6 @@ function makeMarketState(overrides: Partial<MarketState> = {}): MarketState {
     bestBid: 0.59,
     bestAsk: 0.61,   // ← STALE value — live book will show 0.59
     tickSize: 0.01,
-    circuitBreaker: initialCircuitBreakerState(),
     fillMetrics: initialFillMetrics(),
     ...overrides,
   };

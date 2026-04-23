@@ -62,7 +62,7 @@ export type RewardScannerEngineDeps = {
 
 // Phases that free a quoting slot and should trigger an immediate re-scan.
 // FILL_TRIPPED: market is permanently discarded this session — fill the freed slot immediately.
-// DISABLED: normal rotation or hard circuit-trip — fill freed slot immediately.
+// DISABLED: normal rotation or midpoint-out-of-range — fill freed slot immediately.
 const SLOT_FREEING_PHASES = new Set<MarketPhase>(["DISABLED", "FILL_TRIPPED"]);
 
 export function createRewardScannerEngine({

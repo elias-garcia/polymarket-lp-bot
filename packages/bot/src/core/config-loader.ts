@@ -49,7 +49,6 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
     lp: {
       depthShieldMultiplier: n(row.depthShieldMultiplier),
       depthShieldMinUsdc: n(row.depthShieldMinUsdc),
-      maxDumpSlippage: n(row.maxDumpSlippage),
       // Nullable in the DB: null → use hardcoded default; 0 → feature disabled;
       // >0 → interval in ms between scheduled reposts per market.
       periodicRepost: {
@@ -59,6 +58,9 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
 
     unwind: {
       intervalMs: row.unwindIntervalMs,
+      maxDumpSlippage: n(row.maxDumpSlippage),
+      passiveUnwindTimeoutMs:
+        row.passiveUnwindTimeoutMs ?? defaults.unwind.passiveUnwindTimeoutMs,
     },
 
     orderSizing: {
@@ -85,11 +87,6 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
                                       : defaults.rewardScanner.hysteresisMarginPct,
     },
 
-    risk: {
-      anomalyCooldownMs: row.anomalyCooldownMs,
-      anomalyThreshold: n(row.anomalyThreshold),
-    },
-
     // Infrastructure fields are never stored in the DB — always use hardcoded values.
     api: defaults.api,
     chain: defaults.chain,
@@ -110,7 +107,7 @@ export function configToDbInsert(config: Config): BotConfigInsert {
   return {
     depthShieldMultiplier:    s(config.lp.depthShieldMultiplier),
     depthShieldMinUsdc:       s(config.lp.depthShieldMinUsdc),
-    maxDumpSlippage:          s(config.lp.maxDumpSlippage),
+    maxDumpSlippage:          s(config.unwind.maxDumpSlippage),
     totalCapital:             s(config.orderSizing.totalCapital),
     bypassMinOrderSizeCheck:  config.orderSizing.bypassMinOrderSizeCheck,
     orderSizingTolerancePct:  s(config.orderSizing.orderSizingTolerancePct),
@@ -125,10 +122,9 @@ export function configToDbInsert(config: Config): BotConfigInsert {
     absentScanTolerance:            config.rewardScanner.absentScanTolerance,
     maxMakerFeeBps:                 config.rewardScanner.maxMakerFeeBps,
     hysteresisMarginPct:            s(config.rewardScanner.hysteresisMarginPct),
-    anomalyCooldownMs:        config.risk.anomalyCooldownMs,
-    anomalyThreshold:         s(config.risk.anomalyThreshold),
     tickIntervalMs:           config.tickIntervalMs,
     unwindIntervalMs:         config.unwind.intervalMs,
     periodicRepostIntervalMs: config.lp.periodicRepost.intervalMs,
+    passiveUnwindTimeoutMs:   config.unwind.passiveUnwindTimeoutMs,
   };
 }

@@ -39,7 +39,7 @@ describe("regression: Shymanovich market dump incident", () => {
   // fill, leaving only the lone 10¢ stub.
   const incidentBook: OrderbookLevel[] = [{ price: 0.10, size: 5673 }];
   const FILL_PRICE      = 0.52;
-  const MAX_SLIPPAGE    = 0.25;   // config.lp.maxDumpSlippage
+  const MAX_SLIPPAGE    = 0.25;   // config.unwind.maxDumpSlippage
   const MIN_ACCEPTABLE  = FILL_PRICE * (1 - MAX_SLIPPAGE); // 0.39
 
   it("selectDumpPrice aborts — bestBid(0.10) < minAcceptable(0.39)", () => {

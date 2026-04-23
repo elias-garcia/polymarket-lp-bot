@@ -62,32 +62,6 @@ export type LpConfig = {
    */
   depthShieldMinUsdc: number;
   /**
-   * Maximum acceptable slippage for the dump FAK order, expressed as a fraction
-   * of the original fill price (0–1).
-   *
-   * When a BUY LP order is filled, the bot immediately places an aggressive FAK
-   * SELL to exit the position. The dump signs at the worst (deepest) bid in the
-   * book to sweep all available liquidity. However, in thin markets the worst bid
-   * can be catastrophically below the actual market price — e.g. a lone 10¢ stub
-   * in a 52¢ market — causing a massive instant loss.
-   *
-   * This guard aborts the dump and falls back to ASK-only quoting when the best
-   * available bid is more than `maxDumpSlippage` below the fill price:
-   *
-   *   minAcceptablePrice = fillPrice × (1 − maxDumpSlippage)
-   *   if bestBid < minAcceptablePrice → emit dump-failed → ASK-only mode
-   *
-   * ASK-only quoting then posts the YES inventory at the current ask, unwinding
-   * the position gradually at a sane price rather than in a single catastrophic trade.
-   *
-   * Example: fillPrice = 0.52, maxDumpSlippage = 0.25
-   *   → minAcceptablePrice = 0.39
-   *   → a 0.10 best bid aborts the dump; a 0.40 best bid proceeds
-   *
-   * Suggested: 0.25 (25% max slippage from fill price).
-   */
-  maxDumpSlippage: number;
-  /**
    * Periodic cancel-and-repost interval in milliseconds. Every `intervalMs` the
    * order manager cancels all resting LP orders for a market and lets the next
    * reconcile tick place fresh ones. This bounds how long our order can be
@@ -202,21 +176,6 @@ export type RewardScannerConfig = {
    * Suggested: 15.
    */
   hysteresisMarginPct: number;
-};
-
-// ─── Risk Config ─────────────────────────────────────────────────────
-// Only per-market anomaly detection remains. Portfolio-level hard stops
-// (drawdown, daily loss, exposure cap) and per-market soft breakers
-// (max_fills, max_position, realized_loss) were removed — dump & reset
-// keeps the bot flat per-fill, the capital allocator caps exposure
-// per-market, and the portfolio PnL calc is unreliable while stranded
-// FILL_TRIPPED inventory is held pending settlement.
-
-export type RiskConfig = {
-  /** Cooldown (ms) before anomaly-tripped markets auto-resume. */
-  anomalyCooldownMs: number;
-  /** Max allowed single-tick midpoint move before the market is paused. */
-  anomalyThreshold: number;
 };
 
 // ─── Per-Market Config ───────────────────────────────────────────────
@@ -410,14 +369,51 @@ export type LpMarketConfig = BinaryLpMarketConfig | NegRiskLpMarketConfig;
 /**
  * Unwind engine tuning.
  *
- * The unwind engine polls `state.openPositions` on this interval and attempts
- * a FAK SELL at best-bid (subject to `LpConfig.maxDumpSlippage`). The interval
- * IS the retry — partial fills, slippage rejections, and HTTP errors simply
- * roll forward to the next tick.
+ * Two-phase unwind on every filled position:
+ *
+ *   Phase 1 — passive ASK (default): the bot posts a GTC postOnly SELL for the
+ *   remaining position at `max(bestAsk − 1 tick, fillPrice)` and re-quotes as
+ *   the book moves. Goal: exit at or above entry, capturing half the spread
+ *   (or all of it) instead of paying it to a taker.
+ *
+ *   Phase 2 — FAK fallback: escalates to an aggressive FAK SELL at best bid
+ *   when any of the following trips:
+ *     • `passiveUnwindTimeoutMs` elapsed since the fill (time budget)
+ *     • best bid drops below `fillPrice × (1 − maxDumpSlippage)` (panic)
+ *     • market lifecycle event (pre-game cutoff, market removed, bot shutdown)
+ *
+ * The tick interval IS the retry — partial fills, slippage rejections, and
+ * HTTP errors simply roll forward to the next tick.
  */
 export type UnwindConfig = {
   /** Poll interval for the unwind loop (ms). */
   intervalMs: number;
+  /**
+   * Maximum acceptable slippage for the Phase-2 FAK dump, as a fraction
+   * of the original fill price (0–1). Doubles as the panic trigger for
+   * escalating Phase 1 → Phase 2: when the best bid drops below
+   * `fillPrice × (1 − maxDumpSlippage)`, we bail on the passive leg and FAK
+   * immediately rather than risk the book running further away.
+   *
+   * Example: fillPrice = 0.52, maxDumpSlippage = 0.05
+   *   → panic threshold = 0.494 (a best bid ≤ 0.494 forces FAK)
+   *
+   * Also referenced by the scanner for expected-cost ranking.
+   * Suggested: 0.05 (5% max slippage).
+   */
+  maxDumpSlippage: number;
+  /**
+   * Time budget in ms for the Phase-1 passive ASK. If the position hasn't
+   * been fully unwound within this window after the initial fill, the engine
+   * escalates to Phase 2 FAK regardless of slippage.
+   *
+   * Should be sized relative to the quoting window (we quote 24h–8h before
+   * event start, so inventory risk is bounded). Longer → more passive fills
+   * (save spread), but longer inventory exposure. Shorter → more FAKs.
+   *
+   * Suggested: 5_400_000 (90 min).
+   */
+  passiveUnwindTimeoutMs: number;
 };
 
 export type Config = {
@@ -426,7 +422,6 @@ export type Config = {
   unwind: UnwindConfig;
   orderSizing: OrderSizingConfig;
   rewardScanner: RewardScannerConfig;
-  risk: RiskConfig;
   api: ApiConfig;
   chain: ChainConfig;
 };

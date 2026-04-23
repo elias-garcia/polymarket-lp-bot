@@ -17,7 +17,7 @@ import { describe, it, expect, vi } from "vitest";
 import EventEmitter from "eventemitter3";
 import type { BotEvents, LpSpreadCalculatedEvent } from "../../src/domain/events";
 import type { MarketState, BotState } from "../../src/domain/state";
-import { initialMarketState, initialCircuitBreakerState, initialFillMetrics } from "../../src/domain/state";
+import { initialMarketState, initialFillMetrics } from "../../src/domain/state";
 import { createLpSpreadEngine } from "../../src/engines/lp-spread-engine";
 import type { BookSide } from "../../src/engines/data-feed-engine";
 
@@ -32,7 +32,6 @@ function makeMarketState(overrides: Partial<MarketState> = {}): MarketState {
     bestBid: 0.57,   // deliberately stale
     bestAsk: 0.63,   // deliberately stale
     tickSize: 0.01,
-    circuitBreaker: initialCircuitBreakerState(),
     fillMetrics: initialFillMetrics(),
     ...overrides,
   };

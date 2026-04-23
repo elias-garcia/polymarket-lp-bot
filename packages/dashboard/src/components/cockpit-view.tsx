@@ -3,7 +3,7 @@
 import useSWR from "swr";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -14,6 +14,8 @@ import {
   Activity,
   Wifi,
   WifiOff,
+  ExternalLink,
+  Timer,
 } from "lucide-react";
 import { cn, fmtUsdc, fmtPct, fmtCents, fmtRelTime, fmtCountdown, fmtTokenSize } from "@/lib/utils";
 
@@ -67,8 +69,6 @@ type MarketState = {
   midpoint: number;
   /** Cashflow P&L from activity feed: Σ SELL.usdcSize − Σ BUY.usdcSize. */
   pnl: number;
-  tripped: boolean;
-  reason: string | null;
   updatedAt: string;
 } | null;
 
@@ -126,10 +126,40 @@ type Totals = {
   activeMarkets: number;
 };
 
-type FillTrip = {
-  marketId: string;
-  title: string;
-  trippedAt: string;
+/**
+ * A market currently being unwound. Extends a regular MarketRow with the
+ * unwind-specific payload (open position, our resting passive ASK, and
+ * recent on-chain dump activity) surfaced by /api/cockpit when a market
+ * is FILL_TRIPPED and the net position is still non-flat.
+ */
+type UnwindRow = MarketRow & {
+  openPosition: {
+    size: number;
+    avgFillPrice: number;
+    tokenId: string;
+    /**
+     * ISO timestamp of the FIRST position:opened event for this token.
+     * The countdown to Phase-2 FAK is `now − firstFilledAt ≥ timeoutMs`
+     * (matches the bot's own escalation clock). postedAt of the current
+     * passive ASK resets on every repost and cannot be used here.
+     */
+    firstFilledAt: string;
+  };
+  /** Our resting passive ASK, if any. Null when no passive order is live. */
+  passiveAsk: {
+    orderId: string;
+    price: number;
+    size: number;
+    /** ISO timestamp from order_placed_events — cosmetic "posted Xh ago". */
+    postedAt: string | null;
+  } | null;
+  recentDumps: Array<{
+    dumpPrice: number;
+    size: number;
+    spreadCost: number;
+    transactionHashes: string[];
+    timestamp: string;
+  }>;
 };
 
 type CockpitData = {
@@ -137,8 +167,17 @@ type CockpitData = {
   hasLiveData: boolean;
   liveApiErrors: string[];
   markets: MarketRow[];
+  unwindingMarkets: UnwindRow[];
+  /** Phase-2 (force-FAK) timeout budget from bot_config, in ms. */
+  passiveUnwindTimeoutMs: number;
+  /**
+   * Phase-2 FAK slippage gate from bot_config. Dump is skipped when
+   * bestBid < avgFillPrice × (1 − maxDumpSlippage) — surfaced on the
+   * unwind card so operators understand why a past-timeout card may
+   * sit at "now" without a FAK firing.
+   */
+  maxDumpSlippage: number;
   totals: Totals;
-  recentFillTrips: FillTrip[];
 };
 
 // ─── Helpers ─────────────────────────────────────────────────────
@@ -209,7 +248,6 @@ function MarketStatusBadge({
   config: MarketConfig;
   state: MarketState;
 }): React.JSX.Element {
-  if (state?.tripped) return <Badge variant="warning" className="text-xs">Tripped</Badge>;
   if (config.status === "ACTIVE") return <Badge variant="success" className="text-xs">Active</Badge>;
   if (config.status === "DISABLED") return <Badge variant="danger" className="text-xs">Disabled</Badge>;
   if (config.status === "ELIGIBLE") return <Badge variant="secondary" className="text-xs">Eligible</Badge>;
@@ -616,6 +654,345 @@ function ActivityPanel({
   );
 }
 
+// ─── Unwind Card ──────────────────────────────────────────────────
+//
+// Variant of MarketCard for markets in the FILL_TRIPPED → unwind state.
+// Reuses the depth ladder from MarketCard (which already highlights our
+// resting orders, so the passive ASK shows up there automatically) and
+// swaps the rewards block for an unwind-status panel:
+//
+//   • Countdown to force-FAK (prominent, colour-shifts as it ticks down)
+//   • Open position (size × avgFillPrice, unrealized P&L at mid)
+//   • Passive ASK detail + distance to best ask
+//   • Recent dumps w/ polygonscan tx links
+//
+// The countdown ticks client-side from firstFilledAt + passiveUnwindTimeoutMs
+// (matches the bot's escalation clock in unwind-engine.ts — `now −
+// firstFilledAt ≥ timeoutMs`). postedAt is shown only as a cosmetic subtext
+// because cancel+repost resets it but does NOT reset the bot's timer.
+
+/** Format an ms duration as "Nh Mm" / "Mm Ss" / "Ss". Negative → "now". */
+function fmtDurationMs(ms: number): string {
+  if (ms <= 0) return "now";
+  const secs = Math.floor(ms / 1_000);
+  const mins = Math.floor(secs / 60);
+  const hours = Math.floor(mins / 60);
+  if (hours > 0) return `${hours.toString()}h ${(mins % 60).toString()}m`;
+  if (mins > 0) return `${mins.toString()}m ${(secs % 60).toString()}s`;
+  return `${secs.toString()}s`;
+}
+
+/** Hook that returns the current time in ms, ticking every `intervalMs`. */
+function useNowMs(intervalMs = 1_000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = setInterval(() => { setNow(Date.now()); }, intervalMs);
+    return () => { clearInterval(t); };
+  }, [intervalMs]);
+  return now;
+}
+
+function UnwindCard({
+  row,
+  passiveUnwindTimeoutMs,
+  maxDumpSlippage,
+}: {
+  row: UnwindRow;
+  passiveUnwindTimeoutMs: number;
+  maxDumpSlippage: number;
+}): React.JSX.Element {
+  const {
+    config,
+    state,
+    liveBook,
+    openOrders,
+    openPosition,
+    passiveAsk,
+    recentDumps,
+    queueAheadUsdc,
+  } = row;
+
+  const now = useNowMs(1_000);
+  // Countdown basis = firstFilledAt, NOT passiveAsk.postedAt. Cancel+repost
+  // resets postedAt but does NOT reset the bot's escalation timer.
+  const firstFilledMs = new Date(openPosition.firstFilledAt).getTime();
+  const elapsedMs = now - firstFilledMs;
+  const remainingMs = passiveUnwindTimeoutMs - elapsedMs;
+
+  // Progress of the Phase-1 window: 0 = just filled, 1 = timed out.
+  const progress =
+    passiveUnwindTimeoutMs > 0
+      ? Math.min(1, Math.max(0, elapsedMs / passiveUnwindTimeoutMs))
+      : null;
+
+  // Colour tone driven by time remaining. "imminent" = under 5m OR no ASK
+  // live (FAK will run on the next unwind tick regardless of the clock).
+  const noAskLive = passiveAsk === null;
+  const tone: "ok" | "warn" | "urgent" | "imminent" =
+    noAskLive ? "imminent"
+    : remainingMs < 5 * 60 * 1_000 ? "imminent"
+    : remainingMs < 15 * 60 * 1_000 ? "urgent"
+    : remainingMs < 30 * 60 * 1_000 ? "warn"
+    : "ok";
+
+  // Live book first, runtime state as a fallback. data-feed-engine stops
+  // subscribing to FILL_TRIPPED markets, so state.midpoint is frozen from
+  // just before the trip and "PnL @ mid" would otherwise be hours stale.
+  const liveBestBid = liveBook?.bids[0]?.price ?? null;
+  const liveBestAsk = liveBook?.asks[0]?.price ?? null;
+  const liveMidpoint =
+    liveBestBid !== null && liveBestAsk !== null
+      ? (liveBestBid + liveBestAsk) / 2
+      : null;
+  const midpoint = liveMidpoint ?? state?.midpoint ?? null;
+  const unrealizedPnlAtMid =
+    midpoint !== null
+      ? (midpoint - openPosition.avgFillPrice) * openPosition.size
+      : null;
+
+  // If we FAK at the current best bid, the spread cost = (entry - bid) * size.
+  const spreadCostIfFakNow =
+    liveBestBid !== null
+      ? Math.max(
+          0,
+          (openPosition.avgFillPrice - liveBestBid) * openPosition.size,
+        )
+      : null;
+
+  // Phase-2 FAK is gated by selectDumpPrice in the bot: if
+  // bestBid < avgFillPrice × (1 − maxDumpSlippage), the dump is skipped
+  // for that tick. Surface the gate when the countdown has expired so
+  // operators understand why a card sits at "now" with no FAK firing.
+  const dumpFloorPrice = openPosition.avgFillPrice * (1 - maxDumpSlippage);
+  const fakGatedBySlippage =
+    remainingMs <= 0 &&
+    liveBestBid !== null &&
+    liveBestBid < dumpFloorPrice;
+
+  // Distance from our passive ASK to the current best ask — useful for
+  // understanding where we sit in the queue.
+  const askDistance =
+    passiveAsk !== null && liveBestAsk !== null
+      ? passiveAsk.price - liveBestAsk
+      : null;
+
+  return (
+    <Card className="transition-all border-2 border-amber-400/80 dark:border-amber-600/60">
+      {/* ── Header ─────────────────────────────────────────── */}
+      <CardHeader className="pb-3">
+        <div className="flex items-start justify-between gap-2">
+          <CardTitle className="text-base leading-tight line-clamp-2">
+            {config.title}
+          </CardTitle>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {config.eventStartTime !== null && (
+              <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium bg-amber-100 text-amber-700 dark:bg-amber-500/20 dark:text-amber-400">
+                <Clock className="h-3 w-3 shrink-0" />
+                {fmtCountdown(config.eventStartTime)}
+              </span>
+            )}
+            <Badge variant="warning" className="text-xs">Unwinding</Badge>
+          </div>
+        </div>
+      </CardHeader>
+
+      {/* ── Body ───────────────────────────────────────────── */}
+      <CardContent className="pt-0 space-y-4">
+
+        {/* ── Countdown + position row ────────────────────── */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+
+          {/* Countdown */}
+          <div
+            className={cn(
+              "rounded-md border px-4 py-3",
+              tone === "imminent" && "bg-rose-50 dark:bg-rose-950/30 border-rose-300 dark:border-rose-800",
+              tone === "urgent"   && "bg-amber-50 dark:bg-amber-950/30 border-amber-300 dark:border-amber-800",
+              tone === "warn"     && "bg-amber-50/60 dark:bg-amber-950/20 border-amber-200 dark:border-amber-900",
+              tone === "ok"       && "bg-card border-border",
+            )}
+          >
+            <div className="flex items-center gap-1.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+              <Timer className="h-3 w-3" />
+              <span>Force-FAK in</span>
+            </div>
+            <div
+              className={cn(
+                "mt-1 text-3xl font-bold tabular-nums tracking-tight",
+                tone === "imminent" && "text-rose-600 dark:text-rose-400",
+                tone === "urgent"   && "text-amber-600 dark:text-amber-400",
+                tone === "warn"     && "text-amber-700 dark:text-amber-500",
+                tone === "ok"       && "text-foreground",
+              )}
+            >
+              {fmtDurationMs(remainingMs)}
+            </div>
+            {/* Progress bar */}
+            {progress !== null && (
+              <div className="mt-2 h-1.5 rounded-full bg-muted overflow-hidden">
+                <div
+                  className={cn(
+                    "h-full transition-all duration-500",
+                    tone === "imminent" ? "bg-rose-500" :
+                    tone === "urgent"   ? "bg-amber-500" :
+                    tone === "warn"     ? "bg-amber-400" :
+                                          "bg-emerald-500",
+                  )}
+                  style={{ width: `${(progress * 100).toFixed(1)}%` }}
+                />
+              </div>
+            )}
+            {/* Phase-2 status hints */}
+            {fakGatedBySlippage ? (
+              <div className="mt-2 text-xs text-rose-600 dark:text-rose-400">
+                FAK gated — best bid{" "}
+                <span className="font-mono">{fmtCents(liveBestBid ?? 0)}</span>{" "}
+                &lt; floor{" "}
+                <span className="font-mono">{fmtCents(dumpFloorPrice)}</span>{" "}
+                ({(maxDumpSlippage * 100).toFixed(1)}% slippage)
+              </div>
+            ) : noAskLive ? (
+              <div className="mt-2 text-xs text-rose-600 dark:text-rose-400">
+                No passive ASK live — next unwind tick will FAK.
+              </div>
+            ) : null}
+            <div className="mt-1.5 text-xs text-muted-foreground">
+              timeout: {fmtDurationMs(passiveUnwindTimeoutMs)} · filled{" "}
+              {fmtRelTime(openPosition.firstFilledAt)}
+              {passiveAsk?.postedAt && (
+                <> · re-posted {fmtRelTime(passiveAsk.postedAt)}</>
+              )}
+            </div>
+          </div>
+
+          {/* Position */}
+          <div className="rounded-md border border-border bg-card px-4 py-3">
+            <div className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+              Position
+            </div>
+            <div className="mt-1 text-2xl font-bold tabular-nums">
+              {fmtTokenSize(openPosition.size)}
+              <span className="ml-1 text-sm font-normal text-muted-foreground">YES</span>
+            </div>
+            <div className="mt-0.5 text-xs text-muted-foreground">
+              avg entry <span className="font-mono text-foreground">{fmtCents(openPosition.avgFillPrice)}</span>
+              {midpoint !== null && (
+                <> · mid <span className="font-mono text-foreground">{fmtCents(midpoint)}</span></>
+              )}
+            </div>
+            <div className="mt-2 grid grid-cols-2 gap-2 text-xs">
+              <div>
+                <div className="text-muted-foreground">PnL @ mid</div>
+                <div
+                  className={cn(
+                    "font-semibold tabular-nums",
+                    unrealizedPnlAtMid === null ? "text-muted-foreground" :
+                    unrealizedPnlAtMid >= 0     ? "text-emerald-600 dark:text-emerald-400" :
+                                                  "text-rose-600 dark:text-rose-400",
+                  )}
+                >
+                  {unrealizedPnlAtMid === null
+                    ? "—"
+                    : fmtUsdc(unrealizedPnlAtMid, true)}
+                </div>
+              </div>
+              <div>
+                <div className="text-muted-foreground">Cost if FAK now</div>
+                <div className="font-semibold tabular-nums text-rose-600 dark:text-rose-400">
+                  {spreadCostIfFakNow === null
+                    ? "—"
+                    : `-${fmtUsdc(spreadCostIfFakNow)}`}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* ── Book + passive ASK + recent dumps ────────────── */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+
+          {/* LEFT — Depth ladder (our passive ASK is highlighted by DepthLadder) */}
+          <div className="space-y-2">
+            <DepthLadder
+              liveBook={liveBook}
+              openOrders={openOrders}
+              yesTokenId={config.yesTokenId}
+              noTokenId={config.noTokenId}
+              midpoint={midpoint}
+              rewardsMaxSpread={config.rewardsMaxSpread}
+              queueAheadUsdc={queueAheadUsdc}
+            />
+            {passiveAsk !== null ? (
+              <div className="text-xs text-muted-foreground">
+                Our ASK{" "}
+                <span className="font-mono text-foreground">
+                  {fmtCents(passiveAsk.price)} × {fmtTokenSize(passiveAsk.size)}
+                </span>
+                {askDistance !== null && askDistance > 0 && (
+                  <> · {fmtCents(askDistance)} above best</>
+                )}
+                {askDistance !== null && askDistance === 0 && (
+                  <> · at best ask</>
+                )}
+              </div>
+            ) : (
+              <div className="text-xs text-rose-600 dark:text-rose-400">
+                No passive ASK posted.
+              </div>
+            )}
+          </div>
+
+          {/* RIGHT — Recent dumps */}
+          <div className="space-y-1.5">
+            <p className="text-xs font-medium text-muted-foreground uppercase tracking-wide">
+              Recent dumps
+            </p>
+            {recentDumps.length === 0 ? (
+              <p className="text-xs text-muted-foreground py-2">
+                No dumps yet — position still at original size.
+              </p>
+            ) : (
+              <ul className="space-y-1">
+                {recentDumps.map((d) => {
+                  const tx = d.transactionHashes[0];
+                  return (
+                    <li
+                      key={`${d.timestamp}-${d.dumpPrice}-${d.size}`}
+                      className="flex items-center gap-2 text-xs tabular-nums"
+                    >
+                      <span className="text-muted-foreground w-[52px] shrink-0">
+                        {fmtRelTime(d.timestamp)}
+                      </span>
+                      <span className="flex-1 truncate">
+                        {fmtTokenSize(d.size)} @{" "}
+                        <span className="font-mono">{fmtCents(d.dumpPrice)}</span>
+                      </span>
+                      <span className="text-rose-600 dark:text-rose-400 shrink-0">
+                        −{fmtUsdc(d.spreadCost)}
+                      </span>
+                      {tx !== undefined && tx !== "" && (
+                        <a
+                          href={`https://polygonscan.com/tx/${tx}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="shrink-0 text-muted-foreground hover:text-foreground"
+                          title={tx}
+                        >
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 // ─── Market Card ──────────────────────────────────────────────────
 // Full-width card: header with title + badges, then two columns below.
 // Left: depth ladder + bot stats. Right: market activity feed.
@@ -634,7 +1011,6 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
   } = row;
 
 
-  const isTripped = state?.tripped ?? false;
   const isInitializing = state === null && liveBook === null;
   const epochEarnings = earnings ? Number(earnings.rewardsUsdc) : 0;
 
@@ -673,7 +1049,7 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
   const shieldMaxPct = shieldScaleMax > 0 ? (maxTradeNotional / shieldScaleMax) * 100 : 0;
 
   return (
-    <Card className={cn("transition-all", isTripped && "border-rose-300 dark:border-rose-800")}>
+    <Card className="transition-all">
 
       {/* ── Header ─────────────────────────────────────────── */}
       <CardHeader className="pb-3">
@@ -702,12 +1078,6 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
             <MarketStatusBadge config={config} state={state} />
           </div>
         </div>
-        {state?.reason && (
-          <p className="text-sm text-rose-600 mt-1 flex items-center gap-1">
-            <AlertTriangle className="h-3 w-3" />
-            {state.reason}
-          </p>
-        )}
         {isInitializing && (
           <div className="flex items-center gap-2 rounded-md bg-blue-50 dark:bg-blue-950/30 px-3 py-1.5 text-sm text-blue-700 dark:text-blue-400 mt-1">
             <Activity className="h-3 w-3 shrink-0 animate-pulse" />
@@ -880,7 +1250,9 @@ export function CockpitView(): React.JSX.Element {
 
   const totals = data?.totals;
   const markets = data?.markets ?? [];
-  const recentFillTrips = data?.recentFillTrips ?? [];
+  const unwindingMarkets = data?.unwindingMarkets ?? [];
+  const passiveUnwindTimeoutMs = data?.passiveUnwindTimeoutMs ?? 5_400_000;
+  const maxDumpSlippage = data?.maxDumpSlippage ?? 0.03;
 
   // Projected daily: Σ ratePerDay × marketShareFactor across all markets.
   // Uses the best available share source per market (live → actual → scanner).
@@ -976,42 +1348,42 @@ export function CockpitView(): React.JSX.Element {
         </div>
       )}
 
-      {/* ── Fill trip banner ───────────────────────────────── */}
-      {recentFillTrips.length > 0 && (
-        <div className="rounded-md border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/30 px-4 py-3 space-y-2">
-          <div className="flex items-center gap-2 text-sm font-medium text-amber-700 dark:text-amber-400">
-            <Zap className="h-4 w-4 shrink-0" />
-            <span>
-              {recentFillTrips.length === 1
-                ? "1 market was fill-tripped today"
-                : `${recentFillTrips.length} markets were fill-tripped today`}
-            </span>
-          </div>
-          <div className="space-y-1">
-            {recentFillTrips.map((trip) => (
-              <div key={trip.marketId} className="flex items-center justify-between text-sm pl-6">
-                <span className="text-amber-800 dark:text-amber-300 truncate">{trip.title}</span>
-                <span className="text-amber-600 dark:text-amber-500 shrink-0 ml-4">
-                  {fmtRelTime(trip.trippedAt)}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
       {/* ── Market sections ─────────────────────────────────── */}
       {isLoading && (
         <p className="text-base text-muted-foreground">Loading markets…</p>
       )}
 
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-        {markets.map((row) => (
-          <MarketCard key={row.config.marketId} row={row} />
-        ))}
-      </div>
+      {unwindingMarkets.length > 0 && (
+        <section className="space-y-3">
+          <h2 className="text-lg font-semibold flex items-center gap-2">
+            <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+            Unwinding ({unwindingMarkets.length})
+          </h2>
+          <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+            {unwindingMarkets.map((row) => (
+              <UnwindCard
+                key={row.config.marketId}
+                row={row}
+                passiveUnwindTimeoutMs={passiveUnwindTimeoutMs}
+                maxDumpSlippage={maxDumpSlippage}
+              />
+            ))}
+          </div>
+        </section>
+      )}
 
-      {!isLoading && markets.length === 0 && (
+      <section className="space-y-3">
+        {unwindingMarkets.length > 0 && (
+          <h2 className="text-lg font-semibold">Quoting ({markets.length})</h2>
+        )}
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+          {markets.map((row) => (
+            <MarketCard key={row.config.marketId} row={row} />
+          ))}
+        </div>
+      </section>
+
+      {!isLoading && markets.length === 0 && unwindingMarkets.length === 0 && (
         <Card>
           <CardContent className="pt-5 text-base text-muted-foreground">
             No active markets. The reward scanner will pick markets on the next poll cycle.

@@ -15,8 +15,6 @@ import type {
   PositionOpenedEvent,
   PositionDumpedEvent,
   MarketFillTrippedEvent,
-  CircuitTrippedEvent,
-  CircuitResetEvent,
   MarketPhaseChangedEvent,
   MarketRemovedEvent,
   ScannerRunEvent,
@@ -77,8 +75,6 @@ export type BotConfigRow = {
   absentScanTolerance: number | null;
   maxMakerFeeBps: number | null;
   hysteresisMarginPct: string | null;
-  anomalyCooldownMs: number;
-  anomalyThreshold: string;
   tickIntervalMs: number;
   unwindIntervalMs: number;
   /**
@@ -86,6 +82,11 @@ export type BotConfigRow = {
    * null → use hardcoded default; 0 → feature disabled; >0 → repost every N ms.
    */
   periodicRepostIntervalMs: number | null;
+  /**
+   * Phase-1 passive ASK time budget in milliseconds.
+   * null → use hardcoded default (90 min); >0 → escalate to FAK after N ms.
+   */
+  passiveUnwindTimeoutMs: number | null;
 };
 
 /** Values required to insert a new bot-config row. */
@@ -109,9 +110,6 @@ export type BotControlRow = {
 /** Runtime state snapshot — one row per market, written by the bot. */
 export type PersistedRuntimeState = Readonly<{
   midpoint: number;
-  tripped: boolean;
-  reason?: string;
-  trippedAt?: Date;
 }>;
 
 // ─── Adapter ─────────────────────────────────────────────────────
@@ -165,8 +163,6 @@ export type DbAdapter = {
   insertLpDumpCompletedEvent(event: LpDumpCompletedEvent): Promise<void>;
   insertPositionOpenedEvent(event: PositionOpenedEvent): Promise<void>;
   insertPositionDumpedEvent(event: PositionDumpedEvent): Promise<void>;
-  insertCircuitTrippedEvent(event: CircuitTrippedEvent): Promise<void>;
-  insertCircuitResetEvent(event: CircuitResetEvent): Promise<void>;
   insertMarketPhaseChangedEvent(event: MarketPhaseChangedEvent): Promise<void>;
   insertMarketRemovedEvent(event: MarketRemovedEvent): Promise<void>;
   insertMarketFillTrippedEvent(event: MarketFillTrippedEvent): Promise<void>;
@@ -394,9 +390,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
       for (const row of rows) {
         const entry: PersistedRuntimeState = {
           midpoint: Number(row.midpoint),
-          tripped: row.tripped,
-          ...(row.reason !== null && { reason: row.reason }),
-          ...(row.trippedAt !== null && { trippedAt: row.trippedAt }),
         };
         result[row.marketId] = entry;
       }
@@ -408,9 +401,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
       const values = {
         marketId,
         midpoint: String(s.midpoint),
-        tripped: s.circuitBreaker.tripped,
-        reason: s.circuitBreaker.reason ?? null,
-        trippedAt: s.circuitBreaker.trippedAt ?? null,
         updatedAt: new Date(),
       };
 
@@ -487,6 +477,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         dumpPrice: String(e.dumpPrice),
         size: String(e.size),
         spreadCost: String(e.spreadCost),
+        transactionHashes: [...e.transactionHashes],
         timestamp: e.timestamp,
       });
     },
@@ -507,25 +498,11 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
 
     async insertPositionDumpedEvent(e: PositionDumpedEvent): Promise<void> {
       await db.insert(schema.positionDumpedEvents).values({
+        orderId: e.orderId,
         tokenId: e.tokenId,
         size: String(e.size),
         dumpPrice: String(e.dumpPrice),
-        timestamp: e.timestamp,
-      });
-    },
-
-    async insertCircuitTrippedEvent(e: CircuitTrippedEvent): Promise<void> {
-      await db.insert(schema.circuitTrippedEvents).values({
-        marketId: e.marketId,
-        reason: e.reason,
-        details: e.details,
-        timestamp: e.timestamp,
-      });
-    },
-
-    async insertCircuitResetEvent(e: CircuitResetEvent): Promise<void> {
-      await db.insert(schema.circuitResetEvents).values({
-        marketId: e.marketId,
+        transactionHashes: [...e.transactionHashes],
         timestamp: e.timestamp,
       });
     },
@@ -716,11 +693,10 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         absentScanTolerance: r.absentScanTolerance ?? null,
         maxMakerFeeBps: r.maxMakerFeeBps ?? null,
         hysteresisMarginPct: r.hysteresisMarginPct ?? null,
-        anomalyCooldownMs: r.anomalyCooldownMs,
-        anomalyThreshold: r.anomalyThreshold,
         tickIntervalMs: r.tickIntervalMs,
         unwindIntervalMs: r.unwindIntervalMs,
         periodicRepostIntervalMs: r.periodicRepostIntervalMs ?? null,
+        passiveUnwindTimeoutMs: r.passiveUnwindTimeoutMs ?? null,
       };
     },
 
@@ -744,11 +720,10 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           absentScanTolerance: cfg.absentScanTolerance ?? null,
           maxMakerFeeBps: cfg.maxMakerFeeBps ?? null,
           hysteresisMarginPct: cfg.hysteresisMarginPct ?? null,
-          anomalyCooldownMs: cfg.anomalyCooldownMs,
-          anomalyThreshold: cfg.anomalyThreshold,
           tickIntervalMs: cfg.tickIntervalMs,
           unwindIntervalMs: cfg.unwindIntervalMs,
           periodicRepostIntervalMs: cfg.periodicRepostIntervalMs ?? null,
+          passiveUnwindTimeoutMs: cfg.passiveUnwindTimeoutMs ?? null,
         })
         .returning({ id: schema.botConfig.id });
       return rows[0]!.id;

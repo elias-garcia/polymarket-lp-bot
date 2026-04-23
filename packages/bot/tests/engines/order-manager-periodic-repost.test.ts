@@ -28,7 +28,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import EventEmitter from "eventemitter3";
 import type { BotEvents, LpSpreadCalculatedEvent, OrderCancelledEvent } from "../../src/domain/events";
 import type { MarketState, BotState } from "../../src/domain/state";
-import { initialMarketState, initialCircuitBreakerState, initialFillMetrics } from "../../src/domain/state";
+import { initialMarketState, initialFillMetrics } from "../../src/domain/state";
 import { createOrderManagerEngine } from "../../src/engines/order-manager-engine";
 import type { BookSide } from "../../src/engines/data-feed-engine";
 import type { Config } from "../../src/domain/config";
@@ -89,7 +89,6 @@ function makeMarketState(overrides: Partial<MarketState> = {}): MarketState {
     bestBid: 0.50,
     bestAsk: 0.51,
     tickSize: 0.01,
-    circuitBreaker: initialCircuitBreakerState(),
     fillMetrics: initialFillMetrics(),
     ...overrides,
   };
@@ -137,7 +136,6 @@ function buildConfig(intervalMs: number): Config {
     lp: {
       depthShieldMultiplier: 0.001,
       depthShieldMinUsdc: 100,
-      maxDumpSlippage: 0.05,
       periodicRepost: { intervalMs },
     },
     orderSizing: {
@@ -232,9 +230,9 @@ describe("order-manager-engine: periodic cancel-and-repost", () => {
     vi.useRealTimers();
   });
 
-  it("fires cancelMarketOrders after (interval + offset) and emits order:cancelled with reason='periodic'", async () => {
+  it("fires targeted cancelOrders after (interval + offset) and emits order:cancelled with reason='periodic'", async () => {
     const intervalMs = 30_000;
-    const { bus, engine, cancelMarketOrders } = buildHarness(intervalMs);
+    const { bus, engine, cancelOrders } = buildHarness(intervalMs);
 
     const cancelledEvents: OrderCancelledEvent[] = [];
     bus.on("order:cancelled", (e) => cancelledEvents.push(e));
@@ -244,22 +242,22 @@ describe("order-manager-engine: periodic cancel-and-repost", () => {
     // Let the initial reconcile micro-task settle.
     await vi.advanceTimersByTimeAsync(50);
 
-    // Periodic timer has NOT fired yet — we're well below one full interval.
-    expect(cancelMarketOrders).not.toHaveBeenCalled();
+    // Clear: the initial reconcile may have invoked cancelOrders to swap the
+    // resting order — we only want to observe periodic-timer invocations.
+    cancelOrders.mockClear();
+    const periodicsBefore = cancelledEvents.filter((e) => e.reason === "periodic").length;
+    expect(periodicsBefore).toBe(0);
 
-    // Advance past one full interval. The offset is at most (intervalSec-1)s =
+    // Advance past one full interval. Offset is at most (intervalSec-1)s =
     // 29_000 ms, so by 2 × intervalMs we've definitely crossed the first fire.
     await vi.advanceTimersByTimeAsync(intervalMs * 2 + 1_000);
 
-    // The timer should have fired at least once, calling cancelMarketOrders.
-    expect(cancelMarketOrders).toHaveBeenCalled();
-    // Cast: cancelMarketOrders' stub signature is () => …, but the real adapter
-    // takes (marketId, tokenId). Re-type the recorded calls so we can assert
-    // on the arguments the engine actually passed.
-    const calls = cancelMarketOrders.mock.calls as unknown as Array<[string, string]>;
-    const firstCall = calls[0];
-    expect(firstCall?.[0]).toBe(MARKET_ID);
-    expect(firstCall?.[1]).toBe(TOKEN_ID);
+    // Periodic fire uses a targeted cancelOrders(buyIds) — SELLs are owned by
+    // the unwind engine and must never be hit by the LP's periodic path.
+    expect(cancelOrders).toHaveBeenCalled();
+    const firstCallArgs = cancelOrders.mock.calls[0] as unknown as Array<unknown>;
+    const passedIds = firstCallArgs[0] as ReadonlyArray<string>;
+    expect(passedIds).toContain("order_resting_periodic");
 
     // An order:cancelled event should have been emitted with reason "periodic".
     const periodicCancels = cancelledEvents.filter((e) => e.reason === "periodic");
@@ -372,7 +370,12 @@ describe("order-manager-engine: periodic cancel-and-repost", () => {
     // After the first fire, another fire must be scheduled for ~intervalMs later.
     // This verifies the chain-schedule recursion is wired correctly.
     const intervalMs = 30_000;
-    const { bus, engine, cancelMarketOrders } = buildHarness(intervalMs);
+    const { bus, engine } = buildHarness(intervalMs);
+
+    const periodicEvents: OrderCancelledEvent[] = [];
+    bus.on("order:cancelled", (e) => {
+      if (e.reason === "periodic") periodicEvents.push(e);
+    });
 
     await engine.start();
     bus.emit("lp:spread-calculated", spreadEvent());
@@ -380,12 +383,221 @@ describe("order-manager-engine: periodic cancel-and-repost", () => {
 
     // First fire: within the first 2 intervals the timer must have fired ≥ 1×.
     await vi.advanceTimersByTimeAsync(intervalMs * 2 + 1_000);
-    const firstFireCount = cancelMarketOrders.mock.calls.length;
+    const firstFireCount = periodicEvents.length;
     expect(firstFireCount).toBeGreaterThanOrEqual(1);
 
     // Second fire: advance by another full interval — count should grow.
     await vi.advanceTimersByTimeAsync(intervalMs + 1_000);
-    expect(cancelMarketOrders.mock.calls.length).toBeGreaterThan(firstFireCount);
+    expect(periodicEvents.length).toBeGreaterThan(firstFireCount);
+
+    await engine.stop();
+  });
+});
+
+// ─── SELL-protection tests ────────────────────────────────────────────────
+//
+// Core invariant for task #39: the unwind engine posts GTC passive SELLs
+// while draining a position. Every mid-run cancel path in the LP order
+// manager must leave those SELLs untouched — cancelling them would cost
+// queue position on an active unwind. The LP owns BUYs only.
+//
+// We seed state with both a BUY and a SELL in `activeOrders`, fire each
+// LP-side cancel trigger, and assert (a) the targeted cancelOrders call
+// carries only the BUY id, (b) the market-wide cancelMarketOrders endpoint
+// is NEVER invoked, and (c) the order:cancelled event fires only for the
+// BUY.
+
+describe("order-manager-engine: SELL (unwind) orders are never cancelled mid-run", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const BUY_ID = "order_lp_buy";
+  const SELL_ID = "order_unwind_sell";
+
+  function seedWithBuyAndSell(): BotState {
+    const activeOrders: Record<string, ActiveOrder> = {
+      [BUY_ID]: {
+        orderId: BUY_ID, marketId: MARKET_ID, tokenId: TOKEN_ID,
+        side: "BUY", price: 0.50, size: 200, layer: 0, placedAt: new Date(),
+      },
+      [SELL_ID]: {
+        orderId: SELL_ID, marketId: MARKET_ID, tokenId: TOKEN_ID,
+        side: "SELL", price: 0.60, size: 100, layer: 0, placedAt: new Date(),
+      },
+    };
+    return {
+      markets: { [MARKET_ID]: makeMarketState({ activeOrders }) },
+      marketConfigs: { [MARKET_ID]: makeMarketConfig() },
+      openPositions: {},
+    };
+  }
+
+  function buildHarnessWithState(intervalMs: number, initialState: BotState) {
+    const bus = new EventEmitter<BotEvents>();
+    let botState = initialState;
+    const store = {
+      getState: vi.fn(() => botState),
+      setState: (s: BotState) => { botState = s; },
+    } as unknown as Parameters<typeof createOrderManagerEngine>[0]["store"];
+
+    const getBook = vi.fn((_id: string) => LIVE_BOOK);
+    const signOrder = vi.fn(async () => ({ ...STUB_SIGNED_ORDER }));
+    const cancelOrders = vi.fn(async (ids: ReadonlyArray<string>) => ({
+      cancelled: [...ids], failed: [],
+    }));
+    const postOrders = vi.fn(async () => [{ orderId: "order_new_buy", status: "live" }]);
+    const cancelMarketOrders = vi.fn(async () => ({ cancelled: [], failed: [] }));
+
+    const log = {
+      info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn(),
+      child: function() { return log; },
+    } as unknown as Parameters<typeof createOrderManagerEngine>[0]["log"];
+
+    const engine = createOrderManagerEngine({
+      bus,
+      store: store as unknown as Parameters<typeof createOrderManagerEngine>[0]["store"],
+      config: buildConfig(intervalMs),
+      clobAdapter: {
+        postOrders, cancelOrders, cancelMarketOrders,
+        cancelAll: vi.fn(async () => ({ cancelled: [], failed: [] })),
+      } as unknown as Parameters<typeof createOrderManagerEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createOrderManagerEngine>[0]["chainAdapter"],
+      getBook,
+      log,
+    });
+
+    return { bus, engine, cancelOrders, cancelMarketOrders, postOrders, setState: (s: BotState) => { botState = s; } };
+  }
+
+  it("periodic fire cancels only the BUY — SELL (unwind ASK) is left alone", async () => {
+    const intervalMs = 30_000;
+    const { bus, engine, cancelOrders, cancelMarketOrders } = buildHarnessWithState(intervalMs, seedWithBuyAndSell());
+
+    const cancelled: OrderCancelledEvent[] = [];
+    bus.on("order:cancelled", (e) => cancelled.push(e));
+
+    await engine.start();
+    // We don't emit lp:spread-calculated (which would kick a reconcile-path
+    // cancel of the BUY too). Schedule the periodic timer by emitting spread
+    // then clear mocks so only the periodic fire is observed.
+    bus.emit("lp:spread-calculated", {
+      marketId: MARKET_ID, bidPrice: 0.50, askPrice: 0.51,
+      totalSpread: 0.01, spreadRatio: 0.1, trigger: "drift", timestamp: new Date(),
+    });
+    await vi.advanceTimersByTimeAsync(50);
+
+    cancelOrders.mockClear();
+    cancelMarketOrders.mockClear();
+    cancelled.length = 0;
+
+    // Advance past one full interval plus max offset.
+    await vi.advanceTimersByTimeAsync(intervalMs * 2 + 1_000);
+
+    // Market-wide cancel endpoint must NEVER fire — it has no side filter.
+    expect(cancelMarketOrders).not.toHaveBeenCalled();
+
+    // Targeted cancelOrders must have been called with the BUY id ONLY.
+    const periodicCall = cancelOrders.mock.calls.find((c) => {
+      const ids = c[0] as ReadonlyArray<string>;
+      return ids.includes(BUY_ID);
+    });
+    expect(periodicCall).toBeDefined();
+    const passedIds = periodicCall?.[0] as ReadonlyArray<string>;
+    expect(passedIds).toContain(BUY_ID);
+    expect(passedIds).not.toContain(SELL_ID);
+
+    // No order:cancelled event for the unwind SELL.
+    const sellCancelledEvents = cancelled.filter((e) => e.orderId === SELL_ID);
+    expect(sellCancelledEvents).toHaveLength(0);
+
+    await engine.stop();
+  });
+
+  it("market:fill-tripped cancels only the BUY — SELL survives", async () => {
+    const { bus, engine, cancelOrders, cancelMarketOrders, setState } = buildHarnessWithState(30_000, seedWithBuyAndSell());
+
+    const cancelled: OrderCancelledEvent[] = [];
+    bus.on("order:cancelled", (e) => cancelled.push(e));
+
+    await engine.start();
+
+    // Transition phase in state (reducer would normally do this synchronously).
+    setState({
+      markets: { [MARKET_ID]: makeMarketState({
+        phase: "FILL_TRIPPED",
+        activeOrders: seedWithBuyAndSell().markets[MARKET_ID]!.activeOrders,
+      }) },
+      marketConfigs: { [MARKET_ID]: makeMarketConfig() },
+      openPositions: {},
+    });
+    bus.emit("market:fill-tripped", { marketId: MARKET_ID, timestamp: new Date() });
+
+    // Give the void promise chance to run.
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(cancelMarketOrders).not.toHaveBeenCalled();
+
+    // Only one cancelOrders call, carrying only the BUY id.
+    const passedIds = (cancelOrders.mock.calls[0]?.[0] ?? []) as ReadonlyArray<string>;
+    expect(passedIds).toContain(BUY_ID);
+    expect(passedIds).not.toContain(SELL_ID);
+
+    const sellCancelledEvents = cancelled.filter((e) => e.orderId === SELL_ID);
+    expect(sellCancelledEvents).toHaveLength(0);
+
+    await engine.stop();
+  });
+
+  it("market:removed cancels only the BUY — SELL survives (unwind engine escalates it separately)", async () => {
+    const { bus, engine, cancelOrders, cancelMarketOrders } = buildHarnessWithState(30_000, seedWithBuyAndSell());
+
+    const cancelled: OrderCancelledEvent[] = [];
+    bus.on("order:cancelled", (e) => cancelled.push(e));
+
+    await engine.start();
+    bus.emit("market:removed", { marketId: MARKET_ID, reason: "reward_ended", timestamp: new Date() });
+
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(cancelMarketOrders).not.toHaveBeenCalled();
+    const passedIds = (cancelOrders.mock.calls[0]?.[0] ?? []) as ReadonlyArray<string>;
+    expect(passedIds).toContain(BUY_ID);
+    expect(passedIds).not.toContain(SELL_ID);
+
+    const sellCancelledEvents = cancelled.filter((e) => e.orderId === SELL_ID);
+    expect(sellCancelledEvents).toHaveLength(0);
+
+    await engine.stop();
+  });
+
+  it("reconcile (lp:spread-calculated → cancel+replace) cancels only the BUY", async () => {
+    const { bus, engine, cancelOrders, cancelMarketOrders } = buildHarnessWithState(0 /* no periodic */, seedWithBuyAndSell());
+
+    const cancelled: OrderCancelledEvent[] = [];
+    bus.on("order:cancelled", (e) => cancelled.push(e));
+
+    await engine.start();
+    // Emit a spread with a DIFFERENT bid price so reconcile triggers cancel+place.
+    bus.emit("lp:spread-calculated", {
+      marketId: MARKET_ID, bidPrice: 0.48, askPrice: 0.51,
+      totalSpread: 0.03, spreadRatio: 0.3, trigger: "drift", timestamp: new Date(),
+    });
+    await vi.advanceTimersByTimeAsync(50);
+
+    expect(cancelMarketOrders).not.toHaveBeenCalled();
+
+    // Reconcile's cancelOrders pass must include the BUY and exclude the SELL.
+    const allPassedIds = cancelOrders.mock.calls.flatMap((c) => c[0] as ReadonlyArray<string>);
+    expect(allPassedIds).not.toContain(SELL_ID);
+
+    // And the emitted order:cancelled events exclude the SELL.
+    const sellCancelledEvents = cancelled.filter((e) => e.orderId === SELL_ID);
+    expect(sellCancelledEvents).toHaveLength(0);
 
     await engine.stop();
   });
