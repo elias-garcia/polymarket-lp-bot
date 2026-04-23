@@ -85,7 +85,7 @@ describe("fetchTrades12h — pagination state machine", () => {
     ];
     const { impl, calls } = buildFetchMock([okJson(trades)]);
 
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC, retryMaxAttempts: 1 });
 
     expect(out).toBeDefined();
     expect(out!.trades).toHaveLength(3);
@@ -102,7 +102,7 @@ describe("fetchTrades12h — pagination state machine", () => {
     );
     const { impl, calls } = buildFetchMock([okJson(fullPage)]);
 
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC, retryMaxAttempts: 1 });
 
     expect(out).toBeDefined();
     // Only trades inside the 12h window are kept; the pre-cutoff tail is dropped.
@@ -122,7 +122,7 @@ describe("fetchTrades12h — pagination state machine", () => {
     const page3 = [makeTrade(NOW_SEC - 2 * PAGE_SIZE * 10 - 10)]; // short → stop
     const { impl, calls } = buildFetchMock([okJson(page1), okJson(page2), okJson(page3)]);
 
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC, retryMaxAttempts: 1 });
 
     expect(out).toBeDefined();
     expect(out!.trades).toHaveLength(PAGE_SIZE + PAGE_SIZE + 1);
@@ -143,7 +143,7 @@ describe("fetchTrades12h — pagination state machine", () => {
     const pages = Array.from({ length: 20 }, () => okJson(makeFreshPage()));
     const { impl, calls } = buildFetchMock(pages);
 
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC, retryMaxAttempts: 1 });
 
     expect(out).toBeDefined();
     expect(out!.complete).toBe(false);
@@ -155,19 +155,19 @@ describe("fetchTrades12h — pagination state machine", () => {
 
   it("returns undefined when the FIRST page fails with non-OK status", async () => {
     const { impl } = buildFetchMock([err(502)]);
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC, retryMaxAttempts: 1 });
     expect(out).toBeUndefined();
   });
 
   it("returns undefined when the FIRST page throws (network error)", async () => {
     const { impl } = buildFetchMock([new Error("ECONNRESET")]);
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC, retryMaxAttempts: 1 });
     expect(out).toBeUndefined();
   });
 
   it("returns undefined when the FIRST page response is not an array", async () => {
     const { impl } = buildFetchMock([okJson({ not: "an array" })]);
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC, retryMaxAttempts: 1 });
     expect(out).toBeUndefined();
   });
 
@@ -175,7 +175,7 @@ describe("fetchTrades12h — pagination state machine", () => {
     const page1 = Array.from({ length: PAGE_SIZE }, (_, i) => makeTrade(NOW_SEC - i * 10));
     const { impl, calls } = buildFetchMock([okJson(page1), err(500)]);
 
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC, retryMaxAttempts: 1 });
 
     expect(out).toBeDefined();
     expect(out!.trades).toHaveLength(PAGE_SIZE);
@@ -192,7 +192,7 @@ describe("fetchTrades12h — pagination state machine", () => {
       makeTrade(NOW_SEC - 120),
     ];
     const { impl } = buildFetchMock([okJson(mixed)]);
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC, retryMaxAttempts: 1 });
 
     expect(out).toBeDefined();
     expect(out!.trades).toHaveLength(2);
@@ -202,7 +202,164 @@ describe("fetchTrades12h — pagination state machine", () => {
 
   it("url-encodes the conditionId", async () => {
     const { impl, calls } = buildFetchMock([okJson([])]);
-    await fetchTrades12h("0xabc&weird?id=1", { fetchImpl: impl, nowSec: NOW_SEC });
+    await fetchTrades12h("0xabc&weird?id=1", { fetchImpl: impl, nowSec: NOW_SEC, retryMaxAttempts: 1 });
     expect(calls[0]).toContain("market=0xabc%26weird%3Fid%3D1");
+  });
+});
+
+// Build a Response mock that includes a Retry-After header. Used by the
+// retry tests to assert the header is honoured for 429 responses.
+function errWithRetryAfter(status: number, retryAfterSec: number): Response {
+  const headers = new Map<string, string>([["retry-after", retryAfterSec.toString()]]);
+  return {
+    ok: false,
+    status,
+    statusText: "err",
+    headers: { get: (k: string) => headers.get(k.toLowerCase()) ?? null },
+    json: async () => ({}),
+  } as unknown as Response;
+}
+
+// Same as err(), but with a headers.get shim so the retry helper doesn't
+// throw when it probes for Retry-After. Existing err() mocks don't need
+// this because retryMaxAttempts: 1 skips the header probe entirely.
+function errWithHeaders(status: number): Response {
+  return {
+    ok: false,
+    status,
+    statusText: "err",
+    headers: { get: () => null },
+    json: async () => ({}),
+  } as unknown as Response;
+}
+
+describe("fetchTrades12h — retry-on-transient", () => {
+  it("retries on 429 and succeeds on the second attempt", async () => {
+    const trades = [makeTrade(NOW_SEC - 60)];
+    const { impl, calls } = buildFetchMock([errWithHeaders(429), okJson(trades)]);
+
+    const out = await fetchTrades12h("0xmarket", {
+      fetchImpl: impl,
+      nowSec: NOW_SEC,
+      retryBaseDelayMs: 0, // skip real backoff
+    });
+
+    expect(out).toBeDefined();
+    expect(out!.trades).toHaveLength(1);
+    expect(out!.complete).toBe(true);
+    expect(calls).toHaveLength(2);
+  });
+
+  it("retries on 5xx (502) and succeeds on the second attempt", async () => {
+    const trades = [makeTrade(NOW_SEC - 60)];
+    const { impl, calls } = buildFetchMock([errWithHeaders(502), okJson(trades)]);
+
+    const out = await fetchTrades12h("0xmarket", {
+      fetchImpl: impl,
+      nowSec: NOW_SEC,
+      retryBaseDelayMs: 0,
+    });
+
+    expect(out).toBeDefined();
+    expect(calls).toHaveLength(2);
+  });
+
+  it("retries on network error (fetch throws) and succeeds on the second attempt", async () => {
+    const trades = [makeTrade(NOW_SEC - 60)];
+    const { impl, calls } = buildFetchMock([new Error("ECONNRESET"), okJson(trades)]);
+
+    const out = await fetchTrades12h("0xmarket", {
+      fetchImpl: impl,
+      nowSec: NOW_SEC,
+      retryBaseDelayMs: 0,
+    });
+
+    expect(out).toBeDefined();
+    expect(calls).toHaveLength(2);
+  });
+
+  it("does NOT retry on 400 (non-retriable client error)", async () => {
+    const { impl, calls } = buildFetchMock([errWithHeaders(400)]);
+
+    const out = await fetchTrades12h("0xmarket", {
+      fetchImpl: impl,
+      nowSec: NOW_SEC,
+      retryBaseDelayMs: 0,
+    });
+
+    expect(out).toBeUndefined();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("does NOT retry on a 200 with a non-array body (not transient)", async () => {
+    const { impl, calls } = buildFetchMock([okJson({ error: "bad shape" })]);
+
+    const out = await fetchTrades12h("0xmarket", {
+      fetchImpl: impl,
+      nowSec: NOW_SEC,
+      retryBaseDelayMs: 0,
+    });
+
+    expect(out).toBeUndefined();
+    expect(calls).toHaveLength(1);
+  });
+
+  it("exhausts all attempts when the endpoint is permanently unavailable", async () => {
+    // 4 attempts default — queue 4 x 429s.
+    const { impl, calls } = buildFetchMock([
+      errWithHeaders(429),
+      errWithHeaders(429),
+      errWithHeaders(429),
+      errWithHeaders(429),
+    ]);
+
+    const out = await fetchTrades12h("0xmarket", {
+      fetchImpl: impl,
+      nowSec: NOW_SEC,
+      retryBaseDelayMs: 0,
+    });
+
+    expect(out).toBeUndefined();
+    expect(calls).toHaveLength(4);
+  });
+
+  it("honours Retry-After header on 429", async () => {
+    // Retry-After: 0 seconds — no wait, retry immediately. This just
+    // asserts the header is consumed without throwing. The exact delay
+    // is already covered by the exponential-base path.
+    const trades = [makeTrade(NOW_SEC - 60)];
+    const { impl, calls } = buildFetchMock([errWithRetryAfter(429, 0), okJson(trades)]);
+
+    const out = await fetchTrades12h("0xmarket", {
+      fetchImpl: impl,
+      nowSec: NOW_SEC,
+      retryBaseDelayMs: 999_999, // deliberately huge — Retry-After:0 should win
+    });
+
+    expect(out).toBeDefined();
+    expect(calls).toHaveLength(2);
+  });
+
+  it("retries later-page failures and returns partial+complete=false when exhausted", async () => {
+    // First page ok, then 4 x 500 on page 2 → give up, return partial.
+    const page1 = Array.from({ length: PAGE_SIZE }, (_, i) => makeTrade(NOW_SEC - i * 10));
+    const { impl, calls } = buildFetchMock([
+      okJson(page1),
+      errWithHeaders(500),
+      errWithHeaders(500),
+      errWithHeaders(500),
+      errWithHeaders(500),
+    ]);
+
+    const out = await fetchTrades12h("0xmarket", {
+      fetchImpl: impl,
+      nowSec: NOW_SEC,
+      retryBaseDelayMs: 0,
+    });
+
+    expect(out).toBeDefined();
+    expect(out!.trades).toHaveLength(PAGE_SIZE);
+    expect(out!.complete).toBe(false);
+    expect(calls).toHaveLength(5); // 1 + 4 retries
   });
 });
