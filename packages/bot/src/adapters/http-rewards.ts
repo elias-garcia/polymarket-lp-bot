@@ -1519,7 +1519,7 @@ export function createHttpRewardsAdapter({
     // pool. We deliberately do NOT stop early — a market with lower rewardScore
     // but zero volume and deep book can easily outrank a high-rewardScore market
     // with heavy volume. Batching of CLOB_BATCH_SIZE avoids saturating the pool.
-    const CLOB_BATCH_SIZE = 5;
+    const CLOB_BATCH_SIZE = 3;
     const configs: LpMarketConfig[] = [];
     const skipped: SkippedMarket[] = [];
     // Tracks every conditionId evaluated this slow tick so the cache can
