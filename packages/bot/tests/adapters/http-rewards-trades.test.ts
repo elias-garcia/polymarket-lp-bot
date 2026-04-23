@@ -305,8 +305,10 @@ describe("fetchTrades12h — retry-on-transient", () => {
   });
 
   it("exhausts all attempts when the endpoint is permanently unavailable", async () => {
-    // 4 attempts default — queue 4 x 429s.
+    // 6 attempts default — queue 6 x 429s.
     const { impl, calls } = buildFetchMock([
+      errWithHeaders(429),
+      errWithHeaders(429),
       errWithHeaders(429),
       errWithHeaders(429),
       errWithHeaders(429),
@@ -320,7 +322,7 @@ describe("fetchTrades12h — retry-on-transient", () => {
     });
 
     expect(out).toBeUndefined();
-    expect(calls).toHaveLength(4);
+    expect(calls).toHaveLength(6);
   });
 
   it("honours Retry-After header on 429", async () => {
@@ -341,10 +343,12 @@ describe("fetchTrades12h — retry-on-transient", () => {
   });
 
   it("retries later-page failures and returns partial+complete=false when exhausted", async () => {
-    // First page ok, then 4 x 500 on page 2 → give up, return partial.
+    // First page ok, then 6 x 500 on page 2 → give up, return partial.
     const page1 = Array.from({ length: PAGE_SIZE }, (_, i) => makeTrade(NOW_SEC - i * 10));
     const { impl, calls } = buildFetchMock([
       okJson(page1),
+      errWithHeaders(500),
+      errWithHeaders(500),
       errWithHeaders(500),
       errWithHeaders(500),
       errWithHeaders(500),
@@ -360,6 +364,6 @@ describe("fetchTrades12h — retry-on-transient", () => {
     expect(out).toBeDefined();
     expect(out!.trades).toHaveLength(PAGE_SIZE);
     expect(out!.complete).toBe(false);
-    expect(calls).toHaveLength(5); // 1 + 4 retries
+    expect(calls).toHaveLength(7); // 1 + 6 attempts on page 2
   });
 });

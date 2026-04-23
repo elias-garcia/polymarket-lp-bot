@@ -79,10 +79,20 @@ const TRADES_OFFSET_CAP = 4_000;
  * markets to be dropped from the candidate set as "incomplete_volume_data".
  *
  * These failures are transient — waiting a second and retrying almost
- * always succeeds. The retry uses exponential backoff (500ms → 1s → 2s →
- * 4s, capped at `TRADES_RETRY_CAP_MS`) with ±20% jitter so we don't
- * synchronise retries across the concurrent batch. A `Retry-After` header
- * (sent by Cloudflare on 429) takes precedence over the computed backoff.
+ * always succeeds. The retry uses truncated exponential backoff with FULL
+ * jitter (AWS recommendation): each retry picks a uniform random delay in
+ * `[0, min(base × 2^attempt, cap)]`. Full jitter — not ±20% — is critical
+ * because during a 196-market scan all retries trip the window at roughly
+ * the same moment; narrow jitter keeps them synchronised and the window
+ * never drains. Uniform sampling across the whole backoff band spreads
+ * retries out enough that some of them land in a cooler part of the next
+ * rate-limit window. A `Retry-After` header (sent by Cloudflare on 429)
+ * takes precedence over the computed backoff.
+ *
+ * Budget sizing: 6 attempts × up to 10s per backoff step means a single
+ * failing market can span up to ~25s of retry, well past any single 10-s
+ * Cloudflare window. 4 attempts / 3.5 s span was empirically not enough
+ * in production — the window stayed hot through all the retries.
  *
  * Retriable conditions:
  *   • 429 Too Many Requests
@@ -93,9 +103,9 @@ const TRADES_OFFSET_CAP = 4_000;
  *   • 4xx other than 429 (malformed request won't improve)
  *   • 200 with non-array body (API bug or auth redirect — not transient)
  */
-const TRADES_RETRY_MAX_ATTEMPTS = 4; // 1 initial + 3 retries
+const TRADES_RETRY_MAX_ATTEMPTS = 6; // 1 initial + 5 retries
 const TRADES_RETRY_BASE_MS = 500;
-const TRADES_RETRY_CAP_MS = 5_000;
+const TRADES_RETRY_CAP_MS = 10_000;
 
 /**
  * Outcome of a single `/trades` page fetch after all retries are exhausted
@@ -171,10 +181,15 @@ async function fetchTradesPageWithRetry(
     // Last attempt — no delay, return whatever the last failure was.
     if (attempt === maxAttempts - 1) break;
 
-    // Exponential backoff with ±20% jitter. Retry-After (if present on a
-    // 429) overrides the computed exponential base.
-    const base = retryAfterMs ?? Math.min(baseDelayMs * 2 ** attempt, TRADES_RETRY_CAP_MS);
-    const jittered = base * (0.8 + Math.random() * 0.4);
+    // Truncated-exponential backoff with FULL jitter: delay is uniform in
+    // [0, exp_base]. With 196 markets retrying in lockstep, full jitter
+    // decorrelates far better than narrow (±20%) jitter — we want some
+    // retries to land early in the next rate-limit window and others to
+    // land late, so the endpoint can drain. If Retry-After is present on
+    // a 429, it overrides the computed base exactly (server knows best).
+    const expBase = Math.min(baseDelayMs * 2 ** attempt, TRADES_RETRY_CAP_MS);
+    const base = retryAfterMs ?? expBase;
+    const jittered = retryAfterMs !== undefined ? base : Math.random() * base;
     const delayMs = Math.round(jittered);
 
     log?.info(
