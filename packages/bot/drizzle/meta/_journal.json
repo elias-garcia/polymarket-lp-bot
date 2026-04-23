@@ -8,6 +8,34 @@
       "when": 1776967887092,
       "tag": "0000_steady_silhouette",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1776911737619,
+      "tag": "0003_add_passive_unwind_timeout",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1777300000000,
+      "tag": "0004_drop_circuit_breaker",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1777500000000,
+      "tag": "0005_add_dump_tx_hashes",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1776950856169,
+      "tag": "0006_rapid_madelyne_pryor",
+      "breakpoints": true
     }
   ]
 }

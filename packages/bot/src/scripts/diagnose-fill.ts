@@ -132,13 +132,22 @@ async function main() {
     console.log("  ⚠️  No dump events in the last 2 hours.");
   } else {
     for (const d of dumps) {
+      const order = d.orderId ? `  order: ${d.orderId.slice(0, 12)}…` : "";
+      const txs =
+        d.transactionHashes && d.transactionHashes.length > 0
+          ? `  tx: ${d.transactionHashes.map((h) => h.slice(0, 10) + "…").join(",")}`
+          : "";
       console.log(
-        `  [position:dumped]  ${d.timestamp.toISOString()}  size=${Number(d.size).toFixed(0)} @ $${Number(d.dumpPrice).toFixed(3)}  token: ${d.tokenId.slice(0, 12)}…`,
+        `  [position:dumped]  ${d.timestamp.toISOString()}  size=${Number(d.size).toFixed(0)} @ $${Number(d.dumpPrice).toFixed(3)}  token: ${d.tokenId.slice(0, 12)}…${order}${txs}`,
       );
     }
     for (const d of lpDumps) {
+      const txs =
+        d.transactionHashes && d.transactionHashes.length > 0
+          ? `  tx: ${d.transactionHashes.map((h) => h.slice(0, 10) + "…").join(",")}`
+          : "";
       console.log(
-        `  [lp:dump:complete]  ${d.timestamp.toISOString()}  market: ${d.marketId.slice(0, 10)}…  size=${Number(d.size).toFixed(0)} @ $${Number(d.dumpPrice).toFixed(3)}  spreadCost=$${Number(d.spreadCost).toFixed(2)}`,
+        `  [lp:dump:complete]  ${d.timestamp.toISOString()}  market: ${d.marketId.slice(0, 10)}…  size=${Number(d.size).toFixed(0)} @ $${Number(d.dumpPrice).toFixed(3)}  spreadCost=$${Number(d.spreadCost).toFixed(2)}${txs}`,
       );
     }
   }
@@ -150,11 +159,8 @@ async function main() {
     console.log("  (no runtime state rows)");
   } else {
     for (const r of runtimeRows) {
-      const trippedStr = r.tripped
-        ? `  ⚠️  TRIPPED: ${r.reason ?? "?"} (at ${r.trippedAt?.toISOString() ?? "?"})`
-        : "";
       console.log(
-        `  market: ${r.marketId.slice(0, 10)}…  mid=$${Number(r.midpoint).toFixed(3)}${trippedStr}`,
+        `  market: ${r.marketId.slice(0, 10)}…  mid=$${Number(r.midpoint).toFixed(3)}`,
       );
     }
   }

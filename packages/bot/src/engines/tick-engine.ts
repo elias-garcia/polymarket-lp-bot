@@ -14,9 +14,9 @@ import type { Engine } from "./index";
  *   1. Hot-reload market configs from state (populated by reward scanner)
  *   2. Iterate all active markets and emit tick events:
  *      - tick:spread  (every tick) → triggers lp-spread-engine, event-schedule-engine
- *      - tick:risk    (every tick) → triggers circuit-breaker-engine
- *   3. Portfolio-level risk check once per tick
- *   4. Daily UTC reset detection
+ *      - tick:risk    (every tick) → generic per-market risk tick (currently no consumer;
+ *                                    kept for DB auditability + future hooks)
+ *   3. Daily UTC reset detection
  *
  * Key differences from MM bot:
  *   - No TRADING_STAGES or DB stage-based market loading

@@ -36,11 +36,10 @@ type ConfigRow = {
   absentScanTolerance: number | null;
   maxMakerFeeBps: number | null;
   hysteresisMarginPct: string | null;
-  anomalyCooldownMs: number | null;
-  anomalyThreshold: string;
   tickIntervalMs: number | null;
   unwindIntervalMs: number | null;
   periodicRepostIntervalMs: number | null;
+  passiveUnwindTimeoutMs: number | null;
 };
 
 type ControlRow = {
@@ -74,11 +73,10 @@ const EMPTY: ConfigRow = {
   absentScanTolerance: null,
   maxMakerFeeBps: null,
   hysteresisMarginPct: null,
-  anomalyCooldownMs: null,
-  anomalyThreshold: "",
   tickIntervalMs: null,
   unwindIntervalMs: null,
   periodicRepostIntervalMs: null,
+  passiveUnwindTimeoutMs: null,
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -360,10 +358,9 @@ export function SettingsView(): React.JSX.Element {
     gte("absentScanTolerance",         form.absentScanTolerance, 1,      "Absent scan tolerance");
     range("maxMakerFeeBps",            form.maxMakerFeeBps,   0, 10000,  "Max maker fee");
     range("hysteresisMarginPct",       form.hysteresisMarginPct, 0, 100, "Hysteresis margin");
-    pos("anomalyCooldownMs",           form.anomalyCooldownMs,           "Anomaly cooldown");
-    excl("anomalyThreshold",           form.anomalyThreshold, 0, 1,      "Anomaly threshold");
     pos("tickIntervalMs",              form.tickIntervalMs,              "Tick interval");
     pos("unwindIntervalMs",            form.unwindIntervalMs,            "Unwind interval");
+    pos("passiveUnwindTimeoutMs",      form.passiveUnwindTimeoutMs,      "Passive unwind timeout");
 
     // Periodic repost: null/empty = use default, 0 = disabled, otherwise must be >=1000ms.
     if (form.periodicRepostIntervalMs !== null && form.periodicRepostIntervalMs !== undefined) {
@@ -537,14 +534,6 @@ export function SettingsView(): React.JSX.Element {
             <input className={inputCls} type="number" step="1" min="1" required
               value={form.depthShieldMinUsdc} onChange={str("depthShieldMinUsdc")} placeholder="500" />
           </Field>
-          <Field
-            label="Max dump slippage (0–1)"
-            hint="Maximum fraction of capital per fill that can be lost to slippage when the bot sells acquired YES tokens. Used in expected-cost calculations."
-            error={errors["maxDumpSlippage"]}
-          >
-            <input className={inputCls} type="number" step="any" min="0.001" max="1" required
-              value={form.maxDumpSlippage} onChange={str("maxDumpSlippage")} placeholder="0.05" />
-          </Field>
         </Section>
 
         {/* Order Sizing */}
@@ -657,27 +646,6 @@ export function SettingsView(): React.JSX.Element {
           </Field>
         </Section>
 
-        {/* Risk */}
-        <Section title="Risk controls">
-          <Field
-            label="Anomaly cooldown (ms)"
-            hint="After the circuit breaker trips for a market, how long the bot waits before considering it safe to quote again."
-            error={errors["anomalyCooldownMs"]}
-          >
-            <input className={inputCls} type="number" step="1000" min="1000" required
-              value={form.anomalyCooldownMs ?? ""} onChange={numField("anomalyCooldownMs")} placeholder="300000" />
-            <MsHint ms={form.anomalyCooldownMs} />
-          </Field>
-          <Field
-            label="Anomaly threshold (0–1)"
-            hint="Fraction of the mid-price at which a price movement is considered anomalous and trips the circuit breaker. E.g. 0.15 = a 15% move halts quoting."
-            error={errors["anomalyThreshold"]}
-          >
-            <input className={inputCls} type="number" step="any" min="0.001" max="0.999" required
-              value={form.anomalyThreshold} onChange={str("anomalyThreshold")} placeholder="0.15" />
-          </Field>
-        </Section>
-
         {/* Timing */}
         <Section title="Timing">
           <Field
@@ -690,15 +658,6 @@ export function SettingsView(): React.JSX.Element {
             <MsHint ms={form.tickIntervalMs} />
           </Field>
           <Field
-            label="Unwind interval (ms)"
-            hint="How often the unwind engine checks for acquired YES inventory that needs to be sold."
-            error={errors["unwindIntervalMs"]}
-          >
-            <input className={inputCls} type="number" step="100" min="100" required
-              value={form.unwindIntervalMs ?? ""} onChange={numField("unwindIntervalMs")} placeholder="10000" />
-            <MsHint ms={form.unwindIntervalMs} />
-          </Field>
-          <Field
             label="Periodic repost interval (ms)"
             hint="Cancel + re-place orders per market on this cadence, offset by a deterministic [1, intervalSec-1] second slot per market so the fleet isn't synced and no market fires at :00. Bounds FIFO-queue staleness when other LPs cancel ahead of us without a WS notification. Leave empty to use the default (30000 ms). Set to 0 to disable."
             error={errors["periodicRepostIntervalMs"]}
@@ -706,6 +665,36 @@ export function SettingsView(): React.JSX.Element {
             <input className={inputCls} type="number" step="1000" min="0"
               value={form.periodicRepostIntervalMs ?? ""} onChange={numField("periodicRepostIntervalMs")} placeholder="30000" />
             <MsHint ms={form.periodicRepostIntervalMs} />
+          </Field>
+        </Section>
+
+        {/* Unwind engine */}
+        <Section title="Unwind engine">
+          <Field
+            label="Unwind interval (ms)"
+            hint="How often the unwind engine polls for acquired YES inventory. The tick cadence doubles as the retry interval — partial fills and slippage rejections roll forward to the next tick."
+            error={errors["unwindIntervalMs"]}
+          >
+            <input className={inputCls} type="number" step="100" min="100" required
+              value={form.unwindIntervalMs ?? ""} onChange={numField("unwindIntervalMs")} placeholder="5000" />
+            <MsHint ms={form.unwindIntervalMs} />
+          </Field>
+          <Field
+            label="Max dump slippage (0–1)"
+            hint="Fraction below the original fill price at which the engine escalates from a passive ASK to a FAK dump (panic trigger). Also the cap on the Phase-2 FAK: it won't post a FAK if the best bid implies worse slippage than this. Example: 0.05 = bail on the passive leg when bestBid ≤ fillPrice × 0.95."
+            error={errors["maxDumpSlippage"]}
+          >
+            <input className={inputCls} type="number" step="any" min="0.001" max="1" required
+              value={form.maxDumpSlippage} onChange={str("maxDumpSlippage")} placeholder="0.05" />
+          </Field>
+          <Field
+            label="Passive unwind timeout (ms)"
+            hint="Time budget for the Phase-1 passive ASK. After this window elapses since the fill, the engine escalates to a Phase-2 FAK dump regardless of slippage. Sized for the 24h–8h quoting window where adverse selection is minimal."
+            error={errors["passiveUnwindTimeoutMs"]}
+          >
+            <input className={inputCls} type="number" step="60000" min="60000" required
+              value={form.passiveUnwindTimeoutMs ?? ""} onChange={numField("passiveUnwindTimeoutMs")} placeholder="5400000" />
+            <MsHint ms={form.passiveUnwindTimeoutMs} />
           </Field>
         </Section>
 

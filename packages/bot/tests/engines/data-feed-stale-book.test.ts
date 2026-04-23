@@ -17,7 +17,7 @@ import { describe, it, expect, vi } from "vitest";
 import EventEmitter from "eventemitter3";
 import type { BotEvents } from "../../src/domain/events";
 import type { MarketState } from "../../src/domain/state";
-import { initialMarketState, initialCircuitBreakerState, initialFillMetrics } from "../../src/domain/state";
+import { initialMarketState, initialFillMetrics } from "../../src/domain/state";
 import { createDataFeedEngine } from "../../src/engines/data-feed-engine";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -40,7 +40,6 @@ function makeMarketState(opts: {
     bestAsk: opts.bestAsk,
     midpoint: opts.midpoint,
     phase: "ACTIVE",
-    circuitBreaker: initialCircuitBreakerState(),
     fillMetrics: initialFillMetrics(),
   };
 }

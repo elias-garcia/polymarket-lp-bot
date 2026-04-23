@@ -20,7 +20,6 @@ import {
   createDataFeedEngine,
   createLpSpreadEngine,
   createOrderManagerEngine,
-  createCircuitBreakerEngine,
   createFillHandlerEngine,
   createUnwindEngine,
   createSnapshotEngine,
@@ -277,7 +276,7 @@ async function main(): Promise<void> {
     depthShieldMultiplier: config.lp.depthShieldMultiplier,
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
     maxMakerFeeBps: config.rewardScanner.maxMakerFeeBps,
-    maxDumpSlippage: config.lp.maxDumpSlippage,
+    maxDumpSlippage: config.unwind.maxDumpSlippage,
     log: log.child("rewards"),
   });
 
@@ -423,7 +422,7 @@ async function main(): Promise<void> {
 
   // ── 6. Create & Start Engines ──────────────────────────────────────
   // Order matters:
-  //   data-feed → fill-handler → snapshot → circuit-breaker →
+  //   data-feed → fill-handler → snapshot →
   //   reward-scanner → event-schedule → lp-spread → order-manager →
   //   reward-tracker → tick (last)
   //
@@ -463,19 +462,14 @@ async function main(): Promise<void> {
       notifier,
       log: log.child("unwind"),
       intervalMs: config.unwind.intervalMs,
-      maxDumpSlippage: config.lp.maxDumpSlippage,
+      maxDumpSlippage: config.unwind.maxDumpSlippage,
+      passiveUnwindTimeoutMs: config.unwind.passiveUnwindTimeoutMs,
     }),
     createSnapshotEngine({
       bus,
       store,
       db,
       log: log.child("snapshot"),
-    }),
-    createCircuitBreakerEngine({
-      bus,
-      store,
-      config,
-      log: log.child("circuit-breaker"),
     }),
     createRewardScannerEngine({
       bus,

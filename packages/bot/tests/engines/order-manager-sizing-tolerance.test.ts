@@ -23,7 +23,7 @@ import { describe, it, expect, vi } from "vitest";
 import EventEmitter from "eventemitter3";
 import type { BotEvents, LpSpreadCalculatedEvent } from "../../src/domain/events";
 import type { MarketState } from "../../src/domain/state";
-import { initialMarketState, initialCircuitBreakerState, initialFillMetrics } from "../../src/domain/state";
+import { initialMarketState, initialFillMetrics } from "../../src/domain/state";
 import type { BotState } from "../../src/domain/state";
 import { createOrderManagerEngine } from "../../src/engines/order-manager-engine";
 import type { BookSide } from "../../src/engines/data-feed-engine";
@@ -95,7 +95,6 @@ function makeMarketState(overrides: Partial<MarketState> = {}): MarketState {
     bestBid: 0.70,
     bestAsk: 0.71,
     tickSize: 0.01,
-    circuitBreaker: initialCircuitBreakerState(),
     fillMetrics: initialFillMetrics(),
     ...overrides,
   };
@@ -158,7 +157,6 @@ function buildHarness(tolerancePct: number, allocatedCapital: number, restingSiz
     lp: {
       depthShieldMultiplier: 0.001, // tiny multiplier so bidVol24h=0 doesn't block
       depthShieldMinUsdc: 100,
-      maxDumpSlippage: 0.05,
       dumpMinFillRatio: 0.5,
       dumpFakTimeout: 5000,
       minAcceptablePrice: 0.05,

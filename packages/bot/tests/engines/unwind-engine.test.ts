@@ -123,6 +123,8 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       maxDumpSlippage: 0.05,
+      // Force Phase 2 FAK path for tests that assert historical behaviour.
+      passiveUnwindTimeoutMs: 0,
     });
 
     await engine.start();
@@ -172,6 +174,8 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       maxDumpSlippage: 0.05,
+      // Force Phase 2 FAK path for tests that assert historical behaviour.
+      passiveUnwindTimeoutMs: 0,
     });
 
     await engine.start();
@@ -221,6 +225,8 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       maxDumpSlippage: 0.05,
+      // Force Phase 2 FAK path for tests that assert historical behaviour.
+      passiveUnwindTimeoutMs: 0,
     });
 
     await engine.start();
@@ -264,6 +270,8 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       maxDumpSlippage: 0.05,
+      // Force Phase 2 FAK path for tests that assert historical behaviour.
+      passiveUnwindTimeoutMs: 0,
     });
 
     await engine.start();
@@ -300,6 +308,8 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       maxDumpSlippage: 0.05,
+      // Force Phase 2 FAK path for tests that assert historical behaviour.
+      passiveUnwindTimeoutMs: 0,
     });
 
     await engine.start();
@@ -339,6 +349,8 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       maxDumpSlippage: 0.05,
+      // Force Phase 2 FAK path for tests that assert historical behaviour.
+      passiveUnwindTimeoutMs: 0,
     });
 
     await engine.start();
@@ -396,6 +408,8 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       maxDumpSlippage: 0.05,
+      // Force Phase 2 FAK path for tests that assert historical behaviour.
+      passiveUnwindTimeoutMs: 0,
     });
 
     await engine.start();

@@ -2,7 +2,6 @@ import type EventEmitter from "eventemitter3";
 import type {
   BotEvents,
   LpSpreadCalculatedEvent,
-  CircuitTrippedEvent,
   MarketRemovedEvent,
   MarketFillTrippedEvent,
   TickSpreadEvent,
@@ -66,7 +65,7 @@ export function createOrderManagerEngine({
 }: OrderManagerEngineDeps): Engine {
   // ─── TokenId Cache ────────────────────────────────────────────────
   // Populated by placeOrders on every successful placement. Used by
-  // cancelAllForMarket when the market has already been removed from
+  // cancelAllLpForMarket when the market has already been removed from
   // marketConfigs (race: fill arrives while placeOrders is in-flight and
   // activeOrders in state is still empty).
   const marketTokenIds = new Map<MarketId, string>();
@@ -273,7 +272,7 @@ export function createOrderManagerEngine({
     }
 
     // Cache the tokenId before any async work. Belt-and-suspenders fallback for
-    // cancelAllForMarket in edge cases where marketConfig may not be accessible
+    // cancelAllLpForMarket in edge cases where marketConfig may not be accessible
     // while we are awaiting signatures or the HTTP post below.
     marketTokenIds.set(marketId, entry.yesTokenId);
 
@@ -321,10 +320,11 @@ export function createOrderManagerEngine({
       const responses = await clobAdapter.postOrders(requests);
 
       // ── Race guard 2: fill during postOrders HTTP call ────────────
-      // A fill can arrive while we await postOrders. cancelAllForMarket from
+      // A fill can arrive while we await postOrders. cancelAllLpForMarket from
       // onMarketFillTripped may have already run — but if activeOrders was
-      // empty at that moment, the exchange call was skipped and these newly
-      // placed orders are now live with no pending cancel. Cancel them here.
+      // empty at that moment, that call was a no-op and these newly placed
+      // orders are now live with no pending cancel. Cancel them here directly
+      // (targeted, so the unwind engine's passive ASK is unaffected).
       if (store.getState().markets[marketId]?.phase === "FILL_TRIPPED") {
         const idsToCancel = responses
           .map((r) => r?.orderId)
@@ -464,9 +464,6 @@ export function createOrderManagerEngine({
 
     if (market === undefined || entry === undefined) return;
 
-    // Don't reconcile when circuit breaker is active
-    if (market.circuitBreaker.tripped) return;
-
     // Don't reconcile when not in ACTIVE phase
     if (market.phase !== "ACTIVE") return;
 
@@ -478,7 +475,10 @@ export function createOrderManagerEngine({
     const desired = buildDesiredOrders(spread, entry.minOrderSize);
     const tickSize = market.tickSize ?? 0.01;
 
-    const allActive = Object.values(market.activeOrders);
+    // Only compare against BUY orders. SELL orders belong to the unwind engine,
+    // which manages their lifecycle independently — the LP strategy must never
+    // cancel an unwind SELL or its queue position on an active drain is lost.
+    const allActive = Object.values(market.activeOrders).filter((o) => o.side === "BUY");
     const sizeTolerance = config.orderSizing.orderSizingTolerancePct;
     if (restingOrdersMatch(desired, allActive, tickSize, sizeTolerance)) {
       // Special case: desired=[] AND resting=[] means we WANT to quote but can't
@@ -623,11 +623,21 @@ export function createOrderManagerEngine({
     }
   }
 
-  // ─── Cancel All For Market ─────────────────────────────────────────
+  // ─── Cancel All LP (BUY) Orders For Market ────────────────────────
+  //
+  // Targets ONLY the LP's resting BUY orders. SELL orders are owned by the
+  // unwind engine (passive ASKs during Phase 1) and must survive every
+  // mid-run LP-side cancel path — cancelling them would cost queue position
+  // on an active drain. Startup/shutdown global cancels still wipe SELLs via
+  // reconciler.cancelAll() and unwind-engine.stop(), which is correct.
+  //
+  // We deliberately do NOT call the market-wide /cancel-market-orders
+  // endpoint here because it has no side filter and would nuke our own
+  // passive ASKs along with the LP BUYs.
 
-  async function cancelAllForMarket(
+  async function cancelAllLpForMarket(
     marketId: MarketId,
-    reason: "circuit_breaker" | "stale" | "exchange" | "market_disabled" | "drift" | "depth_change" | "fill_tripped" | "periodic",
+    reason: "stale" | "market_disabled" | "drift" | "depth_change" | "fill_tripped" | "periodic",
     logMessage: string,
   ): Promise<void> {
     const state = store.getState();
@@ -635,41 +645,34 @@ export function createOrderManagerEngine({
 
     if (market === undefined) return;
 
-    const activeOrders = Object.values(market.activeOrders);
+    // Filter to BUY — SELLs are unwind-owned and never touched here.
+    const buyOrders = Object.values(market.activeOrders).filter((o) => o.side === "BUY");
 
-    // Always hit the exchange for fill_tripped and exchange (dump) reasons:
-    //   • fill_tripped: a placeOrders call may still be in-flight. The orders
-    //     don't exist in activeOrders yet but may arrive on the exchange at any
-    //     moment. Calling cancelMarketOrders now covers any existing orders;
-    //     the post-place race guard in placeOrders covers the rest.
-    //   • exchange: stale orders from a previous session may be live.
-    // For all other reasons, skip the API call when nothing is tracked.
-    if (activeOrders.length === 0 && reason !== "exchange" && reason !== "fill_tripped") return;
-
-    log.info({ marketId, count: activeOrders.length }, logMessage);
-
-    // The market config may already be removed from state by the time this runs
-    // (e.g., reduceMarketFillTripped fires synchronously before this handler).
-    // Fall back to extracting the yesTokenId from an active order, then the
-    // tokenId cache populated by placeOrders — covers the race where
-    // fill_tripped fires while activeOrders is empty (no orders in state yet).
-    const entry = state.marketConfigs[marketId];
-    const yesTokenId = entry?.yesTokenId ?? activeOrders[0]?.tokenId ?? marketTokenIds.get(marketId);
-
-    if (yesTokenId === undefined) {
-      log.warn({ marketId }, "Cannot cancel — no tokenId available");
+    if (buyOrders.length === 0) {
+      // Nothing tracked. The in-flight placeOrders race guard (inside
+      // placeOrders itself) already covers the "fill_tripped arrives mid-POST"
+      // case by cancelling each just-placed id before emitting order:placed.
       return;
     }
 
+    log.info({ marketId, count: buyOrders.length, reason }, logMessage);
+
     try {
-      await clobAdapter.cancelMarketOrders(marketId, yesTokenId);
+      const ids = buyOrders.map((o) => o.orderId);
+      const result = await clobAdapter.cancelOrders(ids);
       const now = new Date();
-      for (const order of activeOrders) {
-        bus.emit("order:cancelled", { orderId: order.orderId, marketId, reason, timestamp: now });
+      const orderById = new Map(buyOrders.map((o) => [o.orderId, o]));
+      for (const orderId of result.cancelled) {
+        if (orderById.has(orderId)) {
+          bus.emit("order:cancelled", { orderId, marketId, reason, timestamp: now });
+        }
       }
-      log.debug({ marketId, hadTrackedOrders: activeOrders.length }, "Market cancel-all complete");
+      log.debug(
+        { marketId, confirmed: result.cancelled.length, requested: ids.length },
+        "LP cancel-all (BUY-only) complete",
+      );
     } catch (err: unknown) {
-      log.error({ error: err, marketId }, "Market cancel-all failed");
+      log.error({ error: err, marketId }, "LP cancel-all failed");
     }
   }
 
@@ -703,7 +706,7 @@ export function createOrderManagerEngine({
         clearPeriodicRepost(marketId);
         return;
       }
-      void cancelAllForMarket(
+      void cancelAllLpForMarket(
         marketId,
         "periodic",
         "Periodic cancel-and-repost — resetting FIFO queue",
@@ -748,21 +751,22 @@ export function createOrderManagerEngine({
     void serializedReconcile(event);
   }
 
-  function onCircuitTripped(event: CircuitTrippedEvent): void {
-    void cancelAllForMarket(event.marketId, "circuit_breaker", "Circuit breaker tripped — cancelling orders");
-  }
-
   function onMarketRemoved(event: MarketRemovedEvent): void {
     clearPeriodicRepost(event.marketId);
-    void cancelAllForMarket(event.marketId, "market_disabled", "Market removed — cancelling orders");
+    // LP BUY orders only — unwind engine's onMarketRemoved handler escalates
+    // any open SELL ASKs to Phase-2 FAK on the next tick.
+    void cancelAllLpForMarket(event.marketId, "market_disabled", "Market removed — cancelling LP orders");
   }
 
   function onMarketFillTripped(event: MarketFillTrippedEvent): void {
-    // Market tripped due to a fill — cancel all resting LP orders immediately.
-    // Phase is already FILL_TRIPPED in state (reducer ran synchronously before this
-    // handler fires), so reconcileOrders will never re-quote this market.
+    // Market tripped due to a fill — cancel the LP's resting BUY orders.
+    // Phase is already FILL_TRIPPED in state (reducer ran synchronously before
+    // this handler fires), so reconcileOrders will never re-quote this market.
+    // Any just-placed BUY that hasn't hit activeOrders yet is handled by the
+    // post-place race guard inside placeOrders. SELLs (unwind ASKs) are left
+    // alone — the unwind engine drains the resulting position independently.
     clearPeriodicRepost(event.marketId);
-    void cancelAllForMarket(event.marketId, "fill_tripped", "Market fill-tripped — cancelling all LP orders");
+    void cancelAllLpForMarket(event.marketId, "fill_tripped", "Market fill-tripped — cancelling LP orders");
   }
 
   // Track last spread per market so the dark-market watchdog and dump-failed handler
@@ -792,7 +796,6 @@ export function createOrderManagerEngine({
     start(): Promise<void> {
       bus.on("lp:spread-calculated", onSpreadCalculated);
       bus.on("tick:spread", onTickReconcile);
-      bus.on("circuit:tripped", onCircuitTripped);
       bus.on("market:removed", onMarketRemoved);
       bus.on("market:fill-tripped", onMarketFillTripped);
       log.info({}, "LP Order manager engine started");
@@ -802,7 +805,6 @@ export function createOrderManagerEngine({
     stop(): Promise<void> {
       bus.removeListener("lp:spread-calculated", onSpreadCalculated);
       bus.removeListener("tick:spread", onTickReconcile);
-      bus.removeListener("circuit:tripped", onCircuitTripped);
       bus.removeListener("market:removed", onMarketRemoved);
       bus.removeListener("market:fill-tripped", onMarketFillTripped);
       lastSpread.clear();

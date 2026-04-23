@@ -96,7 +96,6 @@ export function createLpSpreadEngine({
     }
 
     if (market.midpoint === 0) return;
-    if (market.circuitBreaker.tripped) return;
     if (market.phase !== "ACTIVE") return;
 
     // Don't quote at extreme midpoints (< 0.10 or > 0.90)
@@ -253,7 +252,7 @@ export function createLpSpreadEngine({
   function onOrderCancelled(event: OrderCancelledEvent): void {
     // When the order manager cancels an order because depth at our tick eroded
     // (shield walk stepped back), immediately re-post at the new depth-safe price.
-    // Other cancel reasons (drift, stale, circuit_breaker, etc.) are handled either
+    // Other cancel reasons (drift, stale, etc.) are handled either
     // by the next midpoint:updated (drift) or don't need a re-post at all.
     if (event.reason === "depth_change") {
       calculateForMarket(event.marketId, "depth_change");

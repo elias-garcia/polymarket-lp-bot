@@ -7,8 +7,25 @@ import {
   marketConfigs,
   marketRuntimeState,
   lpSpreadEvents,
+  botConfig,
 } from "@polymarket/db";
 import { and, desc, eq, not, gte, sql } from "drizzle-orm";
+
+// Default passive-unwind timeout used when bot_config has no row / null value.
+// Matches the bot's hardcoded fallback in packages/bot/src/domain/config.ts.
+const DEFAULT_PASSIVE_UNWIND_TIMEOUT_MS = 5_400_000; // 90 minutes
+
+// Default dump slippage gate used when bot_config has no row — matches the
+// hardcoded fallback in packages/bot/src/domain/config.ts. Used by the cockpit
+// UI to show the Phase-2 FAK gate floor when a card is past timeout.
+const DEFAULT_MAX_DUMP_SLIPPAGE = 0.03;
+
+// Dust threshold matching the bot reducer — positions smaller than this are
+// treated as flat and don't warrant a card.
+const POSITION_DUST = 0.01;
+
+// How many recent dump rows to attach to each unwinding card.
+const RECENT_DUMPS_PER_MARKET = 5;
 import { NextResponse } from "next/server";
 import {
   computeCashflowPnl,
@@ -22,7 +39,7 @@ import {
  *
  * Hybrid approach:
  *   - Live Polymarket API calls for: order book depth, our open orders, wallet earnings
- *   - DB for: runtime state (P&L, circuit breaker), fill/dump counts, spread history
+ *   - DB for: runtime state (P&L), fill/dump counts, spread history
  *
  * This means the cockpit works immediately on first boot — no need to wait
  * for the rewards tracker or spread events to accumulate.
@@ -609,9 +626,13 @@ export async function GET(): Promise<Response> {
     const twentyFourHoursAgo = new Date(midnightUtcSeconds() * 1000);
 
     // ── DB queries ────────────────────────────────────────────────
+    //
+    // We now INCLUDE FILL_TRIPPED markets in the main configs pull so
+    // unwinding markets participate in the same live-book / open-orders
+    // pipeline as quoting markets. They're partitioned into a separate
+    // `unwindingMarkets` array downstream.
     const [
       configs,
-      recentFillTrippedRows,
       states,
       recentSpreads,
       fillCountRows,
@@ -619,34 +640,17 @@ export async function GET(): Promise<Response> {
       totalFillRow,
       totalSpreadCostRow,
       latestVolumeRows,
+      openedAggRows,
+      dumpedAggRows,
+      recentDumpRows,
+      passivePostedAtRows,
+      botCfgRows,
     ] = await Promise.all([
       db
         .select()
         .from(marketConfigs)
-        .where(
-          and(
-            not(eq(marketConfigs.status, "DISABLED")),
-            not(eq(marketConfigs.status, "FILL_TRIPPED")),
-          ),
-        )
+        .where(not(eq(marketConfigs.status, "DISABLED")))
         .orderBy(desc(marketConfigs.rewardScore)),
-
-      // Separate query for fill-tripped markets — only those tripped in the
-      // last 24h so the banner auto-dismisses after the session is stale.
-      db
-        .select({
-          marketId: marketConfigs.marketId,
-          title: marketConfigs.title,
-          trippedAt: marketConfigs.updatedAt,
-        })
-        .from(marketConfigs)
-        .where(
-          and(
-            eq(marketConfigs.status, "FILL_TRIPPED"),
-            gte(marketConfigs.updatedAt, new Date(midnightUtcSeconds() * 1000)),
-          ),
-        )
-        .orderBy(desc(marketConfigs.updatedAt)),
 
       db.select().from(marketRuntimeState),
 
@@ -707,6 +711,73 @@ export async function GET(): Promise<Response> {
         FROM scanner_candidates
         ORDER BY market_id, scanned_at DESC
       `),
+
+      // ── Unwind-specific queries ───────────────────────────────
+      // Net open position per tokenId, rebuilt from events
+      // (bot state is in-memory only).
+      db.execute<{
+        token_id: string;
+        market_id: string;
+        total_opened: string;
+        weighted_notional: string;
+        first_filled_at: Date;
+        last_filled_at: Date;
+      }>(sql`
+        SELECT token_id,
+               market_id,
+               SUM(size::numeric)                  AS total_opened,
+               SUM(size::numeric * price::numeric) AS weighted_notional,
+               MIN(timestamp)                      AS first_filled_at,
+               MAX(timestamp)                      AS last_filled_at
+        FROM position_opened_events
+        GROUP BY token_id, market_id
+      `),
+      db.execute<{ token_id: string; total_dumped: string }>(sql`
+        SELECT token_id, SUM(size::numeric) AS total_dumped
+        FROM position_dumped_events
+        GROUP BY token_id
+      `),
+      // Recent dump events per market, windowed so we only return the
+      // last RECENT_DUMPS_PER_MARKET rows for each marketId.
+      db.execute<{
+        market_id: string;
+        dump_price: string;
+        size: string;
+        spread_cost: string;
+        transaction_hashes: string[] | null;
+        timestamp: Date;
+      }>(sql`
+        SELECT market_id, dump_price, size, spread_cost, transaction_hashes, timestamp
+        FROM (
+          SELECT market_id, dump_price, size, spread_cost, transaction_hashes, timestamp,
+                 ROW_NUMBER() OVER (PARTITION BY market_id ORDER BY timestamp DESC) AS rn
+          FROM lp_dump_completed_events
+        ) t
+        WHERE rn <= ${RECENT_DUMPS_PER_MARKET}
+        ORDER BY market_id, timestamp DESC
+      `),
+      // postedAt timestamp for each resting order id — displayed as a
+      // cosmetic "posted Xh ago" subtext on the unwind card. The countdown
+      // itself is based on firstFilledAt (from openedAggRows) to match the
+      // bot's own escalation timer. 30-day window keeps the query cheap
+      // while still covering long-lived passive ASKs.
+      db.execute<{ order_id: string; timestamp: Date }>(sql`
+        SELECT DISTINCT ON (order_id) order_id, timestamp
+        FROM order_placed_events
+        WHERE side = 'SELL'
+          AND timestamp >= NOW() - INTERVAL '30 days'
+        ORDER BY order_id, timestamp DESC
+      `),
+      // Latest bot_config row — surfaces the Phase-1 timeout and the
+      // Phase-2 FAK slippage gate on each unwinding card.
+      db
+        .select({
+          passiveUnwindTimeoutMs: botConfig.passiveUnwindTimeoutMs,
+          maxDumpSlippage: botConfig.maxDumpSlippage,
+        })
+        .from(botConfig)
+        .orderBy(desc(botConfig.createdAt))
+        .limit(1),
     ]);
 
     // ── Live Polymarket calls — all fired in one parallel batch ───
@@ -910,8 +981,6 @@ export async function GET(): Promise<Response> {
               // from dump spread cost and missed the BUY cost basis, which
               // produced the +$3k / −$2k dashboard drift.
               pnl: pnlByMarket[c.marketId] ?? 0,
-              tripped: s.tripped,
-              reason: s.reason,
               updatedAt: s.updatedAt.toISOString(),
             }
           : null,
@@ -954,6 +1023,153 @@ export async function GET(): Promise<Response> {
       return (b.config.rewardScore ?? 0) - (a.config.rewardScore ?? 0);
     });
 
+    // ── Unwind payload per FILL_TRIPPED market ───────────────────
+    //
+    // For each FILL_TRIPPED market with a non-flat position, attach:
+    //   • openPosition       — size + weighted-avg entry price
+    //   • passiveAsk         — our resting SELL (orderId, price, size, postedAt)
+    //   • recentDumps        — last N lp_dump_completed rows (for tx links)
+    //
+    // Flat-position FILL_TRIPPED markets are dropped entirely — there's
+    // nothing to monitor on them (position already wound down).
+    const dumpedByToken = new Map<string, number>(
+      dumpedAggRows.map((r) => [r.token_id, Number(r.total_dumped)]),
+    );
+    const openPositionByToken = new Map<
+      string,
+      { size: number; avgFillPrice: number; firstFilledAt: string }
+    >();
+    for (const r of openedAggRows) {
+      const totalOpened = Number(r.total_opened);
+      const totalDumped = dumpedByToken.get(r.token_id) ?? 0;
+      const size = totalOpened - totalDumped;
+      if (size <= POSITION_DUST) continue;
+      const avgFillPrice =
+        totalOpened > 0 ? Number(r.weighted_notional) / totalOpened : 0;
+      openPositionByToken.set(r.token_id, {
+        size,
+        avgFillPrice,
+        firstFilledAt: r.first_filled_at.toISOString(),
+      });
+    }
+
+    const postedAtByOrderId = new Map<string, string>(
+      passivePostedAtRows.map((r) => [r.order_id, r.timestamp.toISOString()]),
+    );
+
+    const recentDumpsByMarket = new Map<
+      string,
+      Array<{
+        dumpPrice: number;
+        size: number;
+        spreadCost: number;
+        transactionHashes: string[];
+        timestamp: string;
+      }>
+    >();
+    for (const r of recentDumpRows) {
+      const list = recentDumpsByMarket.get(r.market_id) ?? [];
+      list.push({
+        dumpPrice: Number(r.dump_price),
+        size: Number(r.size),
+        spreadCost: Number(r.spread_cost),
+        transactionHashes: r.transaction_hashes ?? [],
+        timestamp: r.timestamp.toISOString(),
+      });
+      recentDumpsByMarket.set(r.market_id, list);
+    }
+
+    const passiveUnwindTimeoutMs =
+      botCfgRows[0]?.passiveUnwindTimeoutMs ?? DEFAULT_PASSIVE_UNWIND_TIMEOUT_MS;
+    const maxDumpSlippage =
+      botCfgRows[0]?.maxDumpSlippage !== undefined &&
+      botCfgRows[0].maxDumpSlippage !== null
+        ? Number(botCfgRows[0].maxDumpSlippage)
+        : DEFAULT_MAX_DUMP_SLIPPAGE;
+
+    // Partition: unwinding (FILL_TRIPPED + open position) vs. quoting (the rest).
+    // Flat-position FILL_TRIPPED markets are dropped from both lists.
+    const quotingMarkets: typeof markets = [];
+    const unwindingMarkets: Array<
+      (typeof markets)[number] & {
+        openPosition: {
+          size: number;
+          avgFillPrice: number;
+          tokenId: string;
+          /**
+           * ISO timestamp of the FIRST position:opened event for this token.
+           * The bot's escalation timer is `now − firstFilledAt ≥ timeoutMs`,
+           * NOT `now − postedAt` — the dashboard must use the same basis or
+           * the countdown resets every time the passive ASK gets reposted.
+           */
+          firstFilledAt: string;
+        };
+        passiveAsk: {
+          orderId: string;
+          price: number;
+          size: number;
+          postedAt: string | null;
+        } | null;
+        recentDumps: Array<{
+          dumpPrice: number;
+          size: number;
+          spreadCost: number;
+          transactionHashes: string[];
+          timestamp: string;
+        }>;
+      }
+    > = [];
+
+    for (const row of markets) {
+      if (row.config.status !== "FILL_TRIPPED") {
+        quotingMarkets.push(row);
+        continue;
+      }
+      const openPos = openPositionByToken.get(row.config.yesTokenId);
+      if (openPos === undefined) {
+        // Position already flat — drop entirely.
+        continue;
+      }
+
+      // Find our resting passive ASK (SELL on yesTokenId). In practice
+      // the unwind engine keeps at most one passive ASK per token, but
+      // take the largest-size just in case there's drift during repost.
+      const sells = row.openOrders.filter(
+        (o) => o.tokenId === row.config.yesTokenId && o.side === "SELL",
+      );
+      const resting = sells.sort((a, b) => b.sizeRemaining - a.sizeRemaining)[0];
+      const passiveAsk = resting
+        ? {
+            orderId: resting.id,
+            price: resting.price,
+            size: resting.sizeRemaining,
+            postedAt: postedAtByOrderId.get(resting.id) ?? null,
+          }
+        : null;
+
+      unwindingMarkets.push({
+        ...row,
+        openPosition: {
+          size: openPos.size,
+          avgFillPrice: openPos.avgFillPrice,
+          tokenId: row.config.yesTokenId,
+          firstFilledAt: openPos.firstFilledAt,
+        },
+        passiveAsk,
+        recentDumps: recentDumpsByMarket.get(row.config.marketId) ?? [],
+      });
+    }
+
+    // Unwinding cards sorted by most-urgent-first: oldest firstFilledAt at
+    // the top (smallest time remaining before Phase-2 FAK). This mirrors the
+    // bot's actual escalation clock — postedAt of the current passive ASK
+    // resets every repost and would misrepresent urgency.
+    unwindingMarkets.sort((a, b) => {
+      const ta = new Date(a.openPosition.firstFilledAt).getTime();
+      const tb = new Date(b.openPosition.firstFilledAt).getTime();
+      return ta - tb;
+    });
+
     // ── Totals ────────────────────────────────────────────────────
     // Hero P&L tile is pure cashflow across all activity — same definition
     // as the per-market cards, so totals equal the sum of the cards.
@@ -966,19 +1182,16 @@ export async function GET(): Promise<Response> {
     const totalFills = Number(totalFillRow[0]?.total ?? 0);
     const totalSpreadCost = Number(totalSpreadCostRow[0]?.total ?? 0);
 
-    const recentFillTrips = recentFillTrippedRows.map((r) => ({
-      marketId: r.marketId,
-      title: r.title,
-      trippedAt: r.trippedAt.toISOString(),
-    }));
-
     const hasLiveData = creds !== null;
 
     return NextResponse.json({
       tradingMode: (process.env.TRADING_MODE ?? "paper") as "paper" | "live",
       hasLiveData,
       liveApiErrors,
-      markets,
+      markets: quotingMarkets,
+      unwindingMarkets,
+      passiveUnwindTimeoutMs,
+      maxDumpSlippage,
       totals: {
         totalPnl,
         // Daily P&L uses the same cashflow basis as totalPnl.
@@ -986,9 +1199,8 @@ export async function GET(): Promise<Response> {
         totalEpochRewards,
         totalFills,
         totalSpreadCost,
-        activeMarkets: configs.length,
+        activeMarkets: quotingMarkets.length,
       },
-      recentFillTrips,
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);

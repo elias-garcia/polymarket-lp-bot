@@ -18,7 +18,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import EventEmitter from "eventemitter3";
 import type { BotEvents, TickSpreadEvent, TickRiskEvent } from "../../src/domain/events";
 import type { BotState, MarketState } from "../../src/domain/state";
-import { initialMarketState, initialCircuitBreakerState, initialFillMetrics } from "../../src/domain/state";
+import { initialMarketState, initialFillMetrics } from "../../src/domain/state";
 import { createTickEngine } from "../../src/engines/tick-engine";
 import type { Config } from "../../src/domain/config";
 
@@ -30,7 +30,6 @@ function makeMarketState(overrides: Partial<MarketState> = {}): MarketState {
     phase: "ACTIVE",
     midpoint: 0.5,
     tickSize: 0.01,
-    circuitBreaker: initialCircuitBreakerState(),
     fillMetrics: initialFillMetrics(),
     ...overrides,
   };
