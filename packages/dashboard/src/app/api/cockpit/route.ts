@@ -1118,13 +1118,27 @@ export async function GET(): Promise<Response> {
 
     // Partition: unwinding (FILL_TRIPPED + open position) vs. quoting (the rest).
     // Flat-position FILL_TRIPPED markets are dropped from both lists.
+    //
+    // Two-sided quoting means a FILL_TRIPPED market's open position can sit
+    // on EITHER yesTokenId (YES BUY filled) or noTokenId (NO BUY filled).
+    // The unwind engine treats each position in its NATIVE token's book:
+    // a NO position unwinds by SELL NO on the NO order book, where bids
+    // are real NO buyers. Rendering this correctly in the cockpit requires:
+    //   1. Looking up the position by both yesTokenId AND noTokenId.
+    //   2. Fetching the live book for the position's actual token (the
+    //      pre-fetched `row.liveBook` is always the YES book; for NO
+    //      positions that's the WRONG book to compute panic / walked-avg).
+    //   3. Filtering the bot's resting ASK by the position's tokenId.
     const quotingMarkets: typeof markets = [];
     const unwindingMarkets: Array<
       (typeof markets)[number] & {
         openPosition: {
           size: number;
           avgFillPrice: number;
+          /** The native tokenId the position sits on — YES or NO. */
           tokenId: string;
+          /** Human-readable side for the UI label. */
+          side: "YES" | "NO";
           /**
            * ISO timestamp of the FIRST position:opened event for this token.
            * The bot's escalation timer is `now − firstFilledAt ≥ timeoutMs`,
@@ -1149,22 +1163,71 @@ export async function GET(): Promise<Response> {
       }
     > = [];
 
+    // Which FILL_TRIPPED markets have their position on the NO side? For
+    // those we need an EXTRA book fetch — `liveBooks` already has the YES
+    // book (line ~805), but NO-position stop-loss math needs the NO book.
+    const unwindTargetByMarket = new Map<string, { tokenId: string; side: "YES" | "NO" }>();
+    for (const row of markets) {
+      if (row.config.status !== "FILL_TRIPPED") continue;
+      const yesPos = openPositionByToken.get(row.config.yesTokenId);
+      const noPos = openPositionByToken.get(row.config.noTokenId);
+      // In practice only one side is ever open per market, but if both
+      // somehow exist (e.g. a historical data anomaly), prefer YES for
+      // backward compatibility. The engine loops openPositions and handles
+      // each independently, so no data is lost even if this picks "wrong".
+      if (yesPos !== undefined) {
+        unwindTargetByMarket.set(row.config.marketId, { tokenId: row.config.yesTokenId, side: "YES" });
+      } else if (noPos !== undefined) {
+        unwindTargetByMarket.set(row.config.marketId, { tokenId: row.config.noTokenId, side: "NO" });
+      }
+    }
+
+    // Batch-fetch NO books only for markets that actually need them.
+    const noBooksNeeded = markets
+      .filter((r) => {
+        const t = unwindTargetByMarket.get(r.config.marketId);
+        return t !== undefined && t.side === "NO";
+      })
+      .map((r) => r.config.marketId);
+    const noBookByMarket = new Map<string, LiveBook | null>();
+    if (noBooksNeeded.length > 0) {
+      const noBookResults = await Promise.all(
+        noBooksNeeded.map(async (marketId) => {
+          const cfg = markets.find((r) => r.config.marketId === marketId)!;
+          const book = await fetchLiveBook(clobUrl, cfg.config.noTokenId);
+          return { marketId, book };
+        }),
+      );
+      for (const { marketId, book } of noBookResults) {
+        noBookByMarket.set(marketId, book);
+      }
+    }
+
     for (const row of markets) {
       if (row.config.status !== "FILL_TRIPPED") {
         quotingMarkets.push(row);
         continue;
       }
-      const openPos = openPositionByToken.get(row.config.yesTokenId);
-      if (openPos === undefined) {
-        // Position already flat — drop entirely.
+      const target = unwindTargetByMarket.get(row.config.marketId);
+      if (target === undefined) {
+        // Position already flat on both sides — drop entirely.
         continue;
       }
+      const openPos = openPositionByToken.get(target.tokenId);
+      if (openPos === undefined) continue; // Defensive: should be unreachable.
 
-      // Find our resting passive ASK (SELL on yesTokenId). In practice
-      // the unwind engine keeps at most one passive ASK per token, but
-      // take the largest-size just in case there's drift during repost.
+      // Swap liveBook for the native book when the position is on NO.
+      // With the native book in place, all downstream UI math (PnL @ mid,
+      // walked FAK avg, stop-loss comparison) operates in the NO orderbook
+      // just like the bot's engine.
+      const liveBook = target.side === "NO" ? (noBookByMarket.get(row.config.marketId) ?? null) : row.liveBook;
+
+      // Filter our resting passive ASK by the position's NATIVE tokenId —
+      // a NO position's SELL sits on noTokenId, not yesTokenId. In practice
+      // the unwind engine keeps at most one passive ASK per token; take
+      // the largest-size if there's transient drift during a repost.
       const sells = row.openOrders.filter(
-        (o) => o.tokenId === row.config.yesTokenId && o.side === "SELL",
+        (o) => o.tokenId === target.tokenId && o.side === "SELL",
       );
       const resting = sells.sort((a, b) => b.sizeRemaining - a.sizeRemaining)[0];
       const passiveAsk = resting
@@ -1178,10 +1241,12 @@ export async function GET(): Promise<Response> {
 
       unwindingMarkets.push({
         ...row,
+        liveBook,
         openPosition: {
           size: openPos.size,
           avgFillPrice: openPos.avgFillPrice,
-          tokenId: row.config.yesTokenId,
+          tokenId: target.tokenId,
+          side: target.side,
           firstFilledAt: openPos.firstFilledAt,
         },
         passiveAsk,

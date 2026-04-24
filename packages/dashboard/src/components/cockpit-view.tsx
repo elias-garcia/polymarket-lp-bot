@@ -136,7 +136,10 @@ type UnwindRow = MarketRow & {
   openPosition: {
     size: number;
     avgFillPrice: number;
+    /** The native tokenId the position is held in — either yesTokenId or noTokenId. */
     tokenId: string;
+    /** YES when the position sits on yesTokenId; NO when on noTokenId. */
+    side: "YES" | "NO";
     /**
      * ISO timestamp of the FIRST position:opened event for this token.
      * The countdown to Phase-2 FAK is `now − firstFilledAt ≥ timeoutMs`
@@ -1070,7 +1073,9 @@ function UnwindCard({
             </div>
             <div className="mt-1 text-2xl font-bold tabular-nums">
               {fmtTokenSize(openPosition.size)}
-              <span className="ml-1 text-sm font-normal text-muted-foreground">YES</span>
+              <span className="ml-1 text-sm font-normal text-muted-foreground">
+                {openPosition.side}
+              </span>
             </div>
             <div className="mt-0.5 text-xs text-muted-foreground">
               Avg entry{" "}
@@ -1143,8 +1148,15 @@ function UnwindCard({
             <DepthLadder
               liveBook={liveBook}
               openOrders={openOrders}
-              yesTokenId={config.yesTokenId}
-              noTokenId={config.noTokenId}
+              // Render in the position's NATIVE token book — for a YES
+              // position this is the YES side as before; for a NO position
+              // the API swapped `liveBook` to the NO book and `tokenId` to
+              // noTokenId. Pass the position's token as `yesTokenId` so
+              // the ladder highlights our SELL on the ask side, and leave
+              // the other slot empty so no lingering-order logic fires
+              // (FILL_TRIPPED markets have no active BUYs anyway).
+              yesTokenId={openPosition.tokenId}
+              noTokenId=""
               midpoint={midpoint}
               rewardsMaxSpread={config.rewardsMaxSpread}
               // Unwinding cards don't have a "queue ahead" concept — that

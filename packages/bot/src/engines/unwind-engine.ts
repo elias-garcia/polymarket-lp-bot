@@ -288,24 +288,27 @@ export function createUnwindEngine({
     const drained = !stillOpen || ledger.dumpedSize >= ledger.openedSize - 1e-9;
     if (!drained) return;
 
-    // Completion telegram: realized P&L on this drain.
+    // Completion telegram: realized P&L on this drain. Matches the compact
+    // shape of the Fill/Dump messages from event-notifier.ts — one summary
+    // line instead of a multi-line payload the operator has to parse.
     const realizedUsdc = ledger.dumpedUsdc - ledger.openedSize * ledger.avgFillPrice;
     const realizedPct =
       ledger.avgFillPrice > 0
         ? realizedUsdc / (ledger.openedSize * ledger.avgFillPrice)
         : 0;
     const outcomeEmoji = realizedUsdc >= 0 ? "🟢" : "🔴";
-    const signSymbol = realizedUsdc >= 0 ? "+" : "";
+    const signSymbol = realizedUsdc >= 0 ? "+" : "-";
     const avgDumpPrice =
       ledger.dumpedSize > 0 ? ledger.dumpedUsdc / ledger.dumpedSize : ledger.avgFillPrice;
+    const mcComplete = store.getState().marketConfigs[ledger.marketId];
+    const sideComplete = mcComplete?.yesTokenId === tokenId ? "YES" : "NO";
+    const titleComplete = mcComplete?.title ?? ledger.marketId;
     void notifier.notify(
       `${outcomeEmoji} <b>Unwind complete</b>\n` +
-        `market: <code>${ledger.marketId}</code>\n` +
-        `token: <code>${tokenId}</code>\n` +
-        `size: ${ledger.openedSize.toFixed(2)} @ avg ${ledger.avgFillPrice.toFixed(4)}\n` +
-        `dumped: ${ledger.dumpedSize.toFixed(2)} @ avg ${avgDumpPrice.toFixed(4)}\n` +
-        `realized P&amp;L: <b>${signSymbol}${realizedUsdc.toFixed(2)} USDC</b> ` +
-        `(${signSymbol}${(realizedPct * 100).toFixed(2)}%)`,
+        `${titleComplete}\n` +
+        `${ledger.openedSize.toFixed(2)} ${sideComplete} @ $${ledger.avgFillPrice.toFixed(2)} → $${avgDumpPrice.toFixed(2)} avg = ` +
+        `<b>${signSymbol}$${Math.abs(realizedUsdc).toFixed(2)}</b> ` +
+        `(${signSymbol}${Math.abs(realizedPct * 100).toFixed(2)}%)`,
     );
 
     positionLedger.delete(tokenId);
@@ -551,20 +554,25 @@ export function createUnwindEngine({
       );
 
       // Lifecycle telegram — first passive post for this position only.
-      // Reposts during reprice stay silent (would flood the channel).
+      // Reposts during reprice stay silent (would flood the channel). Shape
+      // matches the Fill/Dump messages: title + one-line summary.
       if (!phase1StartNotified.has(tokenId)) {
         phase1StartNotified.add(tokenId);
         const impliedPnlPct =
           avgFillPrice > 0 ? (desiredPrice - avgFillPrice) / avgFillPrice : 0;
-        const sign = impliedPnlPct >= 0 ? "+" : "";
+        const sign = impliedPnlPct >= 0 ? "+" : "-";
+        // YES vs NO — handy for operators when two-sided quoting means
+        // either leg can trip. Derived from marketConfigs, not the
+        // position itself, because OpenPosition only carries tokenId.
+        const mc = store.getState().marketConfigs[marketId];
+        const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
+        const title = mc?.title ?? marketId;
         void notifier.notify(
-          `📤 <b>Unwind started</b> — passive SELL posted\n` +
-            `market: <code>${marketId}</code>\n` +
-            `token: <code>${tokenId}</code>\n` +
-            `size: ${dumpSize.toFixed(2)}\n` +
-            `ask: ${desiredPrice.toFixed(4)} (bestAsk ${bestAsk.toFixed(4)})\n` +
-            `entry: ${avgFillPrice.toFixed(4)}\n` +
-            `implied P&amp;L if filled: <b>${sign}${(impliedPnlPct * 100).toFixed(2)}%</b>`,
+          `📤 <b>Unwind started</b>\n` +
+            `${title}\n` +
+            `SELL ${dumpSize.toFixed(2)} ${sideLabel} @ $${desiredPrice.toFixed(2)} ` +
+            `(entry $${avgFillPrice.toFixed(2)}) → ` +
+            `<b>${sign}${Math.abs(impliedPnlPct * 100).toFixed(2)}%</b>`,
         );
       }
 
@@ -705,6 +713,7 @@ export function createUnwindEngine({
 
       // Lifecycle telegram — fire on every FAK trigger with the reason.
       // Rare (each firing is a stop-loss or timeout moment), so no throttling.
+      // Compact shape matching the Fill/Dump messages.
       const primaryReason: string = triggers.escalatedByEvent
         ? "market_removed"
         : triggers.panic
@@ -717,25 +726,31 @@ export function createUnwindEngine({
         : primaryReason === "pre_event" ? "⏱️"
         : primaryReason === "market_removed" ? "🪦"
         : "⚠️";
-      // Expected net at the clearing price (worst bid or clamp), after taker fees.
       const expectedNet = dumpPrice * dumpSize;
       const costVsEntry = avgFillPrice * dumpSize - expectedNet;
       const costPct = avgFillPrice > 0 ? costVsEntry / (avgFillPrice * dumpSize) : 0;
+      const mcFak = store.getState().marketConfigs[marketId];
+      const sideFak = mcFak?.yesTokenId === tokenId ? "YES" : "NO";
+      const titleFak = mcFak?.title ?? marketId;
+      const fakSignCost = costVsEntry >= 0 ? "-" : "+"; // cost is positive ⇒ loss
+      // Extra context line only surfaces when the trigger carries info
+      // beyond the reason — walked-avg-vs-floor on stop-loss, floor clamp
+      // on a shallow book. Drop it entirely on the timeout paths so the
+      // message stays two lines for the most common case.
+      const extra = triggers.panic && triggers.walkedAvg !== undefined
+        ? `walked avg $${triggers.walkedAvg.toFixed(2)} &lt; floor $${triggers.panicFloor.toFixed(2)}` +
+          (triggers.walkFilled ? "" : " · book shallow")
+        : decision.floorClamped
+          ? `⚠ sweep clamped at $${floor.toFixed(2)} (slippage floor)`
+          : "";
       void notifier.notify(
-        `${reasonEmoji} <b>FAK triggered</b> — reason: <code>${primaryReason}</code>\n` +
-          `market: <code>${marketId}</code>\n` +
-          `token: <code>${tokenId}</code>\n` +
-          `size: ${dumpSize.toFixed(2)}\n` +
-          `entry: ${avgFillPrice.toFixed(4)} · bestBid: ${decision.bestPrice.toFixed(4)} · dumpPrice: ${dumpPrice.toFixed(4)}\n` +
-          (triggers.panic && triggers.walkedAvg !== undefined
-            ? `walked avg: ${triggers.walkedAvg.toFixed(4)} &lt; floor: ${triggers.panicFloor.toFixed(4)}` +
-              (triggers.walkFilled ? "" : " (book shallow — partial coverage)") +
-              `\n`
-            : "") +
-          (decision.floorClamped
-            ? `⚠ slippage floor binding — book deeper than tolerance, sweep clamped at ${floor.toFixed(4)}\n`
-            : "") +
-          `expected net: ${expectedNet.toFixed(2)} USDC (cost vs entry: -${costVsEntry.toFixed(2)} / -${(costPct * 100).toFixed(2)}%)`,
+        `${reasonEmoji} <b>FAK triggered</b> — ${primaryReason}\n` +
+          `${titleFak}\n` +
+          `SELL ${dumpSize.toFixed(2)} ${sideFak} @ $${dumpPrice.toFixed(2)} ` +
+          `(entry $${avgFillPrice.toFixed(2)}) = ` +
+          `<b>${fakSignCost}$${Math.abs(costVsEntry).toFixed(2)}</b> ` +
+          `(${fakSignCost}${Math.abs(costPct * 100).toFixed(2)}%)` +
+          (extra !== "" ? `\n${extra}` : ""),
       );
 
       // ── Sign + POST FAK ─────────────────────────────────────────
