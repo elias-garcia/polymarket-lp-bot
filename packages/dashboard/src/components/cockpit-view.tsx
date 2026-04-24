@@ -169,14 +169,13 @@ type CockpitData = {
   markets: MarketRow[];
   unwindingMarkets: UnwindRow[];
   /** Phase-2 (force-FAK) timeout budget from bot_config, in ms. */
-  passiveUnwindTimeoutMs: number;
+  preEventFakBufferMs: number;
   /**
-   * Phase-2 FAK slippage gate from bot_config. Dump is skipped when
-   * bestBid < avgFillPrice × (1 − maxDumpSlippage) — surfaced on the
-   * unwind card so operators understand why a past-timeout card may
-   * sit at "now" without a FAK firing.
+   * Stop-loss threshold from bot_config (0–1). When the best bid drops below
+   * avgFillPrice × (1 − threshold), the bot escalates passive → FAK. Surfaced
+   * on the unwind card so operators see the trigger.
    */
-  maxDumpSlippage: number;
+  stopLossThreshold: number;
   totals: Totals;
 };
 
@@ -666,7 +665,7 @@ function ActivityPanel({
 //   • Passive ASK detail + distance to best ask
 //   • Recent dumps w/ polygonscan tx links
 //
-// The countdown ticks client-side from firstFilledAt + passiveUnwindTimeoutMs
+// The countdown ticks client-side from eventStart − preEventFakBufferMs
 // (matches the bot's escalation clock in unwind-engine.ts — `now −
 // firstFilledAt ≥ timeoutMs`). postedAt is shown only as a cosmetic subtext
 // because cancel+repost resets it but does NOT reset the bot's timer.
@@ -694,12 +693,12 @@ function useNowMs(intervalMs = 1_000): number {
 
 function UnwindCard({
   row,
-  passiveUnwindTimeoutMs,
-  maxDumpSlippage,
+  preEventFakBufferMs,
+  stopLossThreshold,
 }: {
   row: UnwindRow;
-  passiveUnwindTimeoutMs: number;
-  maxDumpSlippage: number;
+  preEventFakBufferMs: number;
+  stopLossThreshold: number;
 }): React.JSX.Element {
   const {
     config,
@@ -713,16 +712,37 @@ function UnwindCard({
   } = row;
 
   const now = useNowMs(1_000);
-  // Countdown basis = firstFilledAt, NOT passiveAsk.postedAt. Cancel+repost
-  // resets postedAt but does NOT reset the bot's escalation timer.
+  // Countdown target: earliest of (eventStart − buffer) and a fallback
+  // absolute cap from firstFilledAt. Mirrors the bot's trigger logic — a
+  // position opened already inside the pre-event window shows near-zero
+  // remaining immediately; a long-dated position counts down to the buffer
+  // boundary rather than a stale 90-minute budget.
+  //
+  // When the market has no eventStartTime we fall back to the old
+  // firstFilledAt + buffer display so the card still has a meaningful
+  // countdown (though in practice all LP markets carry event times).
   const firstFilledMs = new Date(openPosition.firstFilledAt).getTime();
   const elapsedMs = now - firstFilledMs;
-  const remainingMs = passiveUnwindTimeoutMs - elapsedMs;
+  const eventStartIso = config.eventStartTime;
+  const eventStartMs =
+    eventStartIso !== null && eventStartIso !== undefined
+      ? new Date(eventStartIso).getTime()
+      : null;
+  const preEventTriggerMs =
+    eventStartMs !== null && Number.isFinite(eventStartMs)
+      ? eventStartMs - preEventFakBufferMs
+      : firstFilledMs + preEventFakBufferMs;
+  const rawRemainingMs = preEventTriggerMs - now;
+  // Clamp negative values to 0 for display — the bot fires on the next tick
+  // regardless, so showing "−3m 14s" just confuses operators. The `tone`
+  // and `stopLossTripped` warnings still reflect the imminent-FAK state.
+  const remainingMs = Math.max(0, rawRemainingMs);
 
-  // Progress of the Phase-1 window: 0 = just filled, 1 = timed out.
+  // Progress: 0 when the position was first filled, 1 when trigger fires.
+  const totalWindowMs = preEventTriggerMs - firstFilledMs;
   const progress =
-    passiveUnwindTimeoutMs > 0
-      ? Math.min(1, Math.max(0, elapsedMs / passiveUnwindTimeoutMs))
+    totalWindowMs > 0
+      ? Math.min(1, Math.max(0, elapsedMs / totalWindowMs))
       : null;
 
   // Colour tone driven by time remaining. "imminent" = under 5m OR no ASK
@@ -759,15 +779,32 @@ function UnwindCard({
         )
       : null;
 
-  // Phase-2 FAK is gated by selectDumpPrice in the bot: if
-  // bestBid < avgFillPrice × (1 − maxDumpSlippage), the dump is skipped
-  // for that tick. Surface the gate when the countdown has expired so
-  // operators understand why a card sits at "now" with no FAK firing.
-  const dumpFloorPrice = openPosition.avgFillPrice * (1 - maxDumpSlippage);
-  const fakGatedBySlippage =
-    remainingMs <= 0 &&
-    liveBestBid !== null &&
-    liveBestBid < dumpFloorPrice;
+  // ── P&L scenarios shown on the card ──────────────────────────────
+  // Two rows: "if passive fills at the current ASK price" and "if FAK now
+  // at best bid". Helps the operator compare the two outcomes at a glance.
+  //
+  // Taker fees are not subtracted from the FAK scenario: the maker rebate
+  // program pays back ~20–25% of maker notional, which on net more than
+  // offsets the 0.03–0.072% × p(1−p) per-FAK taker cost. Displaying fees
+  // here would bias the scenario pessimistically without changing any
+  // real decision.
+  const passivePnlPct =
+    passiveAsk !== null && openPosition.avgFillPrice > 0
+      ? (passiveAsk.price - openPosition.avgFillPrice) / openPosition.avgFillPrice
+      : null;
+  const fakPnlPct =
+    liveBestBid !== null && openPosition.avgFillPrice > 0
+      ? (liveBestBid - openPosition.avgFillPrice) / openPosition.avgFillPrice
+      : null;
+
+  // Stop-loss trigger — mirrors the bot's `computePanicTrigger` logic so
+  // the UI warning fires at exactly the same moment the engine will escalate.
+  // Taker fees are intentionally NOT folded in (see the pure helper's docs):
+  // maker rebates net them out on our LP flow, so both bot and UI compare
+  // raw bestBid against the floor.
+  const stopLossFloor = openPosition.avgFillPrice * (1 - stopLossThreshold);
+  const stopLossTripped =
+    liveBestBid !== null && liveBestBid < stopLossFloor;
 
   // Distance from our passive ASK to the current best ask — useful for
   // understanding where we sit in the queue.
@@ -843,13 +880,13 @@ function UnwindCard({
               </div>
             )}
             {/* Phase-2 status hints */}
-            {fakGatedBySlippage ? (
+            {stopLossTripped ? (
               <div className="mt-2 text-xs text-rose-600 dark:text-rose-400">
-                FAK gated — best bid{" "}
+                Stop-loss tripped — best bid{" "}
                 <span className="font-mono">{fmtCents(liveBestBid ?? 0)}</span>{" "}
                 &lt; floor{" "}
-                <span className="font-mono">{fmtCents(dumpFloorPrice)}</span>{" "}
-                ({(maxDumpSlippage * 100).toFixed(1)}% slippage)
+                <span className="font-mono">{fmtCents(stopLossFloor)}</span>{" "}
+                ({(stopLossThreshold * 100).toFixed(1)}% threshold) — next tick FAKs.
               </div>
             ) : noAskLive ? (
               <div className="mt-2 text-xs text-rose-600 dark:text-rose-400">
@@ -857,7 +894,11 @@ function UnwindCard({
               </div>
             ) : null}
             <div className="mt-1.5 text-xs text-muted-foreground">
-              timeout: {fmtDurationMs(passiveUnwindTimeoutMs)} · filled{" "}
+              {eventStartMs !== null && Number.isFinite(eventStartMs) ? (
+                <>force-FAK at T−{fmtDurationMs(preEventFakBufferMs)} · filled{" "}</>
+              ) : (
+                <>fallback timeout: {fmtDurationMs(preEventFakBufferMs)} · filled{" "}</>
+              )}
               {fmtRelTime(openPosition.firstFilledAt)}
               {passiveAsk?.postedAt && (
                 <> · re-posted {fmtRelTime(passiveAsk.postedAt)}</>
@@ -902,6 +943,64 @@ function UnwindCard({
                   {spreadCostIfFakNow === null
                     ? "—"
                     : `-${fmtUsdc(spreadCostIfFakNow)}`}
+                </div>
+              </div>
+            </div>
+
+            {/* ── Exit-scenario P&L (passive vs FAK) ───────── */}
+            {/*
+              Shows the realized % on each exit path, fee-adjusted for FAK.
+              Passive row uses the bot's current resting ASK price; FAK row
+              uses the current best bid × (1 − takerFeeRate). Both relative
+              to avgFillPrice. Matches the math the bot uses to decide
+              stop-loss escalation — operators can sanity-check the trigger
+              visually before it fires.
+            */}
+            <div className="mt-3 border-t border-border pt-2 space-y-1.5 text-xs">
+              {/* Passive scenario */}
+              <div className="flex items-center justify-between">
+                <div className="text-muted-foreground">
+                  Passive{" "}
+                  {passiveAsk !== null && (
+                    <span className="font-mono text-foreground">
+                      @ {fmtCents(passiveAsk.price)}
+                    </span>
+                  )}
+                </div>
+                <div
+                  className={cn(
+                    "font-semibold tabular-nums",
+                    passivePnlPct === null ? "text-muted-foreground" :
+                    passivePnlPct >= 0     ? "text-emerald-600 dark:text-emerald-400" :
+                                             "text-rose-600 dark:text-rose-400",
+                  )}
+                >
+                  {passivePnlPct === null
+                    ? "— (no resting ASK)"
+                    : `${passivePnlPct >= 0 ? "+" : ""}${(passivePnlPct * 100).toFixed(2)}%`}
+                </div>
+              </div>
+              {/* FAK scenario */}
+              <div className="flex items-center justify-between">
+                <div className="text-muted-foreground">
+                  FAK{" "}
+                  {liveBestBid !== null && (
+                    <span className="font-mono text-foreground">
+                      @ {fmtCents(liveBestBid)}
+                    </span>
+                  )}
+                </div>
+                <div
+                  className={cn(
+                    "font-semibold tabular-nums",
+                    fakPnlPct === null ? "text-muted-foreground" :
+                    fakPnlPct >= 0     ? "text-emerald-600 dark:text-emerald-400" :
+                                         "text-rose-600 dark:text-rose-400",
+                  )}
+                >
+                  {fakPnlPct === null
+                    ? "—"
+                    : `${fakPnlPct >= 0 ? "+" : ""}${(fakPnlPct * 100).toFixed(2)}%`}
                 </div>
               </div>
             </div>
@@ -1251,8 +1350,8 @@ export function CockpitView(): React.JSX.Element {
   const totals = data?.totals;
   const markets = data?.markets ?? [];
   const unwindingMarkets = data?.unwindingMarkets ?? [];
-  const passiveUnwindTimeoutMs = data?.passiveUnwindTimeoutMs ?? 5_400_000;
-  const maxDumpSlippage = data?.maxDumpSlippage ?? 0.03;
+  const preEventFakBufferMs = data?.preEventFakBufferMs ?? 8 * 60 * 60 * 1_000;
+  const stopLossThreshold = data?.stopLossThreshold ?? 0.03;
 
   // Projected daily: Σ ratePerDay × marketShareFactor across all markets.
   // Uses the best available share source per market (live → actual → scanner).
@@ -1364,8 +1463,8 @@ export function CockpitView(): React.JSX.Element {
               <UnwindCard
                 key={row.config.marketId}
                 row={row}
-                passiveUnwindTimeoutMs={passiveUnwindTimeoutMs}
-                maxDumpSlippage={maxDumpSlippage}
+                preEventFakBufferMs={preEventFakBufferMs}
+                stopLossThreshold={stopLossThreshold}
               />
             ))}
           </div>

@@ -276,7 +276,7 @@ async function main(): Promise<void> {
     depthShieldMultiplier: config.lp.depthShieldMultiplier,
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
     maxMakerFeeBps: config.rewardScanner.maxMakerFeeBps,
-    maxDumpSlippage: config.unwind.maxDumpSlippage,
+    stopLossThreshold: config.unwind.stopLossThreshold,
     log: log.child("rewards"),
   });
 
@@ -462,8 +462,14 @@ async function main(): Promise<void> {
       notifier,
       log: log.child("unwind"),
       intervalMs: config.unwind.intervalMs,
-      maxDumpSlippage: config.unwind.maxDumpSlippage,
-      passiveUnwindTimeoutMs: config.unwind.passiveUnwindTimeoutMs,
+      stopLossThreshold: config.unwind.stopLossThreshold,
+      hardSafetyFloorPct: config.unwind.hardSafetyFloorPct,
+      // Derived from the scanner's skip-quoting window — same volatility-onset
+      // definition governs both "stop quoting X hours before event" and "force
+      // FAK X hours before event".
+      preEventFakBufferMs:
+        config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: config.unwind.fallbackAbsoluteTimeoutMs,
     }),
     createSnapshotEngine({
       bus,

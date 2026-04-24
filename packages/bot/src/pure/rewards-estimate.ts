@@ -26,7 +26,7 @@
  * market with smaller earnings:
  *
  *   expectedFillsPerDay = 24 × fillRiskShieldFullsPerHour
- *   dumpCostPerDay      = expectedFillsPerDay × capitalPerMarket × maxDumpSlippage
+ *   dumpCostPerDay      = expectedFillsPerDay × capitalPerMarket × stopLossThreshold
  *   feeCostPerDay       = expectedFillsPerDay × capitalPerMarket × (makerFeeBps / 10_000)
  *   compositeScore      = expectedDailyReward − dumpCostPerDay − feeCostPerDay
  *
@@ -81,9 +81,9 @@ export function computeExpectedFillsPerDay(
 /**
  * Compute the expected daily USD cost of dump-slippage losses on fills.
  *
- *   dumpCostPerDay = expectedFillsPerDay × capitalPerMarket × maxDumpSlippage
+ *   dumpCostPerDay = expectedFillsPerDay × capitalPerMarket × stopLossThreshold
  *
- * `maxDumpSlippage` is the *abort* threshold — actual dumps usually execute
+ * `stopLossThreshold` is the *abort* threshold — actual dumps usually execute
  * at better prices, so this is also an upper bound. Acceptable conservative
  * bias: real dump cost ≤ this value.
  *
@@ -92,10 +92,10 @@ export function computeExpectedFillsPerDay(
 export function computeDumpCostPerDay(
   expectedFillsPerDay: number,
   capitalPerMarket: number,
-  maxDumpSlippage: number,
+  stopLossThreshold: number,
 ): number {
-  if (!(expectedFillsPerDay > 0) || !(capitalPerMarket > 0) || !(maxDumpSlippage > 0)) return 0;
-  return expectedFillsPerDay * capitalPerMarket * maxDumpSlippage;
+  if (!(expectedFillsPerDay > 0) || !(capitalPerMarket > 0) || !(stopLossThreshold > 0)) return 0;
+  return expectedFillsPerDay * capitalPerMarket * stopLossThreshold;
 }
 
 /**

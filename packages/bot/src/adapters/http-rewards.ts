@@ -500,12 +500,12 @@ export type HttpRewardsAdapterDeps = {
    * Maximum acceptable slippage for a dump FAK SELL, as a fraction of the fill price.
    * Used at scan time to pre-filter markets where the bid book is too thin to
    * safely dump a position: if the best bid level is the ONLY meaningful level
-   * (no second level within maxDumpSlippage of bestBid), the market is skipped.
+   * (no second level within stopLossThreshold of bestBid), the market is skipped.
    *
    * Must match the value passed to the fill-handler-engine so that the scan-time
    * check and the runtime dump guard use the same tolerance.
    */
-  maxDumpSlippage: number;
+  stopLossThreshold: number;
   log: LogAdapter;
 };
 
@@ -607,7 +607,7 @@ export function createHttpRewardsAdapter({
   depthShieldMultiplier = 0,
   depthShieldMinUsdc = 0,
   maxMakerFeeBps,
-  maxDumpSlippage = 0,
+  stopLossThreshold = 0,
   log,
 }: HttpRewardsAdapterDeps): HttpRewardsAdapter {
   const baseUrl = apiConfig.clobUrl;
@@ -1056,7 +1056,7 @@ export function createHttpRewardsAdapter({
     const dumpCostPerDay = computeDumpCostPerDay(
       expectedFillsPerDay,
       capitalPerMarket,
-      maxDumpSlippage ?? 0,
+      stopLossThreshold ?? 0,
     );
     // Maker fee comes from the CLOB; before enrichment we have no value, so
     // pass 0 (most reward markets are 0 bps anyway, and any non-zero-fee
@@ -1274,16 +1274,16 @@ export function createHttpRewardsAdapter({
     // When a BUY LP order is filled, the bot immediately places a FAK SELL
     // into the bid side to exit. The fill consumes the best bid level — so the
     // dump must find liquidity in the REMAINING bids. If the next distinct bid
-    // level is more than maxDumpSlippage below the best bid, the runtime dump
+    // level is more than stopLossThreshold below the best bid, the runtime dump
     // guard will abort and fall back to ASK-only quoting, which is fine as a
     // last resort but means we entered a market knowing we can't exit cleanly.
     //
     // This pre-filter skips such markets at selection time so we never enter
     // a position we can't dump at a reasonable price.
     //
-    // Uses the same maxDumpSlippage value as the runtime selectDumpPrice guard
+    // Uses the same stopLossThreshold value as the runtime selectDumpPrice guard
     // so the scan-time and runtime checks are exactly consistent.
-    if (maxDumpSlippage !== undefined && bookData?.yesBook) {
+    if (stopLossThreshold !== undefined && bookData?.yesBook) {
       const { bids } = bookData.yesBook;
 
       // Strip our own BUY order from the book before the dump check.
@@ -1306,10 +1306,10 @@ export function createHttpRewardsAdapter({
           ? Math.floor(capitalPerMarket / bestBidForSizeEst)
           : undefined;
 
-      if (!hasSufficientDumpLiquidity(bidsForDumpCheck, maxDumpSlippage, minRequiredSize)) {
+      if (!hasSufficientDumpLiquidity(bidsForDumpCheck, stopLossThreshold, minRequiredSize)) {
         const bestBid = bidsForDumpCheck[0]?.price;
         const nextDistinctBid = bidsForDumpCheck.find((b) => b.price < (bestBid ?? 0))?.price;
-        const rawMinDumpPrice = bestBid !== undefined ? bestBid * (1 - maxDumpSlippage) : undefined;
+        const rawMinDumpPrice = bestBid !== undefined ? bestBid * (1 - stopLossThreshold) : undefined;
         const availableSizeAboveFloor = rawMinDumpPrice !== undefined
           ? bidsForDumpCheck.filter((b) => b.price >= rawMinDumpPrice).reduce((s, b) => s + b.size, 0)
           : undefined;
@@ -1320,7 +1320,7 @@ export function createHttpRewardsAdapter({
             bestBid: bestBid?.toFixed(4),
             nextDistinctBid: nextDistinctBid?.toFixed(4),
             minDumpPrice: rawMinDumpPrice?.toFixed(4),
-            maxDumpSlippage,
+            stopLossThreshold,
             botOrderStripped: botOrder !== undefined,
             botOrderPrice: botOrder?.price.toFixed(4),
             minRequiredSize,

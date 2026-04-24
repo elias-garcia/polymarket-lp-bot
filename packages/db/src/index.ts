@@ -535,7 +535,7 @@ export const scannerCandidates = pgTable(
     expectedDailyReward: numeric("expected_daily_reward"),
     /** Expected fills per day: 24 × fillRisk. NULL when unknown. */
     expectedFillsPerDay: numeric("expected_fills_per_day"),
-    /** Expected daily USD dump-slippage cost: fills × capital × maxDumpSlippage. NULL when unknown. */
+    /** Expected daily USD dump-slippage cost: fills × capital × stopLossThreshold. NULL when unknown. */
     dumpCostPerDay: numeric("dump_cost_per_day"),
     /** Expected daily USD maker-fee cost: fills × capital × (makerFeeRate / 10_000). NULL when unknown. */
     feeCostPerDay: numeric("fee_cost_per_day"),
@@ -573,7 +573,11 @@ export const botConfig = pgTable("bot_config", {
   // ── LP Strategy ──────────────────────────────────────────────────
   depthShieldMultiplier: numeric("depth_shield_multiplier").notNull(),
   depthShieldMinUsdc: numeric("depth_shield_min_usdc").notNull(),
-  maxDumpSlippage: numeric("max_dump_slippage").notNull(),
+  // DB column preserved as `max_dump_slippage` to avoid a migration; the JS
+  // field is renamed to `stopLossThreshold` because the value gates a stop-loss
+  // escalation (bestBid < fillPrice × (1 − threshold) forces FAK), not the
+  // slippage of any single order.
+  stopLossThreshold: numeric("max_dump_slippage").notNull(),
   /**
    * Periodic cancel-and-repost interval in milliseconds.
    * Null → use hardcoded default (30_000).
@@ -607,12 +611,12 @@ export const botConfig = pgTable("bot_config", {
 
   // ── Unwind engine ────────────────────────────────────────────────
   /**
-   * Phase-1 passive ASK time budget in milliseconds.
-   * Null → use hardcoded default (90 min).
-   * >0   → if the passive ASK hasn't fully filled within this window the
-   *        engine escalates to a Phase-2 FAK dump regardless of slippage.
+   * DEPRECATED — column retained to avoid a migration, but no longer read
+   * by the bot. The Phase-1 → Phase-2 timeout is now derived from
+   * `rewardScanner.skipMarketsStartingWithinHours` at startup so "stop
+   * quoting" and "force unwind" use the same volatility-onset window.
    */
-  passiveUnwindTimeoutMs: integer("passive_unwind_timeout_ms"),
+  _deprecatedPassiveUnwindTimeoutMs: integer("passive_unwind_timeout_ms"),
 });
 
 // ─── Bot control (supervisor singleton) ──────────────────────────────────

@@ -13,12 +13,12 @@ import { and, desc, eq, not, gte, sql } from "drizzle-orm";
 
 // Default passive-unwind timeout used when bot_config has no row / null value.
 // Matches the bot's hardcoded fallback in packages/bot/src/domain/config.ts.
-const DEFAULT_PASSIVE_UNWIND_TIMEOUT_MS = 5_400_000; // 90 minutes
+const DEFAULT_PRE_EVENT_FAK_BUFFER_MS = 8 * 60 * 60 * 1_000; // 8 hours — mirrors the bot's default and the scanner skip window.
 
 // Default dump slippage gate used when bot_config has no row — matches the
 // hardcoded fallback in packages/bot/src/domain/config.ts. Used by the cockpit
 // UI to show the Phase-2 FAK gate floor when a card is past timeout.
-const DEFAULT_MAX_DUMP_SLIPPAGE = 0.03;
+const DEFAULT_STOP_LOSS_THRESHOLD = 0.03;
 
 // Dust threshold matching the bot reducer — positions smaller than this are
 // treated as flat and don't warrant a card.
@@ -776,12 +776,13 @@ export async function GET(): Promise<Response> {
           AND timestamp >= NOW() - INTERVAL '30 days'
         ORDER BY order_id, timestamp DESC
       `),
-      // Latest bot_config row — surfaces the Phase-1 timeout and the
-      // Phase-2 FAK slippage gate on each unwinding card.
+      // Latest bot_config row — surfaces the stop-loss threshold and the
+      // scanner's skip-within-hours (which doubles as the unwind engine's
+      // pre-event FAK buffer, so the cockpit countdown matches the bot).
       db
         .select({
-          passiveUnwindTimeoutMs: botConfig.passiveUnwindTimeoutMs,
-          maxDumpSlippage: botConfig.maxDumpSlippage,
+          stopLossThreshold: botConfig.stopLossThreshold,
+          skipMarketsStartingWithinHours: botConfig.skipMarketsStartingWithinHours,
         })
         .from(botConfig)
         .orderBy(desc(botConfig.createdAt))
@@ -1102,13 +1103,18 @@ export async function GET(): Promise<Response> {
       recentDumpsByMarket.set(r.market_id, list);
     }
 
-    const passiveUnwindTimeoutMs =
-      botCfgRows[0]?.passiveUnwindTimeoutMs ?? DEFAULT_PASSIVE_UNWIND_TIMEOUT_MS;
-    const maxDumpSlippage =
-      botCfgRows[0]?.maxDumpSlippage !== undefined &&
-      botCfgRows[0].maxDumpSlippage !== null
-        ? Number(botCfgRows[0].maxDumpSlippage)
-        : DEFAULT_MAX_DUMP_SLIPPAGE;
+    // Derived from the scanner's skip-quoting window so cockpit and bot
+    // agree on "force-FAK in X time" without needing a separate config field.
+    const skipHoursRaw = botCfgRows[0]?.skipMarketsStartingWithinHours;
+    const preEventFakBufferMs =
+      skipHoursRaw !== undefined && skipHoursRaw !== null
+        ? Number(skipHoursRaw) * 60 * 60 * 1_000
+        : DEFAULT_PRE_EVENT_FAK_BUFFER_MS;
+    const stopLossThreshold =
+      botCfgRows[0]?.stopLossThreshold !== undefined &&
+      botCfgRows[0].stopLossThreshold !== null
+        ? Number(botCfgRows[0].stopLossThreshold)
+        : DEFAULT_STOP_LOSS_THRESHOLD;
 
     // Partition: unwinding (FILL_TRIPPED + open position) vs. quoting (the rest).
     // Flat-position FILL_TRIPPED markets are dropped from both lists.
@@ -1213,8 +1219,8 @@ export async function GET(): Promise<Response> {
       liveApiErrors,
       markets: quotingMarkets,
       unwindingMarkets,
-      passiveUnwindTimeoutMs,
-      maxDumpSlippage,
+      preEventFakBufferMs,
+      stopLossThreshold,
       totals: {
         totalPnl,
         // Daily P&L uses the same cashflow basis as totalPnl.

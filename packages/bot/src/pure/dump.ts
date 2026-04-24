@@ -6,8 +6,13 @@
  *
  * ── Context ─────────────────────────────────────────────────────────────────
  *
- * The LP bot exclusively places BUY (maker) orders. When a BUY fill is detected,
- * the dump is always a SELL FAK against the bid side of the book.
+ * The LP bot exclusively places BUY (maker) orders. When a BUY fill opens a
+ * position, the unwind engine drains it with a passive SELL (Phase 1) or, when
+ * the stop-loss trigger fires, a FAK SELL (Phase 2).
+ *
+ * `selectDumpPrice` is used by Phase 2 only. The stop-loss decision itself
+ * lives in `pure/unwind-price.ts#computePanicTrigger` — by the time we get
+ * here, the caller has already decided to dump; our job is to pick the price.
  *
  * ── Orderbook direction convention ──────────────────────────────────────────
  *
@@ -15,17 +20,21 @@
  *   bids[0]    = highest bid = best price for our SELL dump (most USDC received)
  *   bids[last] = lowest bid  = worst price (deepest stub)
  *
- * ── Price selection logic ────────────────────────────────────────────────────
+ * ── Price selection logic (stop-loss semantics) ──────────────────────────────
  *
- *   minAcceptable = fillPrice × (1 − maxSlippage)
+ *   hardFloor = fillPrice × (1 − hardSafetyFloorPct)
+ *   dumpPrice = max(bids[last].price, hardFloor)
  *
- *   Guard:  if bids[0] < minAcceptable → abort (book too thin/hostile)
- *           emit dump-failed → ASK-only quoting unwinds at a sane price
+ * The hard safety floor is coarse fat-finger protection: e.g. with
+ * `hardSafetyFloorPct = 0.5` we'll never sign below 50% of entry, which
+ * prevents a corrupt book snapshot or a lone 1¢ stub from tanking the
+ * position at a catastrophic price.
  *
- *   dumpPrice = Math.max(bids[last].price, minAcceptable)
- *               ^ sweeps the book from bestBid down to the floor,
- *                 without signing below the slippage limit so deep
- *                 stub bids (e.g. a lone 10¢ bid in a 52¢ market) are excluded
+ * NOTE: the old behavior refused to proceed when bestBid fell below
+ * `fillPrice × (1 − maxSlippage)`. That created a deadlock with the panic
+ * trigger that used the SAME threshold — the bot would escalate to Phase 2
+ * and then Phase 2 would refuse to act. Stop-loss semantics mean Phase 2
+ * always proceeds once triggered; the stop-loss value is the trigger only.
  */
 
 export type OrderbookLevel = Readonly<{ price: number; size: number }>;
@@ -40,11 +49,17 @@ export type DumpPriceDecision =
       bestPrice: number;
       /** Worst available bid (bids[last] = lowest bid). */
       worstPrice: number;
+      /**
+       * Whether the hard safety floor was binding (worstBid fell below the
+       * floor and was clamped). Operators see this on the `dump:submitted`
+       * telegram alert.
+       */
+      hardFloorHit: boolean;
     }
   | {
       proceed: false;
       /** Why the dump was rejected. */
-      reason: "empty_book" | "slippage_exceeded";
+      reason: "empty_book";
       /** Best available bid at decision time (undefined when book is empty). */
       bestPrice: number | undefined;
     };
@@ -96,7 +111,7 @@ export function stripBotBuyOrder(
  *
  *   PRICE guard (always active):
  *   - Simulated fill price ≈ bestBid (conservative upper bound)
- *   - minDumpPrice = bestBid × (1 − maxDumpSlippage)
+ *   - minDumpPrice = bestBid × (1 − stopLossThreshold)
  *   - Pass: there is at least one bid level strictly below bestBid at ≥ minDumpPrice
  *   - Fail: only the best bid level exists, OR the next level is below minDumpPrice
  *
@@ -121,7 +136,7 @@ export function stripBotBuyOrder(
  * @param bids             - Bid-side levels from getOrderbook(): highest → lowest.
  *                           Must already have the bot's own order stripped via
  *                           stripBotBuyOrder() before calling this function.
- * @param maxDumpSlippage  - Same value used by selectDumpPrice (0–1).
+ * @param stopLossThreshold  - Same value used by selectDumpPrice (0–1).
  * @param minRequiredSize  - Minimum token depth needed above the floor. Pass the
  *                           bot's order size (or estimated fill size). Omit / pass
  *                           undefined to skip the size guard.
@@ -130,13 +145,13 @@ export function stripBotBuyOrder(
  */
 export function hasSufficientDumpLiquidity(
   bids: ReadonlyArray<OrderbookLevel>,
-  maxDumpSlippage: number,
+  stopLossThreshold: number,
   minRequiredSize?: number,
 ): boolean {
   if (bids.length === 0) return false;
 
   const bestBid = bids[0]!.price;
-  const minDumpPrice = bestBid * (1 - maxDumpSlippage);
+  const minDumpPrice = bestBid * (1 - stopLossThreshold);
 
   // ── Price guard ──────────────────────────────────────────────────────────
   // Find the first bid level that is strictly below the best bid.
@@ -281,20 +296,38 @@ export function floorDumpSize(size: number, tickSize: number): number {
 }
 
 /**
- * Decide the price for a dump FAK SELL order given the live bid book and fill context.
+ * Decide the price for a Phase-2 FAK SELL order.
  *
- * @param bids         - Bid-side orderbook levels as returned by getOrderbook():
- *                       sorted highest → lowest. bids[0] = highest bid (best for our SELL).
- * @param fillPrice    - Price at which our BUY LP maker order was originally filled.
- * @param maxSlippage  - Maximum acceptable loss as a fraction of fillPrice (0–1).
- *                       Example: 0.25 = accept bids down to fillPrice × 0.75.
+ * Stop-loss semantics: the caller has already decided to dump (the stop-loss
+ * trigger fired, the 2h timeout elapsed, or a lifecycle event forced it).
+ * This function's only job is to pick a price that sweeps the book without
+ * signing a catastrophically-below-floor bid.
  *
- * @returns DumpPriceDecision — either { proceed: true, dumpPrice } or { proceed: false, reason }
+ *   hardFloor = fillPrice × (1 − hardSafetyFloorPct)
+ *   dumpPrice = max(worstBid, hardFloor)
+ *
+ * The hard floor is coarse fat-finger protection (e.g. a lone 1¢ stub in a
+ * 52¢ market). With no floor, the FAK would sweep through to the stub and
+ * realize a ~100% loss on the swept fraction; with the floor, stubs below
+ * hardFloor are excluded from the match.
+ *
+ * This function does NOT refuse the dump based on bestBid or any slippage
+ * calculation — that's the caller's job (via computePanicTrigger). Refusing
+ * here would recreate the panic-deadlock that motivated this rewrite.
+ *
+ * @param bids               - Bid-side orderbook levels (highest → lowest).
+ * @param fillPrice          - Weighted-average entry price for the position.
+ * @param hardSafetyFloorPct - Max acceptable loss for the FAK itself (0–1).
+ *                             Coarse safety, not the stop-loss. Suggested 0.5.
+ *
+ * @returns DumpPriceDecision — { proceed: true, dumpPrice, hardFloorHit }
+ *                              when a price is available, or { proceed: false,
+ *                              reason: "empty_book" } when bids is empty.
  */
 export function selectDumpPrice(
   bids: ReadonlyArray<OrderbookLevel>,
   fillPrice: number,
-  maxSlippage: number,
+  hardSafetyFloorPct: number,
 ): DumpPriceDecision {
   if (bids.length === 0) {
     return { proceed: false, reason: "empty_book", bestPrice: undefined };
@@ -305,16 +338,12 @@ export function selectDumpPrice(
   const bestPrice = bids[0]!.price;
   const worstPrice = bids[bids.length - 1]!.price;
 
-  // Guard: if even the best available bid is below our slippage floor, the book
-  // is too thin or hostile to dump into safely. Fall back to ASK-only quoting.
-  const minAcceptable = fillPrice * (1 - maxSlippage);
-  if (bestPrice < minAcceptable) {
-    return { proceed: false, reason: "slippage_exceeded", bestPrice };
-  }
+  // Hard safety floor — coarse protection against corrupt book snapshots.
+  // Below this price the FAK refuses to match; stubs below the floor are
+  // excluded from the sweep.
+  const hardFloor = fillPrice * (1 - hardSafetyFloorPct);
+  const hardFloorHit = worstPrice < hardFloor;
+  const dumpPrice = Math.max(worstPrice, hardFloor);
 
-  // Sign the FAK at the deeper of: worst available bid or the floor.
-  // This sweeps the book from bestPrice down to dumpPrice without ever
-  // signing below minAcceptable — stubs below the floor are not matched.
-  const dumpPrice = Math.max(worstPrice, minAcceptable);
-  return { proceed: true, dumpPrice, bestPrice, worstPrice };
+  return { proceed: true, dumpPrice, bestPrice, worstPrice, hardFloorHit };
 }

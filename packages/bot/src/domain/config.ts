@@ -325,7 +325,7 @@ type LpMarketConfigBase = {
   expectedFillsPerDay: number;
   /**
    * Expected daily USD cost of dump-slippage losses on fills:
-   * expectedFillsPerDay × capitalPerMarket × maxDumpSlippage.
+   * expectedFillsPerDay × capitalPerMarket × stopLossThreshold.
    * Conservative upper bound (uses the abort threshold rather than the
    * average realised slippage).
    */
@@ -380,8 +380,8 @@ export type LpMarketConfig = BinaryLpMarketConfig | NegRiskLpMarketConfig;
  *
  *   Phase 2 — FAK fallback: escalates to an aggressive FAK SELL at best bid
  *   when any of the following trips:
- *     • `passiveUnwindTimeoutMs` elapsed since the fill (time budget)
- *     • best bid drops below `fillPrice × (1 − maxDumpSlippage)` (panic)
+ *     • pre-event buffer: now ≥ eventStart − preEventFakBufferMs
+ *     • best bid drops below `fillPrice × (1 − stopLossThreshold)` (panic)
  *     • market lifecycle event (pre-game cutoff, market removed, bot shutdown)
  *
  * The tick interval IS the retry — partial fills, slippage rejections, and
@@ -391,31 +391,54 @@ export type UnwindConfig = {
   /** Poll interval for the unwind loop (ms). */
   intervalMs: number;
   /**
-   * Maximum acceptable slippage for the Phase-2 FAK dump, as a fraction
-   * of the original fill price (0–1). Doubles as the panic trigger for
-   * escalating Phase 1 → Phase 2: when the best bid drops below
-   * `fillPrice × (1 − maxDumpSlippage)`, we bail on the passive leg and FAK
-   * immediately rather than risk the book running further away.
+   * Stop-loss threshold — max acceptable unrealized loss as a fraction of the
+   * original fill price (0–1). When the best bid drops below
+   * `fillPrice × (1 − stopLossThreshold)`, the engine abandons the passive
+   * ASK and sweeps the bid book with a FAK. The FAK itself carries only a
+   * `hardSafetyFloorPct` guard (coarse fat-finger protection); the real
+   * downside limit lives here.
    *
-   * Example: fillPrice = 0.52, maxDumpSlippage = 0.05
-   *   → panic threshold = 0.494 (a best bid ≤ 0.494 forces FAK)
+   * Taker fees are NOT folded into this comparison: Polymarket's maker
+   * rebate program (~20–25% of maker notional back as USDC) offsets the
+   * 0.03–0.072% per-FAK taker fee by orders of magnitude on net, so
+   * subtracting fees from the trigger bid would just push operators to
+   * re-tune `stopLossThreshold` to compensate.
    *
-   * Also referenced by the scanner for expected-cost ranking.
-   * Suggested: 0.05 (5% max slippage).
+   * Example: fillPrice = 0.52, stopLossThreshold = 0.05
+   *   → floor = 0.494. A best bid < 0.494 triggers Phase 2 FAK.
+   *
+   * Also referenced by the scanner for expected-cost ranking and by the
+   * cockpit card to display the FAK P&L scenario.
+   * Suggested: 0.05 (5% acceptable loss).
    */
-  maxDumpSlippage: number;
+  stopLossThreshold: number;
   /**
-   * Time budget in ms for the Phase-1 passive ASK. If the position hasn't
-   * been fully unwound within this window after the initial fill, the engine
-   * escalates to Phase 2 FAK regardless of slippage.
+   * Hard safety floor for Phase-2 FAK dumps, as a fraction of fillPrice
+   * below which the exchange will NOT be swept regardless of best-bid state.
+   * Designed as coarse fat-finger protection, not a strategy knob — the
+   * stop-loss threshold is the real risk control.
    *
-   * Should be sized relative to the quoting window (we quote 24h–8h before
-   * event start, so inventory risk is bounded). Longer → more passive fills
-   * (save spread), but longer inventory exposure. Shorter → more FAKs.
+   * Example: fillPrice = 0.52, hardSafetyFloorPct = 0.5
+   *   → FAK will never clear bids below 0.26 (50% of entry).
    *
-   * Suggested: 5_400_000 (90 min).
+   * Without this a buggy book snapshot (e.g. a lone 1¢ stub) could sweep
+   * through to a catastrophic fill. Suggested: 0.5 (50% of entry).
    */
-  passiveUnwindTimeoutMs: number;
+  hardSafetyFloorPct: number;
+  /**
+   * Fallback absolute elapsed timeout (ms) for positions on markets that have
+   * no scheduled event time (`eventStartTime === null`). Should be a
+   * conservative upper bound on how long the bot ever wants to passively
+   * hold a position. Suggested: 86_400_000 (24 hours).
+   *
+   * The primary Phase-1 → Phase-2 timeout is event-relative and reuses
+   * `rewardScanner.skipMarketsStartingWithinHours` (the "stop quoting"
+   * window): both gates describe the same "volatility onset" concept, so
+   * sharing the knob avoids drift between them. That value is plumbed
+   * through to the unwind engine at startup; there's no separate unwind
+   * config field for it.
+   */
+  fallbackAbsoluteTimeoutMs: number;
 };
 
 export type Config = {

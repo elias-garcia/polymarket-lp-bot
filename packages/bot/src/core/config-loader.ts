@@ -58,9 +58,14 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
 
     unwind: {
       intervalMs: row.unwindIntervalMs,
-      maxDumpSlippage: n(row.maxDumpSlippage),
-      passiveUnwindTimeoutMs:
-        row.passiveUnwindTimeoutMs ?? defaults.unwind.passiveUnwindTimeoutMs,
+      stopLossThreshold: n(row.stopLossThreshold),
+      // Not persisted in the DB — always use hardcoded defaults. Surface
+      // them via the dashboard when/if they need tuning without a redeploy.
+      // Note: the pre-event FAK buffer is NOT a separate knob; it's derived
+      // from rewardScanner.skipMarketsStartingWithinHours at startup so both
+      // the "stop quoting" and "force unwind" gates stay in lockstep.
+      hardSafetyFloorPct: defaults.unwind.hardSafetyFloorPct,
+      fallbackAbsoluteTimeoutMs: defaults.unwind.fallbackAbsoluteTimeoutMs,
     },
 
     orderSizing: {
@@ -107,7 +112,7 @@ export function configToDbInsert(config: Config): BotConfigInsert {
   return {
     depthShieldMultiplier:    s(config.lp.depthShieldMultiplier),
     depthShieldMinUsdc:       s(config.lp.depthShieldMinUsdc),
-    maxDumpSlippage:          s(config.unwind.maxDumpSlippage),
+    stopLossThreshold:          s(config.unwind.stopLossThreshold),
     totalCapital:             s(config.orderSizing.totalCapital),
     bypassMinOrderSizeCheck:  config.orderSizing.bypassMinOrderSizeCheck,
     orderSizingTolerancePct:  s(config.orderSizing.orderSizingTolerancePct),
@@ -125,6 +130,5 @@ export function configToDbInsert(config: Config): BotConfigInsert {
     tickIntervalMs:           config.tickIntervalMs,
     unwindIntervalMs:         config.unwind.intervalMs,
     periodicRepostIntervalMs: config.lp.periodicRepost.intervalMs,
-    passiveUnwindTimeoutMs:   config.unwind.passiveUnwindTimeoutMs,
   };
 }

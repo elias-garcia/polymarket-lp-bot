@@ -70,7 +70,7 @@ const MARKET_CONFIG: LpMarketConfig = {
 const CONFIG: Config = {
   tickIntervalMs: 1_000,
   lp: {},
-  unwind: { intervalMs: 100, maxDumpSlippage: 0.05, passiveUnwindTimeoutMs: 90 * 60 * 1_000 },
+  unwind: { intervalMs: 100, stopLossThreshold: 0.05, hardSafetyFloorPct: 0.5, preEventFakBufferMs: 90 * 60 * 1_000, fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000 },
 } as unknown as Config;
 
 // ─── Harness ──────────────────────────────────────────────────────────────
@@ -193,10 +193,12 @@ describe("fill → unwind integration", () => {
       notifier,
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
       // Force Phase 2 FAK path for tests that assert the historical behaviour.
       // New passive-first Phase 1 has its own dedicated tests.
-      passiveUnwindTimeoutMs: 0,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await fillHandler.start();
@@ -261,8 +263,18 @@ describe("fill → unwind integration", () => {
     expect(postedOrder.orderType).toBe("FAK");
     expect(postedOrder.side).toBe("SELL");
 
-    // Happy path — notifier NOT called.
-    expect(notify).not.toHaveBeenCalled();
+    // Happy path — no ERROR-class notifications. Lifecycle telegrams
+    // ("FAK triggered", "Unwind complete") are expected on this flow
+    // and excluded here.
+    const errorCalls = (notify.mock.calls as unknown as Array<[string]>)
+      .map((c) => c[0])
+      .filter(
+        (m) =>
+          !m.includes("Unwind started") &&
+          !m.includes("FAK triggered") &&
+          !m.includes("Unwind complete"),
+      );
+    expect(errorCalls).toHaveLength(0);
 
     // Position was fully drained → deleted at dust.
     expect(store.getState().openPositions[YES_TOKEN_ID]).toBeUndefined();
@@ -331,10 +343,12 @@ describe("fill → unwind integration", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
       // Force Phase 2 FAK path for tests that assert the historical behaviour.
       // New passive-first Phase 1 has its own dedicated tests.
-      passiveUnwindTimeoutMs: 0,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await fillHandler.start();
@@ -435,10 +449,12 @@ describe("fill → unwind integration", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
       // Force Phase 2 FAK path for tests that assert the historical behaviour.
       // New passive-first Phase 1 has its own dedicated tests.
-      passiveUnwindTimeoutMs: 0,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await fillHandler.start();
@@ -573,10 +589,12 @@ describe("fill → unwind integration", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
       // Force Phase 2 FAK path for tests that assert the historical behaviour.
       // New passive-first Phase 1 has its own dedicated tests.
-      passiveUnwindTimeoutMs: 0,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await fillHandler.start();
@@ -689,8 +707,10 @@ describe("fill → unwind integration", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.1,
-      passiveUnwindTimeoutMs: 0,
+      stopLossThreshold: 0.1,
+      hardSafetyFloorPct: 0.5,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await unwind.start();
@@ -763,10 +783,12 @@ describe("fill → unwind integration", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
       // Force Phase 2 FAK path for tests that assert the historical behaviour.
       // New passive-first Phase 1 has its own dedicated tests.
-      passiveUnwindTimeoutMs: 0,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await fillHandler.start();
@@ -895,10 +917,12 @@ describe("fill → unwind integration", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
       // Force Phase 2 FAK path for tests that assert the historical behaviour.
       // New passive-first Phase 1 has its own dedicated tests.
-      passiveUnwindTimeoutMs: 0,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await fillHandler.start();
@@ -1008,10 +1032,12 @@ describe("fill → unwind integration", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
       // Force Phase 2 FAK path for tests that assert the historical behaviour.
       // New passive-first Phase 1 has its own dedicated tests.
-      passiveUnwindTimeoutMs: 0,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await fillHandler.start();
@@ -1154,8 +1180,10 @@ describe("passive-first unwind (Phase 1)", () => {
       notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
-      passiveUnwindTimeoutMs: 90 * 60 * 1_000,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
+      preEventFakBufferMs: 90 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await unwind.start();
@@ -1210,8 +1238,10 @@ describe("passive-first unwind (Phase 1)", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
-      passiveUnwindTimeoutMs: 90 * 60 * 1_000,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
+      preEventFakBufferMs: 90 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await unwind.start();
@@ -1259,8 +1289,10 @@ describe("passive-first unwind (Phase 1)", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
-      passiveUnwindTimeoutMs: 90 * 60 * 1_000,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
+      preEventFakBufferMs: 90 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await unwind.start();
@@ -1331,8 +1363,10 @@ describe("passive-first unwind (Phase 1)", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
-      passiveUnwindTimeoutMs: 90 * 60 * 1_000,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
+      preEventFakBufferMs: 90 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await unwind.start();
@@ -1425,8 +1459,10 @@ describe("passive-first unwind (Phase 1)", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
-      passiveUnwindTimeoutMs: 90 * 60 * 1_000,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
+      preEventFakBufferMs: 90 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await unwind.start();
@@ -1542,8 +1578,10 @@ describe("passive-first unwind (Phase 1)", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
-      passiveUnwindTimeoutMs: 90 * 60 * 1_000,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
+      preEventFakBufferMs: 90 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await unwind.start();
@@ -1571,9 +1609,11 @@ describe("passive-first unwind (Phase 1)", () => {
     expect(cancelledEvents[0]!.reason).toBe("shutdown");
   });
 
-  it("escalates to FAK on timeout", async () => {
+  it("escalates to FAK on fallback-timeout (market has no eventStartTime)", async () => {
     const bus = new EventEmitter<BotEvents>();
-    // Firstly filled 2 hours ago → well past the 90-minute timeout.
+    // Market config has eventStartTime = null → we hit the fallback branch.
+    // Position filled 2 hours ago; we set fallbackAbsoluteTimeoutMs=1h so
+    // that now − firstFilledAt (2h) exceeds the fallback and forces FAK.
     const longAgo = new Date(Date.now() - 2 * 60 * 60 * 1_000);
     const store = createStateStore(
       bus,
@@ -1607,8 +1647,12 @@ describe("passive-first unwind (Phase 1)", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
-      passiveUnwindTimeoutMs: 90 * 60 * 1_000,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
+      preEventFakBufferMs: 90 * 60 * 1_000,
+      // Shorten the fallback for this test — MARKET_CONFIG has no eventStart
+      // so the fallback branch is what we're exercising. 1h < 2h elapsed.
+      fallbackAbsoluteTimeoutMs: 60 * 60 * 1_000,
     });
 
     await unwind.start();
@@ -1660,8 +1704,10 @@ describe("passive-first unwind (Phase 1)", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
-      passiveUnwindTimeoutMs: 90 * 60 * 1_000,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
+      preEventFakBufferMs: 90 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await unwind.start();
@@ -1712,8 +1758,10 @@ describe("passive-first unwind (Phase 1)", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
-      passiveUnwindTimeoutMs: 90 * 60 * 1_000,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
+      preEventFakBufferMs: 90 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await unwind.start();
@@ -1775,10 +1823,12 @@ describe("passive-first unwind (Phase 1)", () => {
         notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
         log,
         intervalMs: 100,
-        maxDumpSlippage: 0.05,
+        stopLossThreshold: 0.05,
+        hardSafetyFloorPct: 0.5,
         // Leave passive timeout high — we MUST prove the escalation comes from
         // the market:removed event, not from timeout.
-        passiveUnwindTimeoutMs: 90 * 60 * 1_000,
+        preEventFakBufferMs: 90 * 60 * 1_000,
+        fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
       });
 
       await unwind.start();
@@ -1848,8 +1898,10 @@ describe("passive-first unwind (Phase 1)", () => {
       notifier,
       log,
       intervalMs: 100,
-      maxDumpSlippage: 0.05,
-      passiveUnwindTimeoutMs: 90 * 60 * 1_000,
+      stopLossThreshold: 0.05,
+      hardSafetyFloorPct: 0.5,
+      preEventFakBufferMs: 90 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await fillHandler.start();

@@ -62,7 +62,7 @@ export type BotConfigRow = {
   createdAt: Date;
   depthShieldMultiplier: string;
   depthShieldMinUsdc: string;
-  maxDumpSlippage: string;
+  stopLossThreshold: string;
   totalCapital: string;
   bypassMinOrderSizeCheck: boolean;
   orderSizingTolerancePct: string | null;
@@ -83,11 +83,6 @@ export type BotConfigRow = {
    * null → use hardcoded default; 0 → feature disabled; >0 → repost every N ms.
    */
   periodicRepostIntervalMs: number | null;
-  /**
-   * Phase-1 passive ASK time budget in milliseconds.
-   * null → use hardcoded default (90 min); >0 → escalate to FAK after N ms.
-   */
-  passiveUnwindTimeoutMs: number | null;
 };
 
 /** Values required to insert a new bot-config row. */
@@ -800,7 +795,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         createdAt: r.createdAt,
         depthShieldMultiplier: r.depthShieldMultiplier,
         depthShieldMinUsdc: r.depthShieldMinUsdc,
-        maxDumpSlippage: r.maxDumpSlippage,
+        stopLossThreshold: r.stopLossThreshold,
         totalCapital: r.totalCapital,
         bypassMinOrderSizeCheck: r.bypassMinOrderSizeCheck,
         orderSizingTolerancePct: r.orderSizingTolerancePct ?? null,
@@ -816,7 +811,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         tickIntervalMs: r.tickIntervalMs,
         unwindIntervalMs: r.unwindIntervalMs,
         periodicRepostIntervalMs: r.periodicRepostIntervalMs ?? null,
-        passiveUnwindTimeoutMs: r.passiveUnwindTimeoutMs ?? null,
       };
     },
 
@@ -827,7 +821,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           createdAt: new Date(),
           depthShieldMultiplier: cfg.depthShieldMultiplier,
           depthShieldMinUsdc: cfg.depthShieldMinUsdc,
-          maxDumpSlippage: cfg.maxDumpSlippage,
+          stopLossThreshold: cfg.stopLossThreshold,
           totalCapital: cfg.totalCapital,
           bypassMinOrderSizeCheck: cfg.bypassMinOrderSizeCheck,
           orderSizingTolerancePct: cfg.orderSizingTolerancePct ?? null,
@@ -843,7 +837,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           tickIntervalMs: cfg.tickIntervalMs,
           unwindIntervalMs: cfg.unwindIntervalMs,
           periodicRepostIntervalMs: cfg.periodicRepostIntervalMs ?? null,
-          passiveUnwindTimeoutMs: cfg.passiveUnwindTimeoutMs ?? null,
         })
         .returning({ id: schema.botConfig.id });
       return rows[0]!.id;

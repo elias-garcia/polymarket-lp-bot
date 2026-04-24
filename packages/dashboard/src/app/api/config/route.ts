@@ -75,10 +75,10 @@ export async function POST(request: Request): Promise<Response> {
 
   // Basic presence validation — every required field must be present.
   const required = [
-    "depthShieldMultiplier", "depthShieldMinUsdc", "maxDumpSlippage",
+    "depthShieldMultiplier", "depthShieldMinUsdc", "stopLossThreshold",
     "totalCapital", "bypassMinOrderSizeCheck",
     "pollIntervalMs", "minRatePerDay", "maxActiveMarkets",
-    "tickIntervalMs", "unwindIntervalMs", "passiveUnwindTimeoutMs",
+    "tickIntervalMs", "unwindIntervalMs",
   ] as const;
 
   for (const field of required) {
@@ -98,7 +98,7 @@ export async function POST(request: Request): Promise<Response> {
         createdAt: new Date(),
         depthShieldMultiplier: String(body.depthShieldMultiplier),
         depthShieldMinUsdc: String(body.depthShieldMinUsdc),
-        maxDumpSlippage: String(body.maxDumpSlippage),
+        stopLossThreshold: String(body.stopLossThreshold),
         totalCapital: String(body.totalCapital),
         bypassMinOrderSizeCheck: Boolean(body.bypassMinOrderSizeCheck),
         pollIntervalMs: Number(body.pollIntervalMs),
@@ -124,9 +124,6 @@ export async function POST(request: Request): Promise<Response> {
         // Nullable: null → hardcoded default; 0 → feature disabled; >0 → repost interval.
         periodicRepostIntervalMs: body.periodicRepostIntervalMs != null
           ? Number(body.periodicRepostIntervalMs) : null,
-        // Nullable: null → hardcoded default (90 min); >0 → Phase-1 passive time budget.
-        passiveUnwindTimeoutMs: body.passiveUnwindTimeoutMs != null
-          ? Number(body.passiveUnwindTimeoutMs) : null,
       })
       .returning({ id: schema.botConfig.id });
 
