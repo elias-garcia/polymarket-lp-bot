@@ -277,6 +277,9 @@ async function main(): Promise<void> {
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
     maxMakerFeeBps: config.rewardScanner.maxMakerFeeBps,
     maxDumpSlippage: config.unwind.maxDumpSlippage,
+    // Must match the order-manager's split so the scanner's share-factor
+    // prediction stays consistent with actual placement.
+    askSideCapitalRatio: config.lp.askSideCapitalRatio,
     log: log.child("rewards"),
   });
 

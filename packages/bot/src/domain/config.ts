@@ -81,6 +81,18 @@ export type LpConfig = {
     /** Base interval in ms between scheduled reposts per market. */
     intervalMs: number;
   };
+  /**
+   * Fraction of per-market `allocatedCapital` that goes to the NO BUY (ask
+   * side in the merged-book view). Two-sided quoting is always on; this
+   * knob lets us bias capital between sides if one side is systematically
+   * thinner. Default 0.5 (equal 50/50 split — symmetric, maximises the
+   * min(Q_one, Q_two) component of the reward formula).
+   *
+   * Domain: [0, 1]. A value of 0 disables NO BUYs (reverts to YES-only
+   * quoting — useful only for regression testing). A value of 1 disables
+   * YES BUYs. Both extremes return us to the 1/3 one-sided penalty regime.
+   */
+  askSideCapitalRatio: number;
 };
 
 // ─── Order Sizing ────────────────────────────────────────────────────

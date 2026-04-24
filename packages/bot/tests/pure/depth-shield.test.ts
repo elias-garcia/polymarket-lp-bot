@@ -617,32 +617,30 @@ describe("computeMarketShareFactor", () => {
   const noAsks: Array<{ price: number; size: number }> = [];
 
   it("returns 1 for empty bids (no dilution data)", () => {
-    expect(computeMarketShareFactor([], noAsks, 0.70, 0.71, tick, v, 0, 1000)).toBe(1);
+    expect(computeMarketShareFactor([], noAsks, 0.70, 0.71, tick, v, 0, 1000, 0)).toBe(1);
   });
 
   it("returns 1 when v = 0", () => {
     const bids = [{ price: 0.70, size: 1000 }];
-    expect(computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, 0, 0, 1000)).toBe(1);
+    expect(computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, 0, 0, 1000, 0)).toBe(1);
   });
 
-  it("returns our full share when we are the only LP in the zone", () => {
-    // Single level at bestBid, our order placed at the same level.
-    // Shield=0 → placement = bestBid = 0.70
-    // s_our = 0.705 - 0.70 = 0.005, weight = ((0.025-0.005)/0.025)² = 0.64
-    // our_Q = 0.64 × (1000/0.70) ≈ 914.3
-    // existing bid_Q = 0.64 × 100 = 64; ask_Q = 0 (no asks)
-    // pool_Q = max(min(64,0), max(64,0)/3) = 64/3 ≈ 21.3  (bid-only → /3 penalty)
-    // share = 914.3 / (21.3 + 914.3) ≈ 0.977
+  it("returns our full share when we are the only LP in the zone (one-sided, applies 1/3 penalty)", () => {
+    // Single level at bestBid, our one-sided BUY YES (noCapital=0).
+    // Under two-sided Polymarket reward math, a single-sided LP has
+    //   ourQMin = max(min(ourYesQ, 0), max(ourYesQ, 0)/3) = ourYesQ/3
+    // share = ourQMin / (poolQOther + ourQMin).
     const bids = [{ price: 0.70, size: 100 }];
-    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, 0, 1000);
+    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, 0, 1000, 0);
     const midpoint = (0.70 + 0.71) / 2;
     const s_our = midpoint - 0.70;
     const w_our = Math.pow((v - s_our) / v, 2);
-    const ourQ = w_our * (1000 / 0.70);
+    const ourYesQ = w_our * (1000 / 0.70);
+    const ourQMin = ourYesQ / 3; // one-sided penalty
     const existingQ = w_our * 100;
-    // pool_Q = existingQ / 3 (bid-only, no asks)
+    // pool_Q = existingQ / 3 (bid-only pool, same penalty)
     const poolQ = Math.max(Math.min(existingQ, 0), Math.max(existingQ, 0) / 3);
-    const expected = ourQ / (poolQ + ourQ);
+    const expected = ourQMin / (poolQ + ourQMin);
     expect(share).toBeCloseTo(expected, 10);
   });
 
@@ -651,7 +649,7 @@ describe("computeMarketShareFactor", () => {
     // Thin zone (v=0.005), wide spread (bestBid=0.45, bestAsk=0.55)
     // midpoint=0.50, bestBid=0.45: s_our = 0.50-0.45 = 0.05 ≥ v=0.005 → weight=0
     const bids = [{ price: 0.45, size: 100 }];
-    const share = computeMarketShareFactor(bids, noAsks, 0.45, 0.55, tick, 0.005, 0, 1000);
+    const share = computeMarketShareFactor(bids, noAsks, 0.45, 0.55, tick, 0.005, 0, 1000, 0);
     expect(share).toBe(0);
   });
 
@@ -678,28 +676,29 @@ describe("computeMarketShareFactor", () => {
     ];
     const shieldUsdc = 100; // forces walk to 0.69
 
-    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, shieldUsdc, 1000);
+    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, shieldUsdc, 1000, 0);
 
     // Manually compute the expected share with shielded placement at 0.69:
     const midpoint = (0.70 + 0.71) / 2; // 0.705
     const s_shielded = midpoint - 0.69; // 0.015
     const w_shielded = rewardScoreWeight(v, s_shielded); // ((0.025-0.015)/0.025)² = 0.16
-    const ourQ = w_shielded * (1000 / 0.69);
+    const ourYesQ = w_shielded * (1000 / 0.69);
+    const ourQMin = ourYesQ / 3; // one-sided (noCapital=0)
 
     const s_70 = midpoint - 0.70; // 0.005
     const s_69 = midpoint - 0.69; // 0.015
     const bidExistingQ = rewardScoreWeight(v, s_70) * 10 + rewardScoreWeight(v, s_69) * 5000;
     // ask_Q = 0 (noAsks) → pool_Q = bidExistingQ / 3  (bid-only penalty)
     const poolQ = Math.max(Math.min(bidExistingQ, 0), Math.max(bidExistingQ, 0) / 3);
-    const expectedShare = ourQ / (poolQ + ourQ);
+    const expectedShare = ourQMin / (poolQ + ourQMin);
     expect(share).toBeCloseTo(expectedShare, 8);
 
     // Also verify it is materially different from what we'd compute using bestBid:
     const w_bestBid = rewardScoreWeight(v, s_70); // 0.64
-    const ourQ_wrong = w_bestBid * (1000 / 0.70);
-    const wrongShare = ourQ_wrong / (poolQ + ourQ_wrong);
+    const ourYesQ_wrong = w_bestBid * (1000 / 0.70);
+    const ourQMin_wrong = ourYesQ_wrong / 3;
+    const wrongShare = ourQMin_wrong / (poolQ + ourQMin_wrong);
     // The bug would produce wrongShare ≫ expectedShare (large bid at bestBid overestimates weight).
-    // With poolQ = bid_Q/3, the ratio is ~1.7× rather than 2×, but still materially larger.
     expect(wrongShare).toBeGreaterThan(share * 1.5); // at least 50% inflated
   });
 
@@ -711,29 +710,30 @@ describe("computeMarketShareFactor", () => {
       { price: 0.60, size: 100_000 / 0.60 }, // ~166k tokens = $100k USDC at 0.60
     ];
     const capitalUsdc = 1000;
-    const share = computeMarketShareFactor(bids, noAsks, 0.60, 0.61, tick, v, 0, capitalUsdc);
+    const share = computeMarketShareFactor(bids, noAsks, 0.60, 0.61, tick, v, 0, capitalUsdc, 0);
 
-    // ask_Q = 0 → existing LPs are bid-only → pool_Q = bid_Q / 3 (one-sided penalty).
-    // weight cancels since our bid is at the same level as existing:
-    //   share = ourQ / (bid_Q/3 + ourQ) = (1000/0.60) / ((100000/0.60)/3 + 1000/0.60)
-    //         = 1000 / (100000/3 + 1000) = 3000 / (100000 + 3000) ≈ 2.91%
-    expect(share).toBeCloseTo(3_000 / (100_000 + 3_000), 4);
+    // Under correct two-sided Q_min math, a one-sided BUY (noCapital=0)
+    // also gets the /3 penalty on our own contribution. Weights cancel
+    // since our bid is at the same level as existing, so:
+    //   ourQMin  = (w × 1000/0.60) / 3
+    //   poolQ    = (w × 100_000/0.60) / 3
+    //   share    = ourQMin / (poolQ + ourQMin)
+    //            = 1000 / (100_000 + 1000) ≈ 0.99%
+    expect(share).toBeCloseTo(1_000 / (100_000 + 1_000), 4);
     expect(share).toBeLessThan(0.05); // still small — less than 5%
   });
 
   // ── orderAlreadyInBook flag ───────────────────────────────────────────
 
-  it("fresh market (default): denominator = pool_Q + ourQ", () => {
+  it("fresh market (default): denominator = pool_Q + ourQMin", () => {
     // Single level at bestBid with 1000 USDC of existing bid-only depth.
-    // Our capital = 500 USDC. Shield = 0 so placement = bestBid.
-    // midpoint = 0.705; s = 0.005; weight = 0.64
-    // bid_Q = 0.64 × (1000/0.70) ≈ 914.29; ask_Q = 0
-    // pool_Q = bid_Q / 3 ≈ 304.76  (bid-only penalty)
-    // ourQ   = 0.64 × (500/0.70)  ≈ 457.14
-    // share = 457.14 / (304.76 + 457.14) = 500 / (1000/3 + 500) = 1500 / (1000 + 1500) = 0.60
+    // Our capital = 500 USDC one-sided (noCapital=0). Shield = 0 so
+    // placement = bestBid. Under two-sided Q_min math both contributions
+    // get the /3 penalty so the factor cancels, giving share =
+    // ourYesQ / (bidQ + ourYesQ) = 500 / (1000 + 500).
     const bids = [{ price: 0.70, size: 1000 / 0.70 }];
-    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, 0, 500, false);
-    expect(share).toBeCloseTo(1_500 / (1_000 + 1_500), 5);
+    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, 0, 500, 0, false);
+    expect(share).toBeCloseTo(500 / (1_000 + 500), 5);
   });
 
   it("active market (orderAlreadyInBook=true): same share as FRESH after subtracting ourQ from bid side", () => {
@@ -760,8 +760,8 @@ describe("computeMarketShareFactor", () => {
     // fresh book of 500 USDC vs. an active book of 1000 USDC (500 ours).
     const freshBids  = [{ price: 0.70, size: 500  / 0.70 }]; // $500 of others
     const activeBids = [{ price: 0.70, size: 1000 / 0.70 }]; // $500 others + $500 ours
-    const fresh  = computeMarketShareFactor(freshBids,  noAsks, 0.70, 0.71, tick, v, 0, 500, false);
-    const active = computeMarketShareFactor(activeBids, noAsks, 0.70, 0.71, tick, v, 0, 500, true);
+    const fresh  = computeMarketShareFactor(freshBids,  noAsks, 0.70, 0.71, tick, v, 0, 500, 0, false);
+    const active = computeMarketShareFactor(activeBids, noAsks, 0.70, 0.71, tick, v, 0, 500, 0, true);
     expect(active).toBeCloseTo(fresh, 10);
   });
 
@@ -804,10 +804,10 @@ describe("computeMarketShareFactor", () => {
     ];
 
     const fresh = computeMarketShareFactor(
-      competitorBidsFresh, competitorAsks, 0.71, 0.73, tick, v, 0, capital, false,
+      competitorBidsFresh, competitorAsks, 0.71, 0.73, tick, v, 0, capital, 0, false,
     );
     const active = computeMarketShareFactor(
-      activeBids, competitorAsks, 0.71, 0.73, tick, v, 0, capital, true,
+      activeBids, competitorAsks, 0.71, 0.73, tick, v, 0, capital, 0, true,
     );
 
     // The two branches must produce the same share for identical competitor
@@ -817,16 +817,16 @@ describe("computeMarketShareFactor", () => {
 
     // Guard against silent regression to the prior behaviour: the ACTIVE
     // denominator must NOT equal `max(bidExistingQ, askExistingQ)` on a
-    // one-sided book — that formula skipped the Q_min penalty.
+    // one-sided book — that formula skipped the Q_min penalty. Active
+    // must also be substantially larger than that buggy formula.
     const mid = 0.72;
     const bidExistingQActive = rewardScoreWeight(v, mid - 0.71) * (4117 + capital / 0.71)
                              + rewardScoreWeight(v, mid - 0.70) * 3000;
     const askExistingQ = rewardScoreWeight(v, 0.73 - mid) * 5
                        + rewardScoreWeight(v, 0.74 - mid) * 1030;
-    const ourQ = rewardScoreWeight(v, mid - 0.71) * (capital / 0.71);
-    const buggyActive = ourQ / Math.max(bidExistingQActive, askExistingQ);
-    // Fixed value should be materially higher than the buggy value on a
-    // one-sided book (ratio roughly 3× from the Q_min penalty).
+    const ourYesQ = rewardScoreWeight(v, mid - 0.71) * (capital / 0.71);
+    const ourQMin = ourYesQ / 3; // one-sided
+    const buggyActive = ourQMin / Math.max(bidExistingQActive, askExistingQ);
     expect(active).toBeGreaterThan(buggyActive * 2);
   });
 
@@ -847,8 +847,9 @@ describe("computeMarketShareFactor", () => {
   // the existing one-sided LPs — this is why Galarneau's LP-portal share is high.
 
   it("balanced pool: ask depth ≈ bid depth → pool_Q = min(bid_Q, ask_Q)", () => {
-    // Both sides symmetric: bid_Q ≈ ask_Q.
-    // Pool_Q = min(bid_Q, ask_Q) ≈ bid_Q. Our placement at bestBid.
+    // One-sided LP (noCapital=0) on a balanced book. Pool is balanced
+    // (existing LPs are two-sided) so poolQ = min(bidQ, askQ). Our own Q
+    // still gets the /3 one-sided penalty.
     const bidSize = 1000 / 0.71;   // ~1408 tokens at 0.71
     const askSize = 1000 / 0.73;   // ~1370 tokens at 0.73
     const bids = [{ price: 0.71, size: bidSize }];
@@ -859,13 +860,13 @@ describe("computeMarketShareFactor", () => {
     const bidQ = rewardScoreWeight(v, mid - 0.71) * bidSize;
     const askQ = rewardScoreWeight(v, 0.73 - mid) * askSize;
     const w_our = rewardScoreWeight(v, mid - 0.71);
-    const ourQ = w_our * (capital / 0.71);
+    const ourYesQ = w_our * (capital / 0.71);
+    const ourQMin = ourYesQ / 3; // one-sided penalty
 
-    // Pool uses Q_min aggregate: min(bidQ, askQ) since bidQ ≈ askQ (both > bidQ/3)
     const poolQ = Math.max(Math.min(bidQ, askQ), Math.max(bidQ, askQ) / 3);
-    const expected = ourQ / (poolQ + ourQ);
+    const expected = ourQMin / (poolQ + ourQMin);
 
-    const actual = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, capital);
+    const actual = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, capital, 0);
     expect(actual).toBeCloseTo(expected, 8);
   });
 
@@ -894,16 +895,19 @@ describe("computeMarketShareFactor", () => {
 
     const poolQ = Math.max(Math.min(bidQ, askQ), Math.max(bidQ, askQ) / 3);
     const w_our = rewardScoreWeight(v, mid - 0.71);
-    const ourQ = w_our * (capital / 0.71);
-    const expected = ourQ / (poolQ + ourQ);
+    const ourYesQ = w_our * (capital / 0.71);
+    const ourQMin = ourYesQ / 3; // one-sided penalty
+    const expected = ourQMin / (poolQ + ourQMin);
 
-    const actual = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, capital);
+    const actual = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, capital, 0);
     expect(actual).toBeCloseTo(expected, 8);
 
-    // Our share must be substantially higher than the naive bid+ask denominator
-    // would imply — one-sided LPs are penalized, making room for new entrants.
-    const naiveShare = ourQ / (bidQ + askQ + ourQ);
-    expect(actual).toBeGreaterThan(naiveShare * 1.5); // at least 50% higher
+    // Our share must still be higher than a naive bid+ask denominator
+    // would imply — existing one-sided LPs are penalised, making room for
+    // new entrants. (Less dramatic than the old /3-on-pool-only formula
+    // since we're now also penalised by /3.)
+    const naiveShare = ourYesQ / (bidQ + askQ + ourYesQ);
+    expect(actual).toBeGreaterThan(naiveShare); // still bigger than naive
   });
 
   it("two-sided pool: ask depth outside zone is excluded from denominator", () => {
@@ -918,8 +922,8 @@ describe("computeMarketShareFactor", () => {
     const bids = [{ price: 0.71, size: 1000 }];
     const asks = [{ price: 0.75, size: 99999 }]; // huge depth but outside zone
 
-    const shareWithOutOfZoneAsk = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, 1000);
-    const shareNoAsks = computeMarketShareFactor(bids, noAsks, 0.71, 0.73, tick, v, 0, 1000);
+    const shareWithOutOfZoneAsk = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, 1000, 0);
+    const shareNoAsks = computeMarketShareFactor(bids, noAsks, 0.71, 0.73, tick, v, 0, 1000, 0);
 
     // Ask at 0.75 is outside the zone — should be ignored
     expect(shareWithOutOfZoneAsk).toBeCloseTo(shareNoAsks, 10);

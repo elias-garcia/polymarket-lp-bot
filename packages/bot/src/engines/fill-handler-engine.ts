@@ -189,9 +189,14 @@ export function createFillHandlerEngine({
         },
         "Fill handler: LP order MATCHED as TAKER (negRisk complementary) — awaiting MINED",
       );
+      // Route by the order's own tokenId — under two-sided quoting this
+      // market can have BUYs on both yesTokenId and noTokenId, and routing
+      // the fill to the wrong token would send dump/unwind into a position
+      // we don't hold. `placedOrders.tokenId` is the authoritative source
+      // set at placement time.
       pendingFills.set(msg.id, {
         marketId,
-        tokenId: marketConfig.yesTokenId,
+        tokenId: takerEntry.tokenId,
         negRisk: marketConfig.negRisk,
         makerFeeRate: marketConfig.makerFeeRate,
         tickSize: market.tickSize,
@@ -215,23 +220,31 @@ export function createFillHandlerEngine({
       return;
     }
 
-    const lookupMakerSide = (orderId: string): "BUY" | "SELL" | undefined => {
+    const lookupMakerMeta = (
+      orderId: string,
+    ): { side: "BUY" | "SELL"; tokenId: string } | undefined => {
       const placed = placedOrders.get(orderId);
-      if (placed !== undefined) return placed.side;
+      if (placed !== undefined) return { side: placed.side, tokenId: placed.tokenId };
       const activeOrder = market.activeOrders[orderId];
-      if (activeOrder !== undefined) return activeOrder.side;
+      if (activeOrder !== undefined) return { side: activeOrder.side, tokenId: activeOrder.tokenId };
       return undefined;
     };
 
-    const ourFills: Array<{ orderId: string; side: "BUY" | "SELL"; price: number; size: number }> = [];
+    const ourFills: Array<{ orderId: string; side: "BUY" | "SELL"; tokenId: string; price: number; size: number }> = [];
 
     for (const makerOrder of makerOrders) {
-      const makerSide = lookupMakerSide(makerOrder.order_id);
-      if (makerSide === undefined) {
+      const meta = lookupMakerMeta(makerOrder.order_id);
+      if (meta === undefined) {
         log.debug({ tradeId: msg.id, orderId: makerOrder.order_id }, "Fill handler: maker order not ours — skipping");
         continue;
       }
-      ourFills.push({ orderId: makerOrder.order_id, side: makerSide, price: makerOrder.price, size: makerOrder.matched_amount });
+      ourFills.push({
+        orderId: makerOrder.order_id,
+        side: meta.side,
+        tokenId: meta.tokenId,
+        price: makerOrder.price,
+        size: makerOrder.matched_amount,
+      });
     }
 
     if (ourFills.length === 0) return;
@@ -248,9 +261,26 @@ export function createFillHandlerEngine({
         : "LP maker order MATCHED (favorable) — awaiting MINED before acting",
     );
 
+    // Route by the tokenId of the order that actually filled — not the
+    // hard-coded yesTokenId. Under two-sided quoting our maker orders can
+    // sit on either YES or NO; routing to the wrong tokenId would hand
+    // the wrong inventory to the unwind/dump path.
+    //
+    // Invariant: all ourFills for a single trade message share the same
+    // tokenId (the match engine pairs orders of the same token side of
+    // the merged book). We assert this defensively below.
+    const fillTokenId = ourFills[0]!.tokenId;
+    for (const f of ourFills) {
+      if (f.tokenId !== fillTokenId) {
+        log.warn(
+          { tradeId: msg.id, expected: fillTokenId, got: f.tokenId, orderId: f.orderId },
+          "Fill handler: mixed tokenIds in a single trade message — unexpected, using first",
+        );
+      }
+    }
     pendingFills.set(msg.id, {
       marketId,
-      tokenId: marketConfig.yesTokenId,
+      tokenId: fillTokenId,
       negRisk: marketConfig.negRisk,
       makerFeeRate: marketConfig.makerFeeRate,
       tickSize: market.tickSize,

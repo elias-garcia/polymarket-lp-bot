@@ -135,6 +135,7 @@ async function main(): Promise<void> {
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
     maxMakerFeeBps: config.rewardScanner.maxMakerFeeBps,
     maxDumpSlippage: config.unwind.maxDumpSlippage,
+    askSideCapitalRatio: config.lp.askSideCapitalRatio,
     log: log.child("rewards"),
   });
 

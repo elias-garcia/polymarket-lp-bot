@@ -54,6 +54,10 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
       periodicRepost: {
         intervalMs: row.periodicRepostIntervalMs ?? defaults.lp.periodicRepost.intervalMs,
       },
+      // Not yet persisted to DB — always use the hardcoded default. When we
+      // decide to expose this knob in the dashboard we'll add a nullable
+      // column and fall back here the same way other optional fields do.
+      askSideCapitalRatio: defaults.lp.askSideCapitalRatio,
     },
 
     unwind: {

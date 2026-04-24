@@ -300,20 +300,75 @@ function DepthLadder({
   }
 
   // ── Index our orders by YES-equivalent price ───────────────────
-  // YES BUY  → bid side at order.price
-  // YES SELL → ask side at order.price
-  // NO  BUY  → ask side at (1 − order.price)   [NO bid = YES ask equiv]
-  // NO  SELL → bid side at (1 − order.price)   [NO ask = YES bid equiv]
-  const ourBids = new Map<number, number>(); // YES-equiv price → our size
-  const ourAsks = new Map<number, number>();
+  //
+  // Under two-sided LP quoting we hold BUY YES orders AND BUY NO orders
+  // on the same market. Polymarket's merged matching engine combines both
+  // into a single book: a BUY NO at price p appears as a YES ASK at
+  // (1 − p). We render the merged-YES view here, but preserve the native
+  // token + price of each order so the UI can tell the user whether the
+  // highlighted level is a YES BUY or a BUY NO shown in its complement.
+  //
+  //   YES BUY  → bid side at order.price             [token: YES]
+  //   YES SELL → ask side at order.price             [token: YES] (unwind)
+  //   NO  BUY  → ask side at (1 − order.price)       [token: NO]  (two-sided)
+  //   NO  SELL → bid side at (1 − order.price)       [token: NO]  (unwind)
+  type OurEntry = {
+    size: number;
+    /** Which token is the ORIGINAL order on (YES or NO). */
+    nativeToken: "YES" | "NO";
+    /** Price in the native token's own space (what we signed). */
+    nativePrice: number;
+  };
+  const ourBids = new Map<number, OurEntry>();
+  const ourAsks = new Map<number, OurEntry>();
+
+  // Tick-size-aware snap so prices like 0.483 (tickSize 0.001) round
+  // cleanly after the 1 − p flip. The book's tickSize is authoritative;
+  // derive it from the first level's price or fall back to 0.01.
+  const guessTick = (): number => {
+    const sample =
+      liveBook.bids[0]?.price ?? liveBook.asks[0]?.price ?? 0.5;
+    // Most Polymarket markets use 0.01; a few use 0.001. Round-trip via
+    // 1000 covers both; 0.01 prices still land on 0.01 grid.
+    return sample.toString().split(".")[1]?.length === 3 ? 0.001 : 0.01;
+  };
+  const tickSize = guessTick();
+  const snap = (p: number): number => {
+    const inv = Math.round(1 / tickSize);
+    return Math.round(p * inv) / inv;
+  };
+
+  const pushEntry = (
+    map: Map<number, OurEntry>,
+    displayPrice: number,
+    size: number,
+    nativeToken: "YES" | "NO",
+    nativePrice: number,
+  ): void => {
+    const existing = map.get(displayPrice);
+    if (existing === undefined) {
+      map.set(displayPrice, { size, nativeToken, nativePrice });
+    } else {
+      // Merge sizes. If the two entries have different native tokens we
+      // keep the first (YES takes priority for labeling since it's the
+      // book's primary token). This shouldn't normally happen but guards
+      // against stale-order overlap.
+      map.set(displayPrice, {
+        size: existing.size + size,
+        nativeToken: existing.nativeToken,
+        nativePrice: existing.nativePrice,
+      });
+    }
+  };
+
   for (const o of openOrders) {
     if (o.tokenId === yesTokenId) {
-      if (o.side === "BUY") ourBids.set(o.price, (ourBids.get(o.price) ?? 0) + o.sizeRemaining);
-      else                  ourAsks.set(o.price, (ourAsks.get(o.price) ?? 0) + o.sizeRemaining);
+      if (o.side === "BUY") pushEntry(ourBids, o.price, o.sizeRemaining, "YES", o.price);
+      else                  pushEntry(ourAsks, o.price, o.sizeRemaining, "YES", o.price);
     } else if (o.tokenId === noTokenId) {
-      const flipped = Math.round((1 - o.price) * 100) / 100;
-      if (o.side === "BUY") ourAsks.set(flipped, (ourAsks.get(flipped) ?? 0) + o.sizeRemaining);
-      else                  ourBids.set(flipped, (ourBids.get(flipped) ?? 0) + o.sizeRemaining);
+      const flipped = snap(1 - o.price);
+      if (o.side === "BUY") pushEntry(ourAsks, flipped, o.sizeRemaining, "NO", o.price);
+      else                  pushEntry(ourBids, flipped, o.sizeRemaining, "NO", o.price);
     }
   }
 
@@ -322,15 +377,15 @@ function DepthLadder({
   // prices not already in that slice. Guarantees our orders always show.
   function buildDisplayLevels(
     bookLevels: BookLevel[],
-    ourPrices: Map<number, number>,
+    ourEntries: Map<number, OurEntry>,
     sortDesc: boolean,
   ): BookLevel[] {
     const top = bookLevels.slice(0, MAX_LEVELS);
     const topPrices = new Set(top.map((l) => l.price));
-    for (const price of ourPrices.keys()) {
+    for (const [price, entry] of ourEntries) {
       if (!topPrices.has(price)) {
         const bookLevel = bookLevels.find((l) => l.price === price);
-        top.push(bookLevel ?? { price, size: ourPrices.get(price)! });
+        top.push(bookLevel ?? { price, size: entry.size });
       }
     }
     return top.sort((a, b) => sortDesc ? b.price - a.price : a.price - b.price);
@@ -382,11 +437,17 @@ function DepthLadder({
 
   // ── Row renderer ───────────────────────────────────────────────
   function LevelRow({ level, side }: { level: LevelWithCum; side: "bid" | "ask" }): React.JSX.Element {
-    const isOurBid = side === "bid" && ourBids.has(level.price);
-    const isOurAsk = side === "ask" && ourAsks.has(level.price);
+    const ourEntry = side === "bid" ? ourBids.get(level.price) : ourAsks.get(level.price);
+    const isOurBid = side === "bid" && ourEntry !== undefined;
+    const isOurAsk = side === "ask" && ourEntry !== undefined;
     const isOurs   = isOurBid || isOurAsk;
-    const ourSize  = isOurBid ? (ourBids.get(level.price) ?? 0)
-                              : (ourAsks.get(level.price) ?? 0);
+    const ourSize  = ourEntry?.size ?? 0;
+    // Native token of our order at this level — "YES" for YES BUY/SELL
+    // placed directly, "NO" for NO BUY/SELL shown here via the merged-book
+    // complement. Surfacing it helps the operator recognise that e.g. "our
+    // ask at 48¢" is really their BUY NO at 52¢.
+    const nativeToken = ourEntry?.nativeToken;
+    const nativePrice = ourEntry?.nativePrice;
     const inZone   = level.price > zoneLo && level.price < zoneHi;
     // Bar width represents cumulative depth from mid to this price level
     const barPct   = Math.round((level.cumulative / maxCum) * 100);
@@ -394,7 +455,7 @@ function DepthLadder({
     return (
       <div
         className={cn(
-          "relative flex items-center gap-1.5 pl-4 pr-2 py-1 text-xs font-mono overflow-hidden",
+          "relative flex items-center gap-1.5 pl-4 pr-4 py-1 text-xs font-mono overflow-hidden",
           isOurBid && "bg-emerald-50 dark:bg-emerald-950/40",
           isOurAsk && "bg-rose-50 dark:bg-rose-950/40",
           !isOurs && "hover:bg-secondary/60",
@@ -435,14 +496,25 @@ function DepthLadder({
 
         <div className="flex-1" />
 
-        {/* "ours X" badge — on mobile drop the $ value to save horizontal space */}
+        {/* "ours X" badge — on mobile drop the $ value to save horizontal space.
+            YES BUY and NO BUY render identically on the merged-book view;
+            the hover tooltip exposes the native-token + native-price for
+            NO orders so the operator can still map a displayed ask-side
+            level back to the BUY NO they actually signed. */}
         {isOurs && (
-          <span className={cn(
-            "relative z-10 shrink-0 text-xs font-semibold px-1.5 py-px rounded-sm",
-            isOurBid
-              ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
-              : "bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300",
-          )}>
+          <span
+            className={cn(
+              "relative z-10 shrink-0 text-xs font-semibold px-1.5 py-px rounded-sm",
+              isOurBid
+                ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+                : "bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300",
+            )}
+            title={
+              nativeToken === "NO" && nativePrice !== undefined
+                ? `Native order: BUY NO @ ${fmtCents(nativePrice)} (rendered here as YES ${side} via merged-book complement)`
+                : undefined
+            }
+          >
             ours&nbsp;{fmtTokenSize(ourSize)}
             <span className="hidden sm:inline">
               &nbsp;<span className="opacity-50 font-normal text-[10px]">·</span>&nbsp;
@@ -472,7 +544,7 @@ function DepthLadder({
   return (
     <div className="rounded-md border border-border overflow-hidden text-sm">
       {/* Header — pl-7 = pl-4 row padding + w-3 dot, aligns PRICE with price text below */}
-      <div className="flex items-center justify-between pl-7 pr-2 py-1 bg-secondary/70 text-xs text-muted-foreground font-medium">
+      <div className="flex items-center justify-between pl-7 pr-4 py-1 bg-secondary/70 text-xs text-muted-foreground font-medium">
         <span>PRICE</span>
         <span>SIZE<span className="hidden sm:inline"> / $</span></span>
       </div>
@@ -487,7 +559,7 @@ function DepthLadder({
       </div>
 
       {/* Midpoint separator */}
-      <div className="flex items-center gap-2 pl-7 pr-2 py-[3px] bg-secondary/50 border-y border-border">
+      <div className="flex items-center gap-2 pl-7 pr-4 py-[3px] bg-secondary/50 border-y border-border">
         <span className="text-xs text-muted-foreground font-medium">mid</span>
         <span className="font-mono text-xs font-semibold">{fmtCents(mid)}</span>
         {queueAheadUsdc > 0 && (
@@ -509,7 +581,7 @@ function DepthLadder({
       </div>
 
       {/* Legend */}
-      <div className="flex items-center gap-2 pl-7 pr-2 py-1 bg-secondary/30 text-xs text-muted-foreground border-t border-border">
+      <div className="flex items-center gap-2 pl-7 pr-4 py-1 bg-secondary/30 text-xs text-muted-foreground border-t border-border">
         <span className="flex items-center gap-1 shrink-0">
           <span className="w-[7px] h-[7px] rounded-full bg-emerald-400 inline-block" />
           <span className="hidden sm:inline">our </span>bid

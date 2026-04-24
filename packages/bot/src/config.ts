@@ -24,6 +24,11 @@ export const config: Config = {
     periodicRepost: {
       intervalMs: 30_000,
     },
+
+    // Two-sided quoting: fraction of per-market capital allocated to the NO
+    // BUY (ask-side of the merged book). 0.5 = symmetric 50/50 split between
+    // YES BUY and NO BUY. Tune only if one side is systematically thinner.
+    askSideCapitalRatio: 0.5,
   },
 
   // ─── Unwind engine ───────────────────────────────────────────────
@@ -46,8 +51,8 @@ export const config: Config = {
 
   // ─── Order Sizing ────────────────────────────────────────────────
   orderSizing: {
-    totalCapital: 25000,
-    bypassMinOrderSizeCheck: false,
+    totalCapital: 20,
+    bypassMinOrderSizeCheck: true,
     // Allow up to 25% size drift before cancelling + replacing an order.
     // Absorbs allocatedCapital oscillations (active-set ±1 market ≈ 7% swing).
     orderSizingTolerancePct: 0.15,
@@ -58,7 +63,7 @@ export const config: Config = {
     pollIntervalMs: 15 * 60 * 1_000, // 15 min — full refresh
     fastScanIntervalMs: 2 * 60 * 1_000,     // 2 min — book-only re-evaluate of active set
     minRatePerDay: 50,              // skip micro-reward markets
-    maxActiveMarkets: 1,
+    maxActiveMarkets: 2,
 
     // Category filter: one API call is made per slug (results are rate-sorted
     // per slug — combining them in a single request breaks the sort order).

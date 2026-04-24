@@ -19,6 +19,7 @@ import {
   computeShieldThreshold,
   lookupFromMap,
   shieldedBidPrice,
+  mirrorBookMap,
 } from "../pure/depth-shield";
 import {
   computePeriodicOffsetSec,
@@ -37,7 +38,16 @@ import {
  */
 
 type DesiredOrder = Readonly<{
+  /**
+   * Token we are placing the order against. For two-sided quoting we emit
+   * a BUY on the YES token AND a BUY on the NO token per market. The NO
+   * BUY lands on the merged matching engine as an ask at (1 − no_price) —
+   * exactly the "ask side" of the reward formula's Q_two calculation.
+   */
+  tokenId: string;
+  /** Always BUY — we never place SELL/short orders from the LP strategy. */
   side: "BUY";
+  /** Price in the token's own price space (YES price for YES BUY, NO price for NO BUY). */
   price: number;
   size: number;
   layer: number;
@@ -173,87 +183,164 @@ export function createOrderManagerEngine({
     const bidVol12h = marketCfg?.bidVol12h ?? 0;
     const shield = computeShieldThreshold(bidVol12h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
 
-    // Build a depth lookup that excludes our OWN resting BUY orders.
+    // ── Two-sided quoting ─────────────────────────────────────────────
     //
-    // The shield walk counts USDC queued AHEAD of our placement in FIFO order.
-    // At placement time every token at bestBid is from other LPs (ours doesn't
-    // exist yet), so including them all is correct.  On subsequent ticks our
-    // order is now IN the book at that price — but it can't protect itself.
-    // Counting it inflates the apparent depth: e.g. our $1,000 order + $700 of
-    // others = $1,700 ≥ $1,624 shield → "satisfied" even though only $700 of
-    // real protection remains.  Stripping our own size gives the correct view:
-    // $700 < $1,624 → unsatisfied → cancel before we're exposed.
-    const ourRestingBuyTokensByPrice = new Map<number, number>();
+    // We place two BUY orders per market:
+    //   • BUY on YES at YES best bid (contributes to Q_one)
+    //   • BUY on NO  at NO  best bid (contributes to Q_two; appears on the
+    //     merged matching engine as an ASK at 1 − no_price)
+    //
+    // Polymarket's LP reward formula penalises one-sided liquidity by a
+    // factor of 3 (Q_min = max(min(Q1,Q2), max(Q1,Q2)/3)); running both
+    // sides lifts us out of the /3 regime. The pure-function pipeline for
+    // the NO BUY is identical to the YES BUY — we just feed it the mirrored
+    // book (YES asks re-expressed as NO bids via p → 1−p), which gives the
+    // same bid-side semantics in NO price space.
+    //
+    // Capital is split 50/50 by default across the two sides. The total
+    // allocated notional per market matches single-sided behaviour.
+    // Clamp the ratio to [0, 1] and default to 0.5 on missing/NaN — the
+    // knob is load-bearing, a bad value would push capital into NaN sizes.
+    const rawRatio = config.lp.askSideCapitalRatio;
+    const askSideCapitalRatio =
+      typeof rawRatio === "number" && isFinite(rawRatio)
+        ? Math.min(1, Math.max(0, rawRatio))
+        : 0.5;
+    const capitalYes = capital * (1 - askSideCapitalRatio);
+    const capitalNo = capital * askSideCapitalRatio;
+
+    // ── Per-tokenId own-order strip ─────────────────────────────────────
+    //
+    // The shield walk counts USDC queued AHEAD of our placement in FIFO
+    // order — we must exclude our OWN orders on that side (see below for
+    // the single-sided rationale). With two-sided, we key the strip by
+    // tokenId so the YES-side shield excludes only our YES BUYs and the
+    // NO-side shield excludes only our NO BUYs.
+    const ourYesBuyTokensByPrice = new Map<number, number>();
+    const ourNoBuyTokensByPrice = new Map<number, number>();
+    const yesTokenId = marketCfg?.yesTokenId;
+    const noTokenId = marketCfg?.noTokenId;
     for (const o of Object.values(market?.activeOrders ?? {})) {
       if (o.side !== "BUY") continue;
       const snapped = snapPrice(o.price, tickSize);
-      ourRestingBuyTokensByPrice.set(snapped, (ourRestingBuyTokensByPrice.get(snapped) ?? 0) + o.size);
+      if (o.tokenId === yesTokenId) {
+        ourYesBuyTokensByPrice.set(snapped, (ourYesBuyTokensByPrice.get(snapped) ?? 0) + o.size);
+      } else if (o.tokenId === noTokenId) {
+        ourNoBuyTokensByPrice.set(snapped, (ourNoBuyTokensByPrice.get(snapped) ?? 0) + o.size);
+      }
     }
 
-    const rawBidLookup = book ? lookupFromMap(book.bids, tickSize) : undefined;
-    const bidLookup: typeof rawBidLookup = rawBidLookup
-      ? (price: number) => {
-          const raw = rawBidLookup(price);
-          const ours = ourRestingBuyTokensByPrice.get(snapPrice(price, tickSize)) ?? 0;
-          return Math.max(0, raw - ours);
-        }
-      : undefined;
+    // ── YES BUY (same logic as single-sided, now parameterised) ─────────
+    const rawYesBidLookup = lookupFromMap(book.bids, tickSize);
+    const yesBidLookup = (price: number): number => {
+      const raw = rawYesBidLookup(price);
+      const ours = ourYesBuyTokensByPrice.get(snapPrice(price, tickSize)) ?? 0;
+      return Math.max(0, raw - ours);
+    };
+    const yesBidPrice = shieldedBidPrice(
+      spread.bidPrice, liveBestBid, liveBestAsk, tickSize, rewardsMaxSpread, shield, yesBidLookup,
+    );
 
-    const bidPrice = bidLookup
-      ? shieldedBidPrice(spread.bidPrice, liveBestBid, liveBestAsk, tickSize, rewardsMaxSpread, shield, bidLookup)
-      : spread.bidPrice;
+    // ── NO BUY (mirrored book, same bid-side logic) ─────────────────────
+    //
+    // Mirror the live merged YES book into NO prices, then run the exact
+    // same bid-side shield logic on the mirrored book. In NO space:
+    //   • NO best bid = 1 − YES best ask
+    //   • NO best ask = 1 − YES best bid
+    //   • NO bids     = YES asks mirrored through p → 1−p
+    //
+    // The spread engine already computed `spread.askPrice` = YES best ask;
+    // the NO BUY target is `1 − askPrice` (snapped).
+    const noBook = mirrorBookMap({ bids: book.bids, asks: book.asks }, tickSize);
+    const noBestBid = snapPrice(1 - liveBestAsk, tickSize);
+    const noBestAsk = snapPrice(1 - liveBestBid, tickSize);
+    const noBidTarget = snapPrice(1 - spread.askPrice, tickSize);
+    const rawNoBidLookup = lookupFromMap(noBook.bids, tickSize);
+    const noBidLookup = (price: number): number => {
+      const raw = rawNoBidLookup(price);
+      const ours = ourNoBuyTokensByPrice.get(snapPrice(price, tickSize)) ?? 0;
+      return Math.max(0, raw - ours);
+    };
+    const noBidPrice = shieldedBidPrice(
+      noBidTarget, noBestBid, noBestAsk, tickSize, rewardsMaxSpread, shield, noBidLookup,
+    );
 
-    if (bidPrice === null) {
-      // Classify the failure: zone_too_narrow (spread wider than reward zone,
-      // so there are 0 ticks of room below bestBid) vs shield_unsatisfied
-      // (zone has room but in-zone depth is insufficient).
+    // ── Classify shield/zone failures for diagnostics ───────────────────
+    const classify = (
+      side: "yes" | "no",
+      placement: number | null,
+      bBid: number,
+      bAsk: number,
+    ): void => {
+      if (placement !== null) return;
       const inv = Math.round(1 / tickSize);
-      const spreadTicks = Math.round((liveBestAsk - liveBestBid) * inv);
+      const spreadTicks = Math.round((bAsk - bBid) * inv);
       const maxSpreadTicks = Math.floor(rewardsMaxSpread * inv);
       const slackTicks = Math.max(0, Math.floor((2 * maxSpreadTicks - spreadTicks) / 2));
       const reason = slackTicks === 0 ? "zone_too_narrow" : "shield_unsatisfied";
-
       log.warn(
         {
           marketId: spread.marketId,
+          side,
           reason,
-          liveBestBid,
-          liveBestAsk,
+          bestBid: bBid,
+          bestAsk: bAsk,
           slackTicks,
           depthShield: Math.round(shield),
           bidVol12h: Math.round(bidVol12h),
           rewardsMaxSpread,
         },
-        "BUY placement suppressed — no valid shield-safe price in reward zone",
+        `${side.toUpperCase()} BUY placement suppressed — no valid shield-safe price in reward zone`,
+      );
+    };
+    classify("yes", yesBidPrice, liveBestBid, liveBestAsk);
+    classify("no", noBidPrice, noBestBid, noBestAsk);
+
+    // ── Self-cross guard ────────────────────────────────────────────────
+    //
+    // Our YES BUY at X and our NO BUY at Y both live on the same merged
+    // matching engine. The NO BUY appears there as an ASK at (1 − Y). If
+    // X >= 1 − Y (equivalently X + Y >= 1), our own two orders would
+    // match against each other — paying the spread to ourselves plus
+    // two maker fees. Normally yes_bid + no_bid = 1 − spread < 1, so this
+    // only fires when stale book data or a shield walk pushes prices
+    // inside the spread. When it does, drop the NO side for this tick
+    // and let the next book update re-evaluate.
+    const crosses =
+      yesBidPrice !== null &&
+      noBidPrice !== null &&
+      yesBidPrice + noBidPrice >= 1 - tickSize / 2;
+    if (crosses) {
+      log.warn(
+        { marketId: spread.marketId, yesBidPrice, noBidPrice, sum: (yesBidPrice ?? 0) + (noBidPrice ?? 0) },
+        "Self-cross guard: YES bid + NO bid ≥ 1 − tick; dropping NO side this tick",
       );
     }
 
-    // BUY-only LP: we never place SELL orders. Any YES tokens acquired from a
-    // fill are dumped immediately via FAK (fill-handler-engine) and the market
-    // is FILL_TRIPPED, so there's no SELL quoting path and no inventory unwind.
-    //
-    // Skip the BUY when:
-    //   (a) depth shield can't be satisfied (null return), OR
-    //   (b) the computed bid price is at or above the current best ask.
-    //
-    // Guard (b) prevents crossing the spread as a taker. Polymarket has no
-    // PostOnly order type, so if our bid >= bestAsk the exchange will match
-    // us immediately as a taker rather than resting as a maker. This can
-    // happen when the book state is stale (e.g. a large trade widens the
-    // spread just before our order arrives). Skipping the tick is safe —
-    // the next spread-calculated event will use the refreshed book.
-    if (bidPrice !== null) {
-      if (liveBestAsk > 0 && bidPrice >= liveBestAsk) {
+    // ── Emit desired orders ─────────────────────────────────────────────
+    const pushOrder = (
+      sideLabel: "yes" | "no",
+      tokenId: string | undefined,
+      price: number | null,
+      bestAskForCross: number,
+      sideCapital: number,
+    ): void => {
+      if (price === null || tokenId === undefined) return;
+      if (bestAskForCross > 0 && price >= bestAskForCross) {
         log.warn(
-          { marketId: spread.marketId, bidPrice, liveBestAsk },
-          "BUY skipped — bid price at or above live best ask; would cross spread as taker",
+          { marketId: spread.marketId, side: sideLabel, price, bestAskForCross },
+          `${sideLabel.toUpperCase()} BUY skipped — price at or above best ask; would cross spread as taker`,
         );
-      } else {
-        const buySize = Math.floor(capital / bidPrice);
-        if (buySize >= minOrderSize || (bypassMinOrderSizeCheck && buySize > 0)) {
-          desired.push({ side: "BUY", price: bidPrice, size: buySize, layer: 0 });
-        }
+        return;
       }
+      const size = Math.floor(sideCapital / price);
+      if (size < minOrderSize && !(bypassMinOrderSizeCheck && size > 0)) return;
+      desired.push({ tokenId, side: "BUY", price, size, layer: 0 });
+    };
+
+    pushOrder("yes", yesTokenId, yesBidPrice, liveBestAsk, capitalYes);
+    if (!crosses) {
+      pushOrder("no", noTokenId, noBidPrice, noBestAsk, capitalNo);
     }
 
     return desired;
@@ -271,15 +358,17 @@ export function createOrderManagerEngine({
       return;
     }
 
-    // Cache the tokenId before any async work. Belt-and-suspenders fallback for
-    // cancelAllLpForMarket in edge cases where marketConfig may not be accessible
-    // while we are awaiting signatures or the HTTP post below.
+    // Cache the tokenId set before any async work. Belt-and-suspenders
+    // fallback for cancelAllLpForMarket in edge cases where marketConfig may
+    // not be accessible while we are awaiting signatures or the HTTP post
+    // below. Under two-sided quoting each market has at most two active
+    // tokenIds (yes + no) — track them as a set.
     marketTokenIds.set(marketId, entry.yesTokenId);
 
     const signedOrders = await Promise.all(
       orders.map((order) =>
         chainAdapter.signOrder({
-          tokenId: entry.yesTokenId,
+          tokenId: order.tokenId,
           side: order.side,
           price: order.price,
           size: order.size,
@@ -303,7 +392,7 @@ export function createOrderManagerEngine({
       const signed = signedOrders[i];
       if (signed === undefined) throw new Error(`Missing signed order at index ${i.toString()}`);
       return {
-        tokenId: entry.yesTokenId,
+        tokenId: order.tokenId,
         side: order.side,
         price: order.price,
         size: order.size,
@@ -389,7 +478,7 @@ export function createOrderManagerEngine({
         bus.emit("order:placed", {
           orderId: response.orderId,
           marketId,
-          tokenId: entry.yesTokenId,
+          tokenId: order.tokenId,
           side: order.side,
           price: order.price,
           size: order.size,
@@ -427,12 +516,14 @@ export function createOrderManagerEngine({
    */
   function restingOrdersMatch(
     desired: ReadonlyArray<DesiredOrder>,
-    resting: ReadonlyArray<{ side: string; price: number; size: number }>,
+    resting: ReadonlyArray<{ tokenId: string; side: string; price: number; size: number }>,
     tickSize: number,
     sizeTolerance: number,
   ): boolean {
     if (desired.length !== resting.length) return false;
-    // For our 1–2 order set, O(n²) is fine
+    // For our 1–2 order set, O(n²) is fine. Matching key: (tokenId, side, price)
+    // — under two-sided quoting a single market may have two BUYs at
+    // different tokenIds, so the token must participate in the match.
     const matched = new Set<number>();
     for (const d of desired) {
       const dSnap = snapPrice(d.price, tickSize);
@@ -440,6 +531,7 @@ export function createOrderManagerEngine({
       for (let i = 0; i < resting.length; i++) {
         if (matched.has(i)) continue;
         const r = resting[i]!;
+        if (r.tokenId !== d.tokenId) continue;
         if (r.side !== d.side || snapPrice(r.price, tickSize) !== dSnap) continue;
         const sizeOk = sizeTolerance > 0
           ? d.size === 0
@@ -510,19 +602,27 @@ export function createOrderManagerEngine({
       //     resting order is at a different price ⇒ the spread (best bid/ask)
       //     moved.
       //   • stale        → only size differs (e.g. capital rebalance).
-      const reasonFor = (o: { side: string; price: number; size: number }):
+      const reasonFor = (o: { tokenId: string; side: string; price: number; size: number }):
         "depth_change" | "drift" | "stale" => {
-        const d = desired.find((x) => x.side === o.side);
+        // Match by (tokenId, side) — under two-sided quoting the market can
+        // have two BUYs at different tokenIds, and we must compare each
+        // resting order to its corresponding desired one.
+        const d = desired.find((x) => x.tokenId === o.tokenId && x.side === o.side);
         if (d === undefined) {
-          // No desired order on this side — shield unsatisfied (BUY-only model,
-          // so only our BUY can go missing here).
+          // No desired order for this (tokenId, side) pair — shield
+          // unsatisfied or cross guard triggered. Either way the liquidity
+          // at our placement tick changed.
           return "depth_change";
         }
         const dSnap = snapPrice(d.price, tickSize);
         const rSnap = snapPrice(o.price, tickSize);
         if (dSnap !== rSnap) {
           // Price changed — was it the spread target (bid) or the shield walk?
-          const targetSnap = snapPrice(spread.bidPrice, tickSize);
+          // Spread target is tokenId-specific: bidPrice for YES, (1−askPrice)
+          // for NO (which is the NO best bid in NO price space).
+          const targetSnap = o.tokenId === entry.yesTokenId
+            ? snapPrice(spread.bidPrice, tickSize)
+            : snapPrice(1 - spread.askPrice, tickSize);
           return dSnap === targetSnap ? "drift" : "depth_change";
         }
         return "stale"; // size-only change
