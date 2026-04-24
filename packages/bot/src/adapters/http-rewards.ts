@@ -70,145 +70,23 @@ const TRADES_PAGE_SIZE = 1000;
  */
 const TRADES_OFFSET_CAP = 4_000;
 
-/**
- * Retry policy for the data-api `/trades` endpoint.
- *
- * Polymarket's data-api is Cloudflare-fronted and enforces a 200-req / 10-s
- * budget specifically on `/trades`. During a full scan we fire ~200+ of
- * these requests in quick succession and regularly trip the limit, causing
- * markets to be dropped from the candidate set as "incomplete_volume_data".
- *
- * These failures are transient — waiting a second and retrying almost
- * always succeeds. The retry uses truncated exponential backoff with FULL
- * jitter (AWS recommendation): each retry picks a uniform random delay in
- * `[0, min(base × 2^attempt, cap)]`. Full jitter — not ±20% — is critical
- * because during a 196-market scan all retries trip the window at roughly
- * the same moment; narrow jitter keeps them synchronised and the window
- * never drains. Uniform sampling across the whole backoff band spreads
- * retries out enough that some of them land in a cooler part of the next
- * rate-limit window. A `Retry-After` header (sent by Cloudflare on 429)
- * takes precedence over the computed backoff.
- *
- * Budget sizing: 6 attempts × up to 10s per backoff step means a single
- * failing market can span up to ~25s of retry, well past any single 10-s
- * Cloudflare window. 4 attempts / 3.5 s span was empirically not enough
- * in production — the window stayed hot through all the retries.
- *
- * Retriable conditions:
- *   • 429 Too Many Requests
- *   • 5xx server errors (502/503/504 from Cloudflare or origin)
- *   • Network/fetch exceptions (DNS blip, socket reset, etc.)
- *
- * Non-retriable (fail fast, surfaces immediately to caller):
- *   • 4xx other than 429 (malformed request won't improve)
- *   • 200 with non-array body (API bug or auth redirect — not transient)
- */
-const TRADES_RETRY_MAX_ATTEMPTS = 6; // 1 initial + 5 retries
-const TRADES_RETRY_BASE_MS = 500;
-const TRADES_RETRY_CAP_MS = 10_000;
-
-/**
- * Outcome of a single `/trades` page fetch after all retries are exhausted
- * (or on the first non-retriable failure). The pagination loop in
- * `fetchTrades12h` narrows on `kind` to decide whether to continue, emit a
- * final warn log, and propagate the `complete: false` signal upstream.
- */
-type FetchTradesPageOutcome =
-  | { kind: "ok"; rows: ReadonlyArray<Record<string, unknown>> }
-  | { kind: "http_error"; status: number; statusText: string }
-  | { kind: "threw"; error: unknown }
-  | { kind: "non_array"; bodyType: string };
-
-/**
- * Execute a single `/trades` request with exponential-backoff retry on
- * transient failures. See the retry-policy doc-block on the constants
- * above for the classification of retriable vs terminal outcomes.
- *
- * Intermediate retries log at info level with the attempt number and the
- * backoff delay so operators can diagnose sustained rate-limit pressure
- * without waiting for the terminal warn from the caller.
- */
-async function fetchTradesPageWithRetry(
-  fetchImpl: typeof fetch,
-  url: string,
-  log: LogAdapter | undefined,
-  ctx: { conditionId: string; offset: number },
-  maxAttempts: number = TRADES_RETRY_MAX_ATTEMPTS,
-  baseDelayMs: number = TRADES_RETRY_BASE_MS,
-): Promise<FetchTradesPageOutcome> {
-  let lastOutcome: FetchTradesPageOutcome = {
-    kind: "threw",
-    error: new Error("no attempts made"),
-  };
-
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    let retryAfterMs: number | undefined;
-
-    try {
-      const res = await fetchImpl(url);
-      if (res.ok) {
-        const body: unknown = await res.json();
-        if (!Array.isArray(body)) {
-          // Non-array is a schema / auth redirect — not transient, don't retry.
-          return { kind: "non_array", bodyType: typeof body };
-        }
-        return { kind: "ok", rows: body as ReadonlyArray<Record<string, unknown>> };
-      }
-
-      lastOutcome = {
-        kind: "http_error",
-        status: res.status,
-        statusText: res.statusText,
-      };
-
-      const retriable = res.status === 429 || (res.status >= 500 && res.status < 600);
-      if (!retriable) return lastOutcome;
-
-      // Cloudflare sends Retry-After on 429. Honour it when present, clamped
-      // to the cap so a mis-configured upstream can't stall us for minutes.
-      // Zero is a valid value ("retry immediately"), so we accept >= 0.
-      const retryAfter = res.headers.get("retry-after");
-      if (retryAfter !== null) {
-        const asInt = parseInt(retryAfter, 10);
-        if (isFinite(asInt) && asInt >= 0) {
-          retryAfterMs = Math.min(asInt * 1_000, TRADES_RETRY_CAP_MS);
-        }
-      }
-    } catch (err) {
-      lastOutcome = { kind: "threw", error: err };
-    }
-
-    // Last attempt — no delay, return whatever the last failure was.
-    if (attempt === maxAttempts - 1) break;
-
-    // Truncated-exponential backoff with FULL jitter: delay is uniform in
-    // [0, exp_base]. With 196 markets retrying in lockstep, full jitter
-    // decorrelates far better than narrow (±20%) jitter — we want some
-    // retries to land early in the next rate-limit window and others to
-    // land late, so the endpoint can drain. If Retry-After is present on
-    // a 429, it overrides the computed base exactly (server knows best).
-    const expBase = Math.min(baseDelayMs * 2 ** attempt, TRADES_RETRY_CAP_MS);
-    const base = retryAfterMs ?? expBase;
-    const jittered = retryAfterMs !== undefined ? base : Math.random() * base;
-    const delayMs = Math.round(jittered);
-
-    log?.info(
-      {
-        conditionId: ctx.conditionId,
-        offset: ctx.offset,
-        attempt: attempt + 1,
-        nextDelayMs: delayMs,
-        outcome: lastOutcome.kind,
-        status: lastOutcome.kind === "http_error" ? lastOutcome.status : undefined,
-      },
-      "fetchTrades12h: retrying after transient failure",
-    );
-
-    await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
-  }
-
-  return lastOutcome;
-}
+// Historical note on retries:
+//
+// Earlier versions of this file implemented truncated-exponential backoff
+// with full jitter on /trades to survive Cloudflare's 200-req / 10s cap.
+// That machinery was necessary when the scanner fired ~200 trade fetches
+// per scan in a tight burst. It was removed once two changes cut trade
+// volume below the rate-limit threshold:
+//
+//   1. CLOB_BATCH_SIZE was lowered to 5, serialising the fan-out.
+//   2. preFilter was hoisted in front of fetchTrades12h so markets
+//      destined for hard rejection (midpoint_out_of_range, zone_too_narrow,
+//      starts_too_soon, no_event_schedule) no longer consume a /trades
+//      request.
+//
+// If 429s reappear in production, add retries back with the same shape
+// (full jitter, honour Retry-After) — do NOT swap in narrow ±20% jitter,
+// which keeps parallel retries synchronised and fails to drain the window.
 
 // ─── fetchTrades12h (module-level for testability) ──────────────────
 //
@@ -229,17 +107,6 @@ export type FetchTrades12hOptions = {
    * `data-api.polymarket.com/trades` is refusing us in production.
    */
   log?: LogAdapter;
-  /**
-   * Maximum retry attempts per page (1 = no retry). Test-only — defaults
-   * to {@link TRADES_RETRY_MAX_ATTEMPTS}. Set to 1 in tests that exercise
-   * the failure-mode return semantics to avoid real backoff delays.
-   */
-  retryMaxAttempts?: number;
-  /**
-   * Base backoff delay in ms for the first retry. Test-only — defaults to
-   * {@link TRADES_RETRY_BASE_MS}. Set to 0 in tests to skip real waits.
-   */
-  retryBaseDelayMs?: number;
 };
 
 /**
@@ -282,8 +149,6 @@ export async function fetchTrades12h(
     fetchImpl = fetch,
     nowSec = Date.now() / 1000,
     log,
-    retryMaxAttempts = TRADES_RETRY_MAX_ATTEMPTS,
-    retryBaseDelayMs = TRADES_RETRY_BASE_MS,
   }: FetchTrades12hOptions = {},
 ): Promise<Trades12hResult | undefined> {
   const cutoffSec = nowSec - FILL_RISK_WINDOW_SEC;
@@ -297,66 +162,62 @@ export async function fetchTrades12h(
       `&limit=${TRADES_PAGE_SIZE.toString()}` +
       `&offset=${offset.toString()}`;
 
-    // Fetch this page with retry-on-transient (429/5xx/network errors).
-    // `outcome` is a discriminated union over the four terminal states —
-    // see FetchTradesPageOutcome for the classification.
-    const outcome = await fetchTradesPageWithRetry(
-      fetchImpl,
-      url,
-      log,
-      { conditionId, offset },
-      retryMaxAttempts,
-      retryBaseDelayMs,
-    );
-
-    if (outcome.kind === "http_error") {
+    // Single-attempt fetch. If /trades starts rate-limiting again (see
+    // the historical note on retries above the pagination helper), add the
+    // retry back here rather than inlining any ad-hoc retry logic.
+    let rows: ReadonlyArray<Record<string, unknown>>;
+    try {
+      const res = await fetchImpl(url);
+      if (!res.ok) {
+        log?.warn(
+          {
+            conditionId,
+            offset,
+            status: res.status,
+            statusText: res.statusText,
+            stage: offset === 0 ? "first_page" : "later_page",
+          },
+          "fetchTrades12h: non-OK response from data-api",
+        );
+        if (offset === 0) return undefined;
+        // Subsequent-page failure — we cannot verify coverage so treat as
+        // incomplete rather than silently trusting a partial window.
+        return { trades: collected, complete: false };
+      }
+      const body: unknown = await res.json();
+      if (!Array.isArray(body)) {
+        log?.warn(
+          {
+            conditionId,
+            offset,
+            bodyType: typeof body,
+            stage: offset === 0 ? "first_page" : "later_page",
+          },
+          "fetchTrades12h: response body was not a JSON array",
+        );
+        if (offset === 0) return undefined;
+        return { trades: collected, complete: false };
+      }
+      rows = body as ReadonlyArray<Record<string, unknown>>;
+    } catch (err) {
       log?.warn(
         {
           conditionId,
           offset,
-          status: outcome.status,
-          statusText: outcome.statusText,
+          errorClass: err instanceof Error ? err.constructor.name : typeof err,
+          errorMessage: err instanceof Error ? err.message : String(err),
           stage: offset === 0 ? "first_page" : "later_page",
         },
-        "fetchTrades12h: non-OK response from data-api (retries exhausted)",
-      );
-      if (offset === 0) return undefined;
-      // Subsequent-page failure — we cannot verify coverage so treat as
-      // incomplete rather than silently trusting a partial window.
-      return { trades: collected, complete: false };
-    }
-    if (outcome.kind === "threw") {
-      log?.warn(
-        {
-          conditionId,
-          offset,
-          errorClass: outcome.error instanceof Error ? outcome.error.constructor.name : typeof outcome.error,
-          errorMessage: outcome.error instanceof Error ? outcome.error.message : String(outcome.error),
-          stage: offset === 0 ? "first_page" : "later_page",
-        },
-        "fetchTrades12h: fetch threw (retries exhausted)",
-      );
-      if (offset === 0) return undefined;
-      return { trades: collected, complete: false };
-    }
-    if (outcome.kind === "non_array") {
-      log?.warn(
-        {
-          conditionId,
-          offset,
-          bodyType: outcome.bodyType,
-          stage: offset === 0 ? "first_page" : "later_page",
-        },
-        "fetchTrades12h: response body was not a JSON array",
+        "fetchTrades12h: fetch threw",
       );
       if (offset === 0) return undefined;
       return { trades: collected, complete: false };
     }
 
-    const json: unknown = outcome.rows;
+    const json: ReadonlyArray<Record<string, unknown>> = rows;
 
     let oldestInBatch = Infinity;
-    for (const raw of json as ReadonlyArray<Record<string, unknown>>) {
+    for (const raw of json) {
       const asset = raw["asset"];
       const sideRaw = raw["side"];
       const sizeRaw = raw["size"];
@@ -379,7 +240,7 @@ export async function fetchTrades12h(
       collected.push({ asset, side: sideRaw, size, price, timestampSec });
     }
 
-    const batchLen = (json as unknown[]).length;
+    const batchLen = json.length;
     // Walked past the 12h cutoff — every older page would also be outside,
     // so we have the full window covered.
     if (oldestInBatch < cutoffSec) {
