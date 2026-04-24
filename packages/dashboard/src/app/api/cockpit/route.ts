@@ -715,13 +715,21 @@ export async function GET(): Promise<Response> {
       // ── Unwind-specific queries ───────────────────────────────
       // Net open position per tokenId, rebuilt from events
       // (bot state is in-memory only).
+      //
+      // Note on timestamp types: postgres.js decodes plain timestamptz
+      // columns into Date, but aggregate expressions like MIN(timestamp)
+      // have historically been returned as strings in production. Typing
+      // as `Date | string` here forces every callsite through the
+      // normaliser (toIsoString below) rather than calling `.toISOString()`
+      // unguarded — a real bug we hit when the first position_opened row
+      // landed and crashed the whole /api/cockpit response with 500.
       db.execute<{
         token_id: string;
         market_id: string;
         total_opened: string;
         weighted_notional: string;
-        first_filled_at: Date;
-        last_filled_at: Date;
+        first_filled_at: Date | string;
+        last_filled_at: Date | string;
       }>(sql`
         SELECT token_id,
                market_id,
@@ -1039,6 +1047,21 @@ export async function GET(): Promise<Response> {
       string,
       { size: number; avgFillPrice: number; firstFilledAt: string }
     >();
+    // `first_filled_at` comes from a `MIN(timestamp)` SQL aggregate.
+    // postgres.js decodes plain timestamptz columns into `Date`, but
+    // aggregate results (and values passed through older drivers) have
+    // been observed as plain strings in production — the crash
+    // `a.first_filled_at.toISOString is not a function` fires on the
+    // first position_opened row in an otherwise-healthy DB, taking the
+    // whole /api/cockpit response down to 500. Normalise defensively.
+    const toIsoString = (v: unknown): string => {
+      if (v instanceof Date) return v.toISOString();
+      if (typeof v === "string") {
+        const d = new Date(v);
+        return isNaN(d.getTime()) ? v : d.toISOString();
+      }
+      return String(v);
+    };
     for (const r of openedAggRows) {
       const totalOpened = Number(r.total_opened);
       const totalDumped = dumpedByToken.get(r.token_id) ?? 0;
@@ -1049,12 +1072,12 @@ export async function GET(): Promise<Response> {
       openPositionByToken.set(r.token_id, {
         size,
         avgFillPrice,
-        firstFilledAt: r.first_filled_at.toISOString(),
+        firstFilledAt: toIsoString(r.first_filled_at),
       });
     }
 
     const postedAtByOrderId = new Map<string, string>(
-      passivePostedAtRows.map((r) => [r.order_id, r.timestamp.toISOString()]),
+      passivePostedAtRows.map((r) => [r.order_id, toIsoString(r.timestamp)]),
     );
 
     const recentDumpsByMarket = new Map<

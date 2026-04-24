@@ -106,6 +106,62 @@ export function createUnwindEngine({
   /** Reverse index: orderId → tokenId, for the order:cancelled listener. */
   const orderIdToToken = new Map<string, TokenId>();
 
+  /**
+   * Consecutive Phase-1 sign-or-post failures per token. Reset to 0 on a
+   * successful post. When the count crosses ALERT_AFTER_FAILURES, a
+   * telegram notification is sent (exactly once per breach — we store
+   * the "already alerted" state under a second map keyed by tokenId).
+   *
+   * Previously Phase 1 post failures were swallowed silently with the
+   * reasoning that retries would recover. They do, for transient
+   * failures — but a persistent error (nonce desync, auth token
+   * expired, signing exception) is invisible end-to-end: the position
+   * sits, the passive SELL is never re-posted, no alert fires, and the
+   * market waits until the 90-minute Phase-2 timeout. This counter
+   * turns that into an operator alert within ~15 seconds (3 ticks).
+   */
+  const phase1FailureCount = new Map<TokenId, number>();
+  const phase1AlertSent = new Set<TokenId>();
+  const ALERT_AFTER_FAILURES = 3;
+
+  function recordPhase1Success(tokenId: TokenId): void {
+    phase1FailureCount.delete(tokenId);
+    phase1AlertSent.delete(tokenId);
+  }
+
+  function recordPhase1Failure(
+    tokenId: TokenId,
+    marketId: string,
+    stage: "sign" | "cancel" | "post",
+    size: number,
+    price: number | null,
+    err: unknown,
+  ): void {
+    const msg = err instanceof Error ? err.message : String(err);
+    const stack = err instanceof Error ? err.stack : undefined;
+    const count = (phase1FailureCount.get(tokenId) ?? 0) + 1;
+    phase1FailureCount.set(tokenId, count);
+    log.error(
+      { tokenId, marketId, stage, size, price, consecutiveFailures: count, err: msg, stack },
+      `Unwind Phase 1: ${stage} failed (attempt ${count.toString()})`,
+    );
+    // Fire telegram once per streak — further failures beyond this
+    // threshold stay silent until the counter resets via a success.
+    if (count >= ALERT_AFTER_FAILURES && !phase1AlertSent.has(tokenId)) {
+      phase1AlertSent.add(tokenId);
+      void notifier.notify(
+        `🚨 <b>Unwind stuck</b> — Phase 1 ${stage} has failed ${count.toString()}× in a row\n` +
+          `market: <code>${marketId}</code>\n` +
+          `token: <code>${tokenId}</code>\n` +
+          `size: ${size.toFixed(2)}\n` +
+          (price !== null ? `price: ${price.toFixed(4)}\n` : "") +
+          `error: ${msg}\n` +
+          `The position will sit until the Phase-2 timeout kicks in. ` +
+          `Check logs above this alert for the full stack trace.`,
+      );
+    }
+  }
+
   let timer: NodeJS.Timeout | undefined;
 
   const passiveDisabled = !(passiveUnwindTimeoutMs > 0);
@@ -257,11 +313,12 @@ export function createUnwindEngine({
           await clobAdapter.cancelOrder(existing.orderId);
           cancelledOk = true;
         } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          log.warn(
-            { orderId: existing.orderId, tokenId, err: msg },
-            "Unwind Phase 1: cancel of stale passive ASK failed — proceeding",
-          );
+          // Cancel failure counts against the streak but we still proceed
+          // to sign + post. A 404-equivalent cancel means the order may
+          // already be gone (CLOB/WS race); a real error means the book
+          // still has a stale SELL, which the bot will self-heal once the
+          // next POST succeeds (the exchange rejects duplicate orders).
+          recordPhase1Failure(tokenId, marketId, "cancel", dumpSize, existing.price, err);
         }
         if (cancelledOk) {
           // Emit for the audit trail (event-logger persists to
@@ -289,15 +346,7 @@ export function createUnwindEngine({
           feeRateBps: makerFeeRate,
         });
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        log.error({ tokenId, marketId, err: msg }, "Unwind Phase 1: sign failed");
-        void notifier.notify(
-          `⚠️ <b>Passive unwind failed</b> — signing error\n` +
-            `market: <code>${marketId}</code>\n` +
-            `token: <code>${tokenId}</code>\n` +
-            `size: ${dumpSize.toFixed(2)}\n` +
-            `error: ${msg}`,
-        );
+        recordPhase1Failure(tokenId, marketId, "sign", dumpSize, desiredPrice, err);
         return;
       }
 
@@ -313,15 +362,15 @@ export function createUnwindEngine({
           postOnly: true,
         });
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        log.error({ tokenId, marketId, err: msg }, "Unwind Phase 1: HTTP post failed");
-        // Suppress notifier spam here — Phase 1 post failures are transient
-        // and the next tick will retry. If we keep failing, a FAK escalation
-        // will eventually trip via timeout / panic.
+        recordPhase1Failure(tokenId, marketId, "post", dumpSize, desiredPrice, err);
         return;
       }
 
       const now = new Date();
+      // Successful post — clear the stuck-state counter. If a prior
+      // streak crossed the alert threshold, this also re-arms the
+      // alerter so a future streak will fire a fresh notification.
+      recordPhase1Success(tokenId);
       log.info(
         {
           tokenId,
@@ -621,6 +670,8 @@ export function createUnwindEngine({
       escalated.clear();
       passiveAsks.clear();
       orderIdToToken.clear();
+      phase1FailureCount.clear();
+      phase1AlertSent.clear();
       log.info({}, "Unwind engine stopped");
     },
   };
