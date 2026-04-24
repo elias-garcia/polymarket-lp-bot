@@ -64,7 +64,7 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
       // Note: the pre-event FAK buffer is NOT a separate knob; it's derived
       // from rewardScanner.skipMarketsStartingWithinHours at startup so both
       // the "stop quoting" and "force unwind" gates stay in lockstep.
-      hardSafetyFloorPct: defaults.unwind.hardSafetyFloorPct,
+      maxDumpSlippage: defaults.unwind.maxDumpSlippage,
       fallbackAbsoluteTimeoutMs: defaults.unwind.fallbackAbsoluteTimeoutMs,
     },
 

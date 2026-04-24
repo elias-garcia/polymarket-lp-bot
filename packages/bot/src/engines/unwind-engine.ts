@@ -70,17 +70,20 @@ export type UnwindEngineDeps = {
   /**
    * Stop-loss threshold (0–1). When bestBid drops below avgFillPrice ×
    * (1 − stopLossThreshold), the engine escalates the passive ASK to a
-   * Phase-2 FAK. Only used as the *trigger* — the FAK itself has no
-   * slippage refusal (the hardSafetyFloorPct is the last-resort cap).
+   * Phase-2 FAK. This is the *trigger*; `maxDumpSlippage` governs what
+   * prices the FAK will accept past the trigger.
    *
    * Taker fees are not folded in; maker rebates offset them on net.
    */
   stopLossThreshold: number;
   /**
-   * Hard safety floor for Phase-2 FAK (0–1). Coarse fat-finger protection —
-   * the FAK will never sweep below fillPrice × (1 − hardSafetyFloorPct).
+   * Execution slippage tolerance past the stop-loss trigger (0–1). When a
+   * stop-loss-triggered FAK's bestBid is below fillPrice × (1 − stopLoss −
+   * maxDumpSlippage), the FAK refuses this tick (waits for book recovery).
+   * Forced exits (pre-event timeout, market-removed, fallback) bypass this
+   * and sweep the book at any price.
    */
-  hardSafetyFloorPct: number;
+  maxDumpSlippage: number;
   /**
    * Pre-event FAK buffer (ms). When `now >= eventStart − preEventFakBufferMs`
    * and the position is still open, we escalate to a Phase-2 FAK on the next
@@ -112,7 +115,7 @@ export function createUnwindEngine({
   log,
   intervalMs,
   stopLossThreshold,
-  hardSafetyFloorPct,
+  maxDumpSlippage,
   preEventFakBufferMs,
   fallbackAbsoluteTimeoutMs,
 }: UnwindEngineDeps): Engine {
@@ -358,14 +361,13 @@ export function createUnwindEngine({
     }
 
     // ── Decide Phase 1 vs Phase 2 ───────────────────────────────────
-    const bestBid = bids[0]?.price;
-    // Stop-loss trigger compares raw best bid vs. avgFillPrice × (1 − threshold).
-    // See pure/unwind-price.ts#computePanicTrigger for why taker fees are ignored.
-    const { panic, floor: panicFloor } = computePanicTrigger(
-      bestBid,
-      avgFillPrice,
-      stopLossThreshold,
-    );
+    // Depth-aware stop-loss: walk the bid book for dumpSize tokens and compare
+    // the volume-weighted avg clearing price against the floor. Comparing
+    // bestBid alone is optimistic when the top of the book is thin — a
+    // 100-token bestBid followed by deeper levels at worse prices drags the
+    // real execution avg below bestBid. See pure/unwind-price.ts.
+    const { panic, floor: panicFloor, walkedAvg, allFilled: walkFilled } =
+      computePanicTrigger(bids, dumpSize, avgFillPrice, stopLossThreshold);
     // Decide whether we've entered the pre-event FAK window.
     //
     //   If market has an eventStartTime:
@@ -417,6 +419,8 @@ export function createUnwindEngine({
         panic, timedOut, escalatedByEvent,
         timeoutReason,
         panicFloor,
+        walkedAvg,
+        walkFilled,
       });
       return;
     }
@@ -604,6 +608,10 @@ export function createUnwindEngine({
       timeoutReason: "pre_event" | "fallback" | "disabled" | "none";
       /** Stop-loss floor at trigger time (fillPrice × (1 − threshold)). */
       panicFloor: number;
+      /** Walked avg clearing price for a full-size FAK, if the book had bids. */
+      walkedAvg: number | undefined;
+      /** Whether the walked book could fully absorb the position. */
+      walkFilled: boolean;
     },
   ): Promise<void> {
     const { tokenId, marketId, size, avgFillPrice, negRisk, makerFeeRate, tickSize, minOrderSize } = position;
@@ -641,14 +649,23 @@ export function createUnwindEngine({
       }
 
       // ── Price selection ──────────────────────────────────────────
-      // Stop-loss semantics: we ALWAYS proceed if there is any bid in the
-      // book. The `hardSafetyFloorPct` is coarse fat-finger protection only
-      // — a lone 1¢ stub won't drag the clearing price below 50% of entry.
-      // The stop-loss trigger itself is the panic check above, so by the
-      // time we're here, the caller has already accepted the loss.
-      const decision = selectDumpPrice(bids, avgFillPrice, hardSafetyFloorPct);
+      // The floor depends on why we got here:
+      //   • Stop-loss-triggered (panic only): fillPrice × (1 − stopLoss −
+      //     maxDumpSlippage). Below that, selectDumpPrice refuses and we
+      //     wait for the book to recover (next tick re-evaluates).
+      //   • Forced paths (timedOut / escalatedByEvent): floor = 0. We must
+      //     exit regardless of book quality — the market event is too close
+      //     or the market is gone. Accept any bid.
+      //
+      // When both trigger types fire simultaneously (panic + timedOut), the
+      // forced path wins — timedOut dominates because the event clock is an
+      // external deadline we can't negotiate with.
+      const isForced = triggers.timedOut || triggers.escalatedByEvent;
+      const floor = isForced
+        ? 0
+        : avgFillPrice * (1 - stopLossThreshold - maxDumpSlippage);
+      const decision = selectDumpPrice(bids, floor);
       if (!decision.proceed) {
-        // Only possible with an empty bid book — can't dump into no liquidity.
         log.info(
           {
             tokenId,
@@ -656,10 +673,13 @@ export function createUnwindEngine({
             reason: decision.reason,
             bestPrice: decision.bestPrice,
             avgFillPrice,
+            floor,
             size,
             triggers,
           },
-          "Unwind Phase 2: skipping this tick — bid book empty",
+          decision.reason === "empty_book"
+            ? "Unwind Phase 2: skipping this tick — bid book empty"
+            : "Unwind Phase 2: skipping this tick — bestBid below slippage floor",
         );
         return;
       }
@@ -675,7 +695,8 @@ export function createUnwindEngine({
           dumpPrice,
           bestBid: decision.bestPrice,
           worstBid: decision.worstPrice,
-          hardFloorHit: decision.hardFloorHit,
+          floor,
+          floorClamped: decision.floorClamped,
           avgFillPrice,
           triggers,
         },
@@ -706,11 +727,13 @@ export function createUnwindEngine({
           `token: <code>${tokenId}</code>\n` +
           `size: ${dumpSize.toFixed(2)}\n` +
           `entry: ${avgFillPrice.toFixed(4)} · bestBid: ${decision.bestPrice.toFixed(4)} · dumpPrice: ${dumpPrice.toFixed(4)}\n` +
-          (triggers.panic
-            ? `bestBid: ${decision.bestPrice.toFixed(4)} &lt; floor: ${triggers.panicFloor.toFixed(4)}\n`
+          (triggers.panic && triggers.walkedAvg !== undefined
+            ? `walked avg: ${triggers.walkedAvg.toFixed(4)} &lt; floor: ${triggers.panicFloor.toFixed(4)}` +
+              (triggers.walkFilled ? "" : " (book shallow — partial coverage)") +
+              `\n`
             : "") +
-          (decision.hardFloorHit
-            ? `⚠ hard safety floor binding — book was deeper than expected, clamped\n`
+          (decision.floorClamped
+            ? `⚠ slippage floor binding — book deeper than tolerance, sweep clamped at ${floor.toFixed(4)}\n`
             : "") +
           `expected net: ${expectedNet.toFixed(2)} USDC (cost vs entry: -${costVsEntry.toFixed(2)} / -${(costPct * 100).toFixed(2)}%)`,
       );
@@ -848,7 +871,7 @@ export function createUnwindEngine({
         {
           intervalMs,
           stopLossThreshold,
-          hardSafetyFloorPct,
+          maxDumpSlippage,
           preEventFakBufferMs,
           fallbackAbsoluteTimeoutMs,
           passiveDisabled,

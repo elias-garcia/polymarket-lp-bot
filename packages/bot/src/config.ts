@@ -41,10 +41,11 @@ export const config: Config = {
     // card to display the FAK P&L scenario.
     stopLossThreshold: 0.1,
 
-    // Coarse fat-finger protection: the FAK will never sweep bids below
-    // fillPrice × (1 − hardSafetyFloorPct). The stop-loss threshold is the
-    // real risk control; this is a last-resort cap on pathological books.
-    hardSafetyFloorPct: 0.5,
+    // Execution slippage tolerance past the stop-loss trigger. When a
+    // stop-loss-triggered FAK would clear below fillPrice × (1 − stopLoss −
+    // maxDumpSlippage), the dump refuses this tick and waits. Forced-exit
+    // paths (pre-event, market-removed, fallback) bypass this check.
+    maxDumpSlippage: 0.05,
 
     // Pre-event FAK trigger is derived from rewardScanner.skipMarkets-
     // StartingWithinHours at startup — both the "stop quoting" scanner gate

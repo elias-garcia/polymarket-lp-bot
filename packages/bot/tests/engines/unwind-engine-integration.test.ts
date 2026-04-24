@@ -70,7 +70,7 @@ const MARKET_CONFIG: LpMarketConfig = {
 const CONFIG: Config = {
   tickIntervalMs: 1_000,
   lp: {},
-  unwind: { intervalMs: 100, stopLossThreshold: 0.05, hardSafetyFloorPct: 0.5, preEventFakBufferMs: 90 * 60 * 1_000, fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000 },
+  unwind: { intervalMs: 100, stopLossThreshold: 0.05, maxDumpSlippage: 0.5, preEventFakBufferMs: 90 * 60 * 1_000, fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000 },
 } as unknown as Config;
 
 // ─── Harness ──────────────────────────────────────────────────────────────
@@ -194,7 +194,7 @@ describe("fill → unwind integration", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert the historical behaviour.
       // New passive-first Phase 1 has its own dedicated tests.
       preEventFakBufferMs: 0,
@@ -344,7 +344,7 @@ describe("fill → unwind integration", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert the historical behaviour.
       // New passive-first Phase 1 has its own dedicated tests.
       preEventFakBufferMs: 0,
@@ -450,7 +450,7 @@ describe("fill → unwind integration", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert the historical behaviour.
       // New passive-first Phase 1 has its own dedicated tests.
       preEventFakBufferMs: 0,
@@ -590,7 +590,7 @@ describe("fill → unwind integration", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert the historical behaviour.
       // New passive-first Phase 1 has its own dedicated tests.
       preEventFakBufferMs: 0,
@@ -708,7 +708,7 @@ describe("fill → unwind integration", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.1,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: 0,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
@@ -784,7 +784,7 @@ describe("fill → unwind integration", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert the historical behaviour.
       // New passive-first Phase 1 has its own dedicated tests.
       preEventFakBufferMs: 0,
@@ -918,7 +918,7 @@ describe("fill → unwind integration", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert the historical behaviour.
       // New passive-first Phase 1 has its own dedicated tests.
       preEventFakBufferMs: 0,
@@ -1033,7 +1033,7 @@ describe("fill → unwind integration", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert the historical behaviour.
       // New passive-first Phase 1 has its own dedicated tests.
       preEventFakBufferMs: 0,
@@ -1181,7 +1181,7 @@ describe("passive-first unwind (Phase 1)", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: 90 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
@@ -1239,7 +1239,7 @@ describe("passive-first unwind (Phase 1)", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: 90 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
@@ -1290,7 +1290,7 @@ describe("passive-first unwind (Phase 1)", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: 90 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
@@ -1364,7 +1364,7 @@ describe("passive-first unwind (Phase 1)", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: 90 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
@@ -1460,7 +1460,7 @@ describe("passive-first unwind (Phase 1)", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: 90 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
@@ -1579,7 +1579,7 @@ describe("passive-first unwind (Phase 1)", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: 90 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
@@ -1648,7 +1648,7 @@ describe("passive-first unwind (Phase 1)", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: 90 * 60 * 1_000,
       // Shorten the fallback for this test — MARKET_CONFIG has no eventStart
       // so the fallback branch is what we're exercising. 1h < 2h elapsed.
@@ -1705,7 +1705,7 @@ describe("passive-first unwind (Phase 1)", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: 90 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
@@ -1759,7 +1759,7 @@ describe("passive-first unwind (Phase 1)", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: 90 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
@@ -1824,7 +1824,7 @@ describe("passive-first unwind (Phase 1)", () => {
         log,
         intervalMs: 100,
         stopLossThreshold: 0.05,
-        hardSafetyFloorPct: 0.5,
+        maxDumpSlippage: 0.5,
         // Leave passive timeout high — we MUST prove the escalation comes from
         // the market:removed event, not from timeout.
         preEventFakBufferMs: 90 * 60 * 1_000,
@@ -1899,7 +1899,7 @@ describe("passive-first unwind (Phase 1)", () => {
       log,
       intervalMs: 100,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: 90 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });

@@ -185,7 +185,7 @@ async function main(): Promise<void> {
       log: log.child("unwind"),
       intervalMs: config.unwind.intervalMs,
       stopLossThreshold: config.unwind.stopLossThreshold,
-      hardSafetyFloorPct: config.unwind.hardSafetyFloorPct,
+      maxDumpSlippage: config.unwind.maxDumpSlippage,
       // See src/index.ts — derived from the scanner's skip-quoting window.
       preEventFakBufferMs:
         config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,

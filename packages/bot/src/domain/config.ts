@@ -413,18 +413,25 @@ export type UnwindConfig = {
    */
   stopLossThreshold: number;
   /**
-   * Hard safety floor for Phase-2 FAK dumps, as a fraction of fillPrice
-   * below which the exchange will NOT be swept regardless of best-bid state.
-   * Designed as coarse fat-finger protection, not a strategy knob — the
-   * stop-loss threshold is the real risk control.
+   * Execution slippage tolerance BEYOND the stop-loss trigger, as a fraction
+   * of fillPrice (0–1). When a stop-loss-triggered FAK would clear through
+   * bids below `fillPrice × (1 − stopLossThreshold − maxDumpSlippage)`, the
+   * FAK refuses this tick and waits for the book to recover. Forced-exit
+   * paths (pre-event timeout, market removed, absolute fallback timeout)
+   * skip this check entirely — those MUST exit regardless of book quality.
    *
-   * Example: fillPrice = 0.52, hardSafetyFloorPct = 0.5
-   *   → FAK will never clear bids below 0.26 (50% of entry).
+   * Example: stopLossThreshold = 0.10, maxDumpSlippage = 0.05, fill = 0.39
+   *   → trigger at bestBid < 0.351 (10% down)
+   *   → FAK refuses at bestBid < 0.3315 (15% down)
+   *   → 1.5¢ "slippage band" between trigger and refuse
    *
-   * Without this a buggy book snapshot (e.g. a lone 1¢ stub) could sweep
-   * through to a catastrophic fill. Suggested: 0.5 (50% of entry).
+   * This is the classic bid-vs-expected execution gap. The stop-loss says
+   * "I'm OK locking in a 10% loss"; this says "but not more than 15% total
+   * if the book is a mess — wait instead."
+   *
+   * Suggested: 0.05 (5% slippage window past the trigger).
    */
-  hardSafetyFloorPct: number;
+  maxDumpSlippage: number;
   /**
    * Fallback absolute elapsed timeout (ms) for positions on markets that have
    * no scheduled event time (`eventStartTime === null`). Should be a

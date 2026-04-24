@@ -463,7 +463,7 @@ async function main(): Promise<void> {
       log: log.child("unwind"),
       intervalMs: config.unwind.intervalMs,
       stopLossThreshold: config.unwind.stopLossThreshold,
-      hardSafetyFloorPct: config.unwind.hardSafetyFloorPct,
+      maxDumpSlippage: config.unwind.maxDumpSlippage,
       // Derived from the scanner's skip-quoting window — same volatility-onset
       // definition governs both "stop quoting X hours before event" and "force
       // FAK X hours before event".

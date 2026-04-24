@@ -160,23 +160,122 @@ export function computeExitPnlPcts({
 }
 
 /**
- * Compute the stop-loss panic threshold and decide whether to escalate.
+ * Walk the bid book top-down and compute the volume-weighted average
+ * clearing price for selling `size` tokens into it. Mirrors Polymarket's
+ * FAK matching behaviour: the taker consumes the best bid first, then
+ * the next-best, until the requested size is matched or the book is
+ * exhausted.
  *
- *   floor = avgFillPrice × (1 − stopLossThreshold)
- *   panic = bestBid < floor
+ * Returns:
+ *   • avgPrice      — totalUsdc / matchedSize, or 0 when nothing matched.
+ *   • matchedSize   — tokens the book could actually absorb (≤ size).
+ *   • allFilled     — true when matchedSize == size (book was deep enough).
+ *   • worstPrice    — the deepest bid price we'd touch (last level walked).
+ *
+ * Used by:
+ *   • `computePanicTrigger` — depth-aware stop-loss. Comparing bestBid
+ *     alone is optimistic when the top of the book is thin; the walked
+ *     avg reflects what a full-size FAK would actually clear at.
+ *   • Cockpit card — shows "FAK avg X¢ → Y%" scenario to the operator.
+ */
+export function walkBidsForSize(
+  bids: ReadonlyArray<OrderbookLevel>,
+  size: number,
+): {
+  avgPrice: number;
+  matchedSize: number;
+  allFilled: boolean;
+  worstPrice: number;
+} {
+  if (bids.length === 0 || !(size > 0)) {
+    return { avgPrice: 0, matchedSize: 0, allFilled: false, worstPrice: 0 };
+  }
+  let remaining = size;
+  let totalUsdc = 0;
+  let matched = 0;
+  let worstPrice = bids[0]!.price;
+  for (const bid of bids) {
+    if (remaining <= 0) break;
+    const take = Math.min(bid.size, remaining);
+    totalUsdc += take * bid.price;
+    matched += take;
+    worstPrice = bid.price;
+    remaining -= take;
+  }
+  if (matched <= 0) {
+    return { avgPrice: 0, matchedSize: 0, allFilled: false, worstPrice: 0 };
+  }
+  return {
+    avgPrice: totalUsdc / matched,
+    matchedSize: matched,
+    allFilled: matched >= size - 1e-9,
+    worstPrice,
+  };
+}
+
+/**
+ * Depth-aware stop-loss panic trigger.
+ *
+ *   floor       = avgFillPrice × (1 − stopLossThreshold)
+ *   walkedAvg   = volume-weighted avg clearing price for a full-size FAK
+ *                 (top-down book walk over `positionSize` tokens)
+ *   panic       = walkedAvg < floor
+ *
+ * Walking the book — instead of just comparing `bestBid` against the floor —
+ * matters when the top of the book is thinner than the position. A 100-token
+ * bestBid followed by a deeper level at a worse price drags the true
+ * execution avg well below bestBid. With the depth-aware trigger, the engine
+ * escalates to a FAK at the same moment the cockpit's walked avg crosses the
+ * stop-loss floor, rather than waiting for bestBid itself to cross and
+ * getting caught by surprise by the worse-than-bestBid avg fill.
  *
  * Taker fees are intentionally ignored: the maker rebate program pays
- * ~20–25% of maker notional back as USDC, which offsets the 0.03–0.072%
- * per-FAK taker cost by orders of magnitude on a normally-functioning LP
- * strategy. Folding a fee term into the trigger would just make operators
- * re-tune `stopLossThreshold` to compensate.
+ * ~20–25% of maker notional back as USDC, offsetting the 0.03–0.072% ×
+ * p(1−p) per-FAK taker cost by orders of magnitude on a normally-
+ * functioning LP strategy.
+ *
+ * When the book can't absorb the full size (`allFilled === false`) the
+ * walked avg still reflects the matched portion's realized price, so we
+ * panic based on what the book WOULD clear. If the book is so thin that
+ * nothing matches, we don't panic — there's nothing to dump into anyway.
  */
 export function computePanicTrigger(
-  bestBid: number | undefined,
+  bids: ReadonlyArray<OrderbookLevel>,
+  positionSize: number,
   avgFillPrice: number,
   stopLossThreshold: number,
-): { panic: boolean; floor: number } {
+): {
+  panic: boolean;
+  floor: number;
+  walkedAvg: number | undefined;
+  matchedSize: number;
+  allFilled: boolean;
+} {
   const floor = avgFillPrice * (1 - stopLossThreshold);
-  if (bestBid === undefined) return { panic: false, floor };
-  return { panic: bestBid < floor, floor };
+  if (bids.length === 0 || !(positionSize > 0)) {
+    return {
+      panic: false,
+      floor,
+      walkedAvg: undefined,
+      matchedSize: 0,
+      allFilled: false,
+    };
+  }
+  const walk = walkBidsForSize(bids, positionSize);
+  if (walk.matchedSize <= 0) {
+    return {
+      panic: false,
+      floor,
+      walkedAvg: undefined,
+      matchedSize: 0,
+      allFilled: false,
+    };
+  }
+  return {
+    panic: walk.avgPrice < floor,
+    floor,
+    walkedAvg: walk.avgPrice,
+    matchedSize: walk.matchedSize,
+    allFilled: walk.allFilled,
+  };
 }

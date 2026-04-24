@@ -156,7 +156,7 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert historical behaviour.
       preEventFakBufferMs: 0,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
@@ -210,7 +210,7 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert historical behaviour.
       preEventFakBufferMs: 0,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
@@ -263,7 +263,7 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert historical behaviour.
       preEventFakBufferMs: 0,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
@@ -310,7 +310,7 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert historical behaviour.
       preEventFakBufferMs: 0,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
@@ -351,7 +351,7 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert historical behaviour.
       preEventFakBufferMs: 0,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
@@ -404,7 +404,7 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert historical behaviour.
       preEventFakBufferMs: 0,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
@@ -452,7 +452,7 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: 0,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
@@ -513,7 +513,7 @@ describe("unwind-engine decision logic", () => {
       log,
       intervalMs: 50,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert historical behaviour.
       preEventFakBufferMs: 0,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
@@ -601,7 +601,7 @@ describe("unwind-engine: pre-event FAK trigger", () => {
       log,
       intervalMs: 50,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: opts.preEventFakBufferMs,
       fallbackAbsoluteTimeoutMs: opts.fallbackAbsoluteTimeoutMs,
     });
@@ -763,7 +763,7 @@ describe("unwind-engine: lifecycle telegrams", () => {
       log,
       intervalMs: 50,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       // phase="fak" uses preEvent=0 to force FAK; "passive" leaves Phase 1 live.
       preEventFakBufferMs: opts.phase === "fak" ? 0 : 8 * 60 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
@@ -867,7 +867,7 @@ describe("unwind-engine: lifecycle telegrams", () => {
       log: makeLog(),
       intervalMs: 50,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: 8 * 60 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
@@ -928,7 +928,7 @@ describe("unwind-engine: lifecycle telegrams", () => {
       log: makeLog(),
       intervalMs: 50,
       stopLossThreshold: 0.05,
-      hardSafetyFloorPct: 0.5,
+      maxDumpSlippage: 0.5,
       preEventFakBufferMs: 8 * 60 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });

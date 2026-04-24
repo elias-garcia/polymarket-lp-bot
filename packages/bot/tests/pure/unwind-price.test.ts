@@ -3,6 +3,7 @@ import {
   computePassivePrice,
   computePanicTrigger,
   computeExitPnlPcts,
+  walkBidsForSize,
   ceilToTick,
   type OrderbookLevel,
 } from "../../src/pure/unwind-price";
@@ -183,43 +184,174 @@ describe("computePassivePrice — Phase 1 price target", () => {
 
 // ─── computePanicTrigger ──────────────────────────────────────────────────
 
-describe("computePanicTrigger — stop-loss escalation", () => {
-  it("no panic: bestBid comfortably above floor", () => {
-    // avgFill=0.50, stopLoss=5% → floor=0.475. bestBid=0.49 > 0.475 → ok.
-    const r = computePanicTrigger(0.49, 0.50, 0.05);
-    expect(r.panic).toBe(false);
-    expect(r.floor).toBeCloseTo(0.475, 10);
+// ─── walkBidsForSize — depth accumulation primitive ──────────────────────
+
+describe("walkBidsForSize", () => {
+  it("fully absorbed in bestBid level: avg = bestBid, allFilled=true", () => {
+    const r = walkBidsForSize(bids([[0.40, 100]]), 50);
+    expect(r.avgPrice).toBeCloseTo(0.40, 10);
+    expect(r.matchedSize).toBe(50);
+    expect(r.allFilled).toBe(true);
+    expect(r.worstPrice).toBe(0.40);
   });
 
-  it("panic: bestBid below floor", () => {
-    // avgFill=0.50, stopLoss=5% → floor=0.475. bestBid=0.47 → panic.
-    const r = computePanicTrigger(0.47, 0.50, 0.05);
+  it("sweeps through two levels: volume-weighted avg", () => {
+    // 100 @ 0.40 + 50 @ 0.38 = matched 150, avg = (40 + 19) / 150 = 0.3933...
+    const r = walkBidsForSize(bids([[0.40, 100], [0.38, 200]]), 150);
+    expect(r.avgPrice).toBeCloseTo(0.3933, 4);
+    expect(r.matchedSize).toBe(150);
+    expect(r.allFilled).toBe(true);
+    expect(r.worstPrice).toBe(0.38);
+  });
+
+  it("book can't absorb full size: returns matched portion + allFilled=false", () => {
+    // Only 100 available, asked for 800 → match 100, allFilled=false.
+    const r = walkBidsForSize(bids([[0.36, 100]]), 800);
+    expect(r.matchedSize).toBe(100);
+    expect(r.avgPrice).toBeCloseTo(0.36, 10);
+    expect(r.allFilled).toBe(false);
+    expect(r.worstPrice).toBe(0.36);
+  });
+
+  it("Gen.G-shaped book: thin top drags avg down over position size", () => {
+    // 101 @ 0.36 + 25.5k @ 0.35 over 800 tokens:
+    // 101 × 0.36 + 699 × 0.35 = 36.36 + 244.65 = 281.01
+    // avg = 281.01 / 800 = 0.35126...
+    const r = walkBidsForSize(bids([[0.36, 101], [0.35, 25_500], [0.34, 40_300]]), 800);
+    expect(r.matchedSize).toBe(800);
+    expect(r.avgPrice).toBeCloseTo(0.35126, 4);
+    expect(r.worstPrice).toBe(0.35);
+    expect(r.allFilled).toBe(true);
+  });
+
+  it("empty bids: returns zeros without crashing", () => {
+    const r = walkBidsForSize([], 100);
+    expect(r.matchedSize).toBe(0);
+    expect(r.avgPrice).toBe(0);
+    expect(r.allFilled).toBe(false);
+  });
+
+  it("non-positive size: returns zeros", () => {
+    expect(walkBidsForSize(bids([[0.40, 100]]), 0).matchedSize).toBe(0);
+    expect(walkBidsForSize(bids([[0.40, 100]]), -10).matchedSize).toBe(0);
+  });
+
+  it("exact size match: no waste, no partial flag", () => {
+    const r = walkBidsForSize(bids([[0.40, 100]]), 100);
+    expect(r.matchedSize).toBe(100);
+    expect(r.allFilled).toBe(true);
+  });
+
+  it("fractional sizes handled correctly", () => {
+    const r = walkBidsForSize(bids([[0.40, 10.5], [0.38, 5.25]]), 12.25);
+    // 10.5 @ 0.40 + 1.75 @ 0.38 = 4.20 + 0.665 = 4.865, div 12.25 = 0.397...
+    expect(r.matchedSize).toBeCloseTo(12.25, 10);
+    expect(r.avgPrice).toBeCloseTo(0.3971, 3);
+    expect(r.worstPrice).toBe(0.38);
+  });
+});
+
+// ─── computePanicTrigger — now depth-aware ───────────────────────────────
+
+describe("computePanicTrigger (depth-aware)", () => {
+  const AVG_FILL = 0.50;
+  const STOP_LOSS = 0.05; // 5% → floor = 0.475
+
+  it("no panic: walked avg comfortably above floor (deep book)", () => {
+    // Deep top level — avg = 0.49, above floor 0.475.
+    const r = computePanicTrigger(bids([[0.49, 10_000]]), 800, AVG_FILL, STOP_LOSS);
+    expect(r.panic).toBe(false);
+    expect(r.floor).toBeCloseTo(0.475, 10);
+    expect(r.walkedAvg).toBeCloseTo(0.49, 10);
+    expect(r.allFilled).toBe(true);
+  });
+
+  it("panic: walked avg below floor (thin top, deep bad)", () => {
+    // 100 @ 0.49 + 700 @ 0.45 for 800 tokens:
+    // avg = (49 + 315) / 800 = 0.455 < 0.475 → panic.
+    const r = computePanicTrigger(bids([[0.49, 100], [0.45, 1000]]), 800, AVG_FILL, STOP_LOSS);
+    expect(r.panic).toBe(true);
+    expect(r.walkedAvg).toBeCloseTo(0.455, 3);
+    expect(r.allFilled).toBe(true);
+  });
+
+  it("regression: bestBid-only check would miss this panic", () => {
+    // bestBid = 0.49 → old trigger: 0.49 > 0.475 → NO panic (WRONG).
+    // Walked avg over 800 = 0.455 < 0.475 → panic (CORRECT).
+    const r = computePanicTrigger(bids([[0.49, 100], [0.45, 1000]]), 800, AVG_FILL, STOP_LOSS);
+    expect(r.walkedAvg! < 0.49).toBe(true); // avg is worse than bestBid
     expect(r.panic).toBe(true);
   });
 
-  it("boundary: bestBid exactly at floor is NOT panic (strict less-than)", () => {
-    // floor = 0.475, bestBid = 0.475 → 0.475 < 0.475 is false.
-    const r = computePanicTrigger(0.475, 0.50, 0.05);
+  it("boundary: walked avg exactly at floor is NOT panic (strict less-than)", () => {
+    // bids must produce avg exactly 0.475 for 800 tokens.
+    // 800 × 0.475 = 380. Use 800 @ 0.475.
+    const r = computePanicTrigger(bids([[0.475, 800]]), 800, AVG_FILL, STOP_LOSS);
+    expect(r.walkedAvg).toBeCloseTo(0.475, 10);
     expect(r.panic).toBe(false);
   });
 
-  it("undefined bestBid: never panics (empty bid side — different problem)", () => {
-    const r = computePanicTrigger(undefined, 0.50, 0.05);
+  it("empty book: no panic, walkedAvg undefined", () => {
+    const r = computePanicTrigger([], 800, AVG_FILL, STOP_LOSS);
+    expect(r.panic).toBe(false);
+    expect(r.walkedAvg).toBeUndefined();
+    expect(r.matchedSize).toBe(0);
+  });
+
+  it("zero position: no panic", () => {
+    const r = computePanicTrigger(bids([[0.49, 100]]), 0, AVG_FILL, STOP_LOSS);
     expect(r.panic).toBe(false);
   });
 
-  it("zero stopLossThreshold: panics on any loss below entry", () => {
-    // floor = avgFillPrice exactly; strict-less-than means at-entry is NOT panic.
-    const below = computePanicTrigger(0.49, 0.50, 0);
-    expect(below.panic).toBe(true);
-    const at = computePanicTrigger(0.50, 0.50, 0);
-    expect(at.panic).toBe(false);
+  it("shallow book (partial coverage): still panics on walked avg", () => {
+    // Only 100 tokens @ 0.40 in the book, position = 800. avg = 0.40 < 0.475.
+    // Matched portion (100) at 0.40 is below floor → panic.
+    // (Bot will then run the FAK, clear 100 at 0.40, and retry next tick.)
+    const r = computePanicTrigger(bids([[0.40, 100]]), 800, AVG_FILL, STOP_LOSS);
+    expect(r.panic).toBe(true);
+    expect(r.matchedSize).toBe(100);
+    expect(r.allFilled).toBe(false);
+    expect(r.walkedAvg).toBeCloseTo(0.40, 10);
   });
 
-  it("large stopLossThreshold: very forgiving", () => {
-    // 50% → floor=0.25. bestBid=0.30 → 0.30 > 0.25 → no panic.
-    const r = computePanicTrigger(0.30, 0.50, 0.5);
+  it("shallow-but-safe book: partial coverage above floor → no panic", () => {
+    // 50 tokens @ 0.49, position 800. Walked avg over matched = 0.49 > floor.
+    // Book can't fully dump us, but the portion it CAN dump is safely priced.
+    // Stay on passive; don't trigger a pointless partial FAK.
+    const r = computePanicTrigger(bids([[0.49, 50]]), 800, AVG_FILL, STOP_LOSS);
     expect(r.panic).toBe(false);
+    expect(r.allFilled).toBe(false);
+  });
+
+  it("Gen.G regression: 800 tokens vs [36×101, 35×25.5k], fill=0.39, stopLoss=0.10", () => {
+    // Exact book shape from the live cockpit card the user flagged.
+    // floor = 0.39 × 0.90 = 0.351. Walked avg over 800:
+    //   101 × 0.36 + 699 × 0.35 = 36.36 + 244.65 = 281.01 / 800 = 0.35126
+    // 0.35126 > 0.351 → NO panic (barely). The old bestBid check would have
+    // said bestBid=0.36 > 0.351 → also no panic. Both agree in this case,
+    // but the walked avg is the right number to watch.
+    const r = computePanicTrigger(
+      bids([[0.36, 101], [0.35, 25_500], [0.34, 40_300]]),
+      800,
+      0.39,
+      0.10,
+    );
+    expect(r.panic).toBe(false);
+    expect(r.walkedAvg).toBeCloseTo(0.35126, 4);
+    expect(r.floor).toBeCloseTo(0.351, 10);
+  });
+
+  it("Gen.G variant: thinner top drags walked avg BELOW floor → panic", () => {
+    // Shift: 50 @ 0.36, 750 @ 0.35. avg = (18 + 262.5) / 800 = 0.35063.
+    // floor = 0.351 → panic.
+    const r = computePanicTrigger(
+      bids([[0.36, 50], [0.35, 25_500]]),
+      800,
+      0.39,
+      0.10,
+    );
+    expect(r.panic).toBe(true);
+    expect(r.walkedAvg).toBeCloseTo(0.35063, 4);
   });
 });
 
