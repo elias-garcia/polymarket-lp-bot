@@ -32,21 +32,33 @@ export const config: Config = {
   },
 
   // ─── Unwind engine ───────────────────────────────────────────────
-  // Passive-first unwind: post a GTC postOnly SELL at max(bestAsk − 1¢, fillPrice)
-  // and re-quote as the book moves. Escalate to FAK on timeout, panic slippage,
-  // or market lifecycle events. Poll interval doubles as the retry cadence.
+  // Passive-first unwind: post a GTC postOnly SELL at max(bestAsk − tick,
+  // bestBid + tick) and re-quote as the book moves. Escalate to FAK on
+  // pre-event buffer, stop-loss trigger, or market lifecycle events. Poll
+  // interval doubles as the retry cadence.
   unwind: {
     intervalMs: 5_000,
 
-    // Phase-2 panic trigger: if bestBid < fillPrice × (1 − maxDumpSlippage),
-    // bail on the passive leg and FAK immediately. Also used by the scanner
-    // for expected-cost ranking.
+    // Phase-2 stop-loss trigger: if bestBid < fillPrice × (1 − stopLossThreshold),
+    // bail on the passive leg and FAK immediately. Taker fees are not folded in
+    // — maker rebates net them out on our LP flow.
+    // Also used by the scanner for expected-cost ranking and by the cockpit
+    // card to display the FAK P&L scenario.
+    stopLossThreshold: 0.1,
+
+    // Execution slippage tolerance past the stop-loss trigger. When a
+    // stop-loss-triggered FAK would clear below fillPrice × (1 − stopLoss −
+    // maxDumpSlippage), the dump refuses this tick and waits. Forced-exit
+    // paths (pre-event, market-removed, fallback) bypass this check.
     maxDumpSlippage: 0.05,
 
-    // Phase-1 time budget (90 min). If the passive ASK hasn't fully filled by
-    // then, escalate to FAK regardless of slippage. Sized for the 24h–8h
-    // quoting window where adverse selection is minimal.
-    passiveUnwindTimeoutMs: 90 * 60 * 1_000,
+    // Pre-event FAK trigger is derived from rewardScanner.skipMarkets-
+    // StartingWithinHours at startup — both the "stop quoting" scanner gate
+    // and the unwind force-FAK gate measure the same volatility-onset window.
+    //
+    // Fallback cap for markets with no eventStartTime (should basically
+    // never fire — LP reward markets all carry event times).
+    fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
   },
 
   // ─── Order Sizing ────────────────────────────────────────────────

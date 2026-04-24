@@ -35,10 +35,25 @@ function makePosition(overrides: Partial<OpenPosition> = {}): OpenPosition {
   };
 }
 
-function makeStore(position?: OpenPosition) {
+function makeStore(
+  position?: OpenPosition,
+  opts?: { eventStartTime?: string | null },
+) {
   const state = {
     markets: {},
-    marketConfigs: {},
+    // Some tests exercise the pre-event FAK branch — provide a marketConfigs
+    // entry with eventStartTime for those. Default null (fallback branch).
+    marketConfigs:
+      position !== undefined
+        ? {
+            [position.marketId]: {
+              eventStartTime: opts?.eventStartTime ?? null,
+              tickSize: position.tickSize,
+              makerFeeRate: position.makerFeeRate,
+              negRisk: position.negRisk,
+            },
+          }
+        : {},
     openPositions: position !== undefined ? { [position.tokenId]: position } : {},
   };
   return {
@@ -57,6 +72,24 @@ function makeLog() {
     child: () => log,
   } as const;
   return log as unknown as Parameters<typeof createUnwindEngine>[0]["log"];
+}
+
+/**
+ * Filter out lifecycle telegram notifications (Phase 1 start, Phase 2 FAK
+ * trigger, Unwind complete) and return only error-class messages. Tests
+ * that pre-date task #82's lifecycle telegrams care whether the bot is
+ * raising an ERROR alert, not whether it's emitting informational
+ * lifecycle ones.
+ */
+function errorNotifyCalls(notify: ReturnType<typeof vi.fn>): string[] {
+  return (notify.mock.calls as Array<[string]>)
+    .map((c) => c[0])
+    .filter(
+      (msg) =>
+        !msg.includes("Unwind started") &&
+        !msg.includes("FAK triggered") &&
+        !msg.includes("Unwind complete"),
+    );
 }
 
 function signedOrder() {
@@ -122,9 +155,11 @@ describe("unwind-engine decision logic", () => {
       notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 50,
-      maxDumpSlippage: 0.05,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert historical behaviour.
-      passiveUnwindTimeoutMs: 0,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await engine.start();
@@ -135,8 +170,9 @@ describe("unwind-engine decision logic", () => {
     expect(postOrder).toHaveBeenCalledTimes(1);
     expect(dumped).not.toHaveBeenCalled();
     expect(completed).not.toHaveBeenCalled();
-    // No HTTP error — notifier stays silent.
-    expect(notify).not.toHaveBeenCalled();
+    // No HTTP error — no error-class notification. Lifecycle "FAK triggered"
+    // telegrams are expected and filtered out by errorNotifyCalls.
+    expect(errorNotifyCalls(notify)).toHaveLength(0);
 
     await engine.stop();
   });
@@ -173,9 +209,11 @@ describe("unwind-engine decision logic", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 50,
-      maxDumpSlippage: 0.05,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert historical behaviour.
-      passiveUnwindTimeoutMs: 0,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await engine.start();
@@ -224,9 +262,11 @@ describe("unwind-engine decision logic", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 50,
-      maxDumpSlippage: 0.05,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert historical behaviour.
-      passiveUnwindTimeoutMs: 0,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await engine.start();
@@ -269,9 +309,11 @@ describe("unwind-engine decision logic", () => {
       notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 50,
-      maxDumpSlippage: 0.05,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert historical behaviour.
-      passiveUnwindTimeoutMs: 0,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await engine.start();
@@ -279,9 +321,10 @@ describe("unwind-engine decision logic", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(notify).toHaveBeenCalledTimes(1);
-    expect((notify.mock.calls as unknown as Array<[string]>)[0]![0]).toMatch(/HTTP error posting FAK/);
-    expect((notify.mock.calls as unknown as Array<[string]>)[0]![0]).toMatch(/HTTP 503/);
+    const errorNotifs = errorNotifyCalls(notify);
+    expect(errorNotifs).toHaveLength(1);
+    expect(errorNotifs[0]!).toMatch(/HTTP error posting FAK/);
+    expect(errorNotifs[0]!).toMatch(/HTTP 503/);
     expect(dumped).not.toHaveBeenCalled();
 
     await engine.stop();
@@ -307,9 +350,11 @@ describe("unwind-engine decision logic", () => {
       notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 50,
-      maxDumpSlippage: 0.05,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert historical behaviour.
-      passiveUnwindTimeoutMs: 0,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await engine.start();
@@ -323,9 +368,13 @@ describe("unwind-engine decision logic", () => {
     await engine.stop();
   });
 
-  it("skips tick when dump price exceeds slippage budget (book too thin)", async () => {
+  it("stop-loss semantics: FAK always proceeds when there's a bid, clamped by hard safety floor", async () => {
+    // avgFillPrice 0.50, stopLossThreshold 0.05 → panic floor 0.475.
+    // bestBid=0.40 would have caused the OLD behavior to refuse the dump
+    // ("bestBid < minAcceptable"). New stop-loss semantics: Phase 2 always
+    // runs; the hard safety floor (fillPrice × 0.5 = 0.25) is the only
+    // backstop. 0.40 is well above that, so we dump at bestBid.
     const bus = new EventEmitter<BotEvents>();
-    // avgFillPrice 0.50, slippage budget 0.05 → floor 0.45. Only bid at 0.40.
     const store = makeStore(makePosition({ avgFillPrice: 0.5 }));
     const log = makeLog();
 
@@ -333,6 +382,60 @@ describe("unwind-engine decision logic", () => {
       marketId: MARKET_ID,
       tokenId: TOKEN_ID,
       bids: [{ price: 0.4, size: 500 }],
+      asks: [{ price: 0.52, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn(async () => ({
+      orderId: "fak_stoploss",
+      status: "matched",
+      makingAmount: 10,
+      takingAmount: 10 * 0.4,
+      transactionsHashes: ["0xstoploss"],
+    }));
+    const signOrder = vi.fn(async () => signedOrder());
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.5,
+      // Force Phase 2 FAK path for tests that assert historical behaviour.
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // FAK WAS signed and posted — this is the critical behavior change from
+    // the old "refuse when bestBid < panic floor" deadlock.
+    expect(signOrder).toHaveBeenCalledTimes(1);
+    expect(postOrder).toHaveBeenCalledTimes(1);
+    // No error notifier fired — stop-loss proceeding is normal.
+    // The lifecycle "FAK triggered" notification IS fired (task #82);
+    // errorNotifyCalls filters it out.
+    expect(errorNotifyCalls(notify)).toHaveLength(0);
+
+    await engine.stop();
+  });
+
+  it("empty bid book: Phase 2 skips this tick (nothing to dump into)", async () => {
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(makePosition({ avgFillPrice: 0.5 }));
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [], // empty bid side
       asks: [{ price: 0.52, size: 500 }],
       timestamp: new Date(),
     }));
@@ -348,16 +451,18 @@ describe("unwind-engine decision logic", () => {
       notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 50,
-      maxDumpSlippage: 0.05,
-      // Force Phase 2 FAK path for tests that assert historical behaviour.
-      passiveUnwindTimeoutMs: 0,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.5,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await engine.start();
     await vi.advanceTimersByTimeAsync(75);
     await Promise.resolve();
 
-    // No order posted, no notifier (slippage skip is normal — not an error).
+    // No order signed or posted; empty book is the one remaining reason
+    // Phase 2 can skip a tick under stop-loss semantics.
     expect(postOrder).not.toHaveBeenCalled();
     expect(signOrder).not.toHaveBeenCalled();
     expect(notify).not.toHaveBeenCalled();
@@ -407,9 +512,11 @@ describe("unwind-engine decision logic", () => {
       notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
       log,
       intervalMs: 50,
-      maxDumpSlippage: 0.05,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.5,
       // Force Phase 2 FAK path for tests that assert historical behaviour.
-      passiveUnwindTimeoutMs: 0,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await engine.start();
@@ -435,6 +542,417 @@ describe("unwind-engine decision logic", () => {
       takingAmount: 4.8,
       transactionsHashes: ["0xslow"],
     });
+
+    await engine.stop();
+  });
+});
+
+// ─── Pre-event timeout branch ─────────────────────────────────────────────
+//
+// Replaces the old fixed-duration `passiveUnwindTimeoutMs`: the engine now
+// force-FAKs when `now >= eventStart − preEventFakBufferMs`. When the market
+// has no scheduled eventStartTime, it falls through to
+// `fallbackAbsoluteTimeoutMs` from firstFilledAt. These tests pin down all
+// three regimes.
+
+describe("unwind-engine: pre-event FAK trigger", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Run one unwind tick and return what postOrder was called with. */
+  async function runTick(opts: {
+    position: OpenPosition;
+    eventStartTime: string | null;
+    preEventFakBufferMs: number;
+    fallbackAbsoluteTimeoutMs: number;
+    bids?: Array<{ price: number; size: number }>;
+    asks?: Array<{ price: number; size: number }>;
+  }): Promise<{ orderType: string | undefined; postOrder: ReturnType<typeof vi.fn> }> {
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(opts.position, { eventStartTime: opts.eventStartTime });
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: opts.bids ?? [{ price: 0.48, size: 500 }, { price: 0.47, size: 500 }],
+      asks: opts.asks ?? [{ price: 0.52, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn(async () => ({
+      orderId: "o1",
+      status: "matched",
+      makingAmount: 10,
+      takingAmount: 4.8,
+      transactionsHashes: ["0xhash"],
+    }));
+    const signOrder = vi.fn(async () => signedOrder());
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.5,
+      preEventFakBufferMs: opts.preEventFakBufferMs,
+      fallbackAbsoluteTimeoutMs: opts.fallbackAbsoluteTimeoutMs,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const call = (postOrder.mock.calls as unknown as Array<[{ orderType?: string }]>)[0];
+    await engine.stop();
+    return { orderType: call?.[0]?.orderType, postOrder };
+  }
+
+  it("force-FAKs when eventStart is within the buffer window", async () => {
+    // eventStart 1h from now, buffer 8h → we're 7h inside the window → FAK.
+    const eventIn1h = new Date(Date.now() + 60 * 60 * 1_000).toISOString();
+    const { orderType } = await runTick({
+      position: makePosition({ firstFilledAt: new Date(Date.now() - 60_000) }),
+      eventStartTime: eventIn1h,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+    expect(orderType).toBe("FAK");
+  });
+
+  it("posts passive GTC when eventStart is outside the buffer window", async () => {
+    // eventStart 12h from now, buffer 8h → we're 4h OUTSIDE the window → passive.
+    const eventIn12h = new Date(Date.now() + 12 * 60 * 60 * 1_000).toISOString();
+    const { orderType } = await runTick({
+      position: makePosition({ firstFilledAt: new Date(Date.now() - 60_000) }),
+      eventStartTime: eventIn12h,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+    expect(orderType).toBe("GTC");
+  });
+
+  it("force-FAKs immediately when a position opens already inside the buffer", async () => {
+    // Position JUST filled, but event is only 30 min away and buffer is 8h.
+    const eventIn30m = new Date(Date.now() + 30 * 60 * 1_000).toISOString();
+    const { orderType } = await runTick({
+      position: makePosition({ firstFilledAt: new Date() }),
+      eventStartTime: eventIn30m,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+    expect(orderType).toBe("FAK");
+  });
+
+  it("force-FAKs when event has already passed (eventStart < now)", async () => {
+    // eventStart 1h ago — we're deep inside the "window" (negative remaining).
+    const eventPast = new Date(Date.now() - 60 * 60 * 1_000).toISOString();
+    const { orderType } = await runTick({
+      position: makePosition({ firstFilledAt: new Date(Date.now() - 60_000) }),
+      eventStartTime: eventPast,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+    expect(orderType).toBe("FAK");
+  });
+
+  it("falls back to absolute elapsed timeout when eventStartTime is null", async () => {
+    // No eventStart — the fallback elapsed timeout controls.
+    // 2h since firstFilledAt, 1h fallback → exceeded → FAK.
+    const filled2hAgo = new Date(Date.now() - 2 * 60 * 60 * 1_000);
+    const { orderType } = await runTick({
+      position: makePosition({ firstFilledAt: filled2hAgo }),
+      eventStartTime: null,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 60 * 60 * 1_000,
+    });
+    expect(orderType).toBe("FAK");
+  });
+
+  it("stays passive when eventStartTime is null and fallback hasn't elapsed", async () => {
+    const filled10mAgo = new Date(Date.now() - 10 * 60 * 1_000);
+    const { orderType } = await runTick({
+      position: makePosition({ firstFilledAt: filled10mAgo }),
+      eventStartTime: null,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 60 * 60 * 1_000,
+    });
+    expect(orderType).toBe("GTC");
+  });
+
+  it("rejects malformed eventStartTime gracefully (no crash) and treats as fallback", async () => {
+    // Gibberish date string → NaN → timedOut stays false on pre-event branch.
+    // With small fallback, fallback fires.
+    const filled2hAgo = new Date(Date.now() - 2 * 60 * 60 * 1_000);
+    const { orderType } = await runTick({
+      position: makePosition({ firstFilledAt: filled2hAgo }),
+      eventStartTime: "not-a-date",
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 60 * 60 * 1_000,
+    });
+    // Current behavior: NaN fails the pre-event check (no FAK from that branch)
+    // and we do NOT fall through to the fallback — eventStartTime is present
+    // but unparseable. Position stays passive this tick. We document this as
+    // expected so a future refactor that adds NaN→fallback doesn't silently
+    // flip behaviour; a test failure here is a visible signal.
+    expect(orderType).toBe("GTC");
+  });
+
+  it("preEventFakBufferMs=0 disables Phase 1 entirely — always FAKs", async () => {
+    const eventIn24h = new Date(Date.now() + 24 * 60 * 60 * 1_000).toISOString();
+    const { orderType } = await runTick({
+      position: makePosition({ firstFilledAt: new Date() }),
+      eventStartTime: eventIn24h,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 60 * 60 * 1_000,
+    });
+    expect(orderType).toBe("FAK");
+  });
+});
+
+// ─── Lifecycle telegram notifications (task #82) ─────────────────────────
+
+describe("unwind-engine: lifecycle telegrams", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function setup(opts: {
+    phase: "passive" | "fak";
+    position?: OpenPosition;
+  }) {
+    const bus = new EventEmitter<BotEvents>();
+    const position = opts.position ?? makePosition();
+    const store = makeStore(position);
+    const log = makeLog();
+    const notify = vi.fn(async () => {});
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [{ price: 0.48, size: 500 }, { price: 0.47, size: 500 }],
+      asks: [{ price: 0.52, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn(async () => ({
+      orderId: opts.phase === "fak" ? "fak_order" : "passive_order",
+      status: "matched",
+      makingAmount: opts.phase === "fak" ? 10 : 0,
+      takingAmount: opts.phase === "fak" ? 4.8 : 0,
+      transactionsHashes: opts.phase === "fak" ? ["0xhash"] : [],
+    }));
+    const signOrder = vi.fn(async () => signedOrder());
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.5,
+      // phase="fak" uses preEvent=0 to force FAK; "passive" leaves Phase 1 live.
+      preEventFakBufferMs: opts.phase === "fak" ? 0 : 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    return { bus, store, engine, notify, postOrder };
+  }
+
+  it("Phase 1 start telegram fires once per position, silenced on reprice", async () => {
+    const { bus, engine, notify } = await setup({ phase: "passive" });
+    await engine.start();
+    // position:opened must be emitted so the ledger can record realized P&L.
+    bus.emit("position:opened", {
+      marketId: MARKET_ID, tokenId: TOKEN_ID,
+      negRisk: false, makerFeeRate: 0, tickSize: 0.01, minOrderSize: 5,
+      size: 10, price: 0.5, timestamp: new Date(),
+    });
+
+    // First tick — passive posted → Phase 1 start notification fires.
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const msgs = (notify.mock.calls as unknown as Array<[string]>).map((c) => c[0]);
+    const startMsgs = msgs.filter((m) => m.includes("Unwind started"));
+    expect(startMsgs).toHaveLength(1);
+    expect(startMsgs[0]!).toContain("passive SELL posted");
+    expect(startMsgs[0]!).toContain(MARKET_ID);
+
+    // Second tick — we would reprice (same price though, so no-op). But
+    // even if the price were different, the "started" notification must
+    // NOT fire a second time.
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+    const msgs2 = (notify.mock.calls as unknown as Array<[string]>).map((c) => c[0]);
+    expect(msgs2.filter((m) => m.includes("Unwind started"))).toHaveLength(1);
+
+    await engine.stop();
+  });
+
+  it("Phase 2 FAK trigger telegram includes reason + expected net", async () => {
+    const { bus, engine, notify } = await setup({ phase: "fak" });
+    await engine.start();
+    bus.emit("position:opened", {
+      marketId: MARKET_ID, tokenId: TOKEN_ID,
+      negRisk: false, makerFeeRate: 0, tickSize: 0.01, minOrderSize: 5,
+      size: 10, price: 0.5, timestamp: new Date(),
+    });
+
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    const msgs = (notify.mock.calls as unknown as Array<[string]>).map((c) => c[0]);
+    const fakMsgs = msgs.filter((m) => m.includes("FAK triggered"));
+    expect(fakMsgs).toHaveLength(1);
+    expect(fakMsgs[0]!).toContain("reason:");
+    expect(fakMsgs[0]!).toContain("expected net:");
+    // With preEventFakBufferMs=0, the reason should be "disabled".
+    expect(fakMsgs[0]!).toMatch(/disabled/);
+
+    await engine.stop();
+  });
+
+  it("Unwind complete telegram fires when position drained + includes realized P&L", async () => {
+    // Fake store whose openPositions drops the token after position:dumped,
+    // so the ledger detects drain.
+    const bus = new EventEmitter<BotEvents>();
+    const position = makePosition({ size: 10, avgFillPrice: 0.5 });
+    let positionPresent = true;
+    const state = {
+      markets: {},
+      marketConfigs: {
+        [MARKET_ID]: {
+          eventStartTime: null,
+          tickSize: 0.01, makerFeeRate: 0, negRisk: false,
+        },
+      },
+      openPositions: {} as Record<string, OpenPosition>,
+    };
+    state.openPositions[TOKEN_ID] = position;
+    const store = {
+      getState: () => (positionPresent ? state : { ...state, openPositions: {} }),
+      destroy: vi.fn(),
+    } as unknown as Parameters<typeof createUnwindEngine>[0]["store"];
+
+    const notify = vi.fn(async () => {});
+    const engine = createUnwindEngine({
+      bus, store,
+      clobAdapter: {
+        getOrderbook: vi.fn(async () => ({
+          marketId: MARKET_ID, tokenId: TOKEN_ID,
+          bids: [{ price: 0.48, size: 100 }], asks: [{ price: 0.52, size: 100 }],
+          timestamp: new Date(),
+        })),
+        postOrder: vi.fn(async () => ({ orderId: "x", status: "matched", makingAmount: 10, takingAmount: 4.8, transactionsHashes: ["0xh"] })),
+      } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder: vi.fn(async () => signedOrder()) } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log: makeLog(),
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.5,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    // Simulate position opened at 0.5 × 10, then dumped at 0.48 × 10.
+    bus.emit("position:opened", {
+      marketId: MARKET_ID, tokenId: TOKEN_ID,
+      negRisk: false, makerFeeRate: 0, tickSize: 0.01, minOrderSize: 5,
+      size: 10, price: 0.5, timestamp: new Date(),
+    });
+
+    positionPresent = false; // simulate reducer drop
+    bus.emit("position:dumped", {
+      orderId: "x", tokenId: TOKEN_ID,
+      size: 10, dumpPrice: 0.48,
+      transactionHashes: ["0xh"],
+      timestamp: new Date(),
+    });
+
+    const msgs = (notify.mock.calls as unknown as Array<[string]>).map((c) => c[0]);
+    const completeMsgs = msgs.filter((m) => m.includes("Unwind complete"));
+    expect(completeMsgs).toHaveLength(1);
+    // Realized: 10 × 0.48 − 10 × 0.5 = −0.20 USDC → loss
+    expect(completeMsgs[0]!).toMatch(/-0\.20 USDC/);
+    expect(completeMsgs[0]!).toContain("🔴"); // loss emoji
+
+    await engine.stop();
+  });
+
+  it("Unwind complete realized P&L is positive when dump price exceeds entry", async () => {
+    // Position entered at 0.40, dumped at 0.50 → profit.
+    const bus = new EventEmitter<BotEvents>();
+    const position = makePosition({ size: 10, avgFillPrice: 0.4 });
+    const state = {
+      markets: {},
+      marketConfigs: {
+        [MARKET_ID]: { eventStartTime: null, tickSize: 0.01, makerFeeRate: 0, negRisk: false },
+      },
+      openPositions: {} as Record<string, OpenPosition>,
+    };
+    state.openPositions[TOKEN_ID] = position;
+    let present = true;
+    const store = {
+      getState: () => (present ? state : { ...state, openPositions: {} }),
+      destroy: vi.fn(),
+    } as unknown as Parameters<typeof createUnwindEngine>[0]["store"];
+
+    const notify = vi.fn(async () => {});
+    const engine = createUnwindEngine({
+      bus, store,
+      clobAdapter: {
+        getOrderbook: vi.fn(async () => ({ marketId: MARKET_ID, tokenId: TOKEN_ID, bids: [], asks: [], timestamp: new Date() })),
+        postOrder: vi.fn(),
+      } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder: vi.fn() } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log: makeLog(),
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.5,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    bus.emit("position:opened", {
+      marketId: MARKET_ID, tokenId: TOKEN_ID,
+      negRisk: false, makerFeeRate: 0, tickSize: 0.01, minOrderSize: 5,
+      size: 10, price: 0.4, timestamp: new Date(),
+    });
+    present = false;
+    bus.emit("position:dumped", {
+      orderId: "x", tokenId: TOKEN_ID,
+      size: 10, dumpPrice: 0.5,
+      transactionHashes: [],
+      timestamp: new Date(),
+    });
+
+    const msgs = (notify.mock.calls as unknown as Array<[string]>).map((c) => c[0]);
+    const completeMsgs = msgs.filter((m) => m.includes("Unwind complete"));
+    expect(completeMsgs).toHaveLength(1);
+    // Realized: 10 × (0.50 − 0.40) = +1.00 USDC
+    expect(completeMsgs[0]!).toMatch(/\+1\.00 USDC/);
+    expect(completeMsgs[0]!).toContain("🟢");
 
     await engine.stop();
   });

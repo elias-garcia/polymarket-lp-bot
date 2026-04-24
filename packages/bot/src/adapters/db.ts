@@ -1,10 +1,11 @@
 import { drizzle } from "drizzle-orm/postgres-js";
-import { desc, eq, ne } from "drizzle-orm";
+import { and, desc, eq, ne, sql } from "drizzle-orm";
 import postgres from "postgres";
 import { z } from "zod";
 import * as schema from "../db/schema";
 import type { MarketState, MarketPhase } from "../domain/state";
 import type { LpMarketConfig } from "../domain/config";
+import type { OpenPosition } from "../domain/position";
 import type {
   MidpointUpdatedEvent,
   OrderFilledEvent,
@@ -61,7 +62,7 @@ export type BotConfigRow = {
   createdAt: Date;
   depthShieldMultiplier: string;
   depthShieldMinUsdc: string;
-  maxDumpSlippage: string;
+  stopLossThreshold: string;
   totalCapital: string;
   bypassMinOrderSizeCheck: boolean;
   orderSizingTolerancePct: string | null;
@@ -82,11 +83,6 @@ export type BotConfigRow = {
    * null → use hardcoded default; 0 → feature disabled; >0 → repost every N ms.
    */
   periodicRepostIntervalMs: number | null;
-  /**
-   * Phase-1 passive ASK time budget in milliseconds.
-   * null → use hardcoded default (90 min); >0 → escalate to FAK after N ms.
-   */
-  passiveUnwindTimeoutMs: number | null;
 };
 
 /** Values required to insert a new bot-config row. */
@@ -140,11 +136,28 @@ export type DbAdapter = {
   updateMarketConfigStatus(marketId: string, status: MarketPhase): Promise<void>;
 
   /**
-   * Set every non-DISABLED market config row to DISABLED in a single query.
-   * Called at startup so the reward scanner always begins with a clean slate —
-   * no stale rows from the previous session will appear in the cockpit.
+   * Set every ACTIVE / ELIGIBLE market config row to DISABLED in a single
+   * query. FILL_TRIPPED rows are preserved — they hold open inventory that
+   * the unwind engine still needs to drain, and wiping them would orphan
+   * the position (unwind engine reads state.openPositions, which is
+   * rebuilt from position_opened − position_dumped on the same restart).
+   *
+   * Called at startup so the reward scanner always begins with a clean
+   * slate for the ACTIVE set — no stale rows from the previous session
+   * will appear in the cockpit — while still surfacing unwinding
+   * positions in the Unwinding section of the cockpit.
    */
   disableAllMarkets(): Promise<void>;
+
+  /**
+   * Rebuild open positions from the persisted event log: for each
+   * (tokenId, marketId) pair in position_opened_events minus
+   * position_dumped_events, emit one OpenPosition with aggregated size
+   * and token-weighted average fill price. Callers use this at startup
+   * to restore state.openPositions so the unwind engine can resume
+   * draining in-flight positions across a restart boundary.
+   */
+  loadOpenPositionsFromEvents(): Promise<OpenPosition[]>;
 
   // ── Market runtime state (actual state — bot-written) ──────────
 
@@ -378,10 +391,102 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
     },
 
     async disableAllMarkets(): Promise<void> {
+      // Preserve FILL_TRIPPED rows: they point at markets where the bot
+      // still holds inventory on-chain, and the unwind engine needs the
+      // config row to resume draining after a restart. Wiping them to
+      // DISABLED would orphan the position — the cockpit's unwinding card
+      // query joins status=FILL_TRIPPED × openPositionByToken, and the
+      // in-memory unwind loop reads state.marketConfigs for tickSize /
+      // makerFeeRate / negRisk when posting SELLs.
       await db
         .update(schema.marketConfigs)
         .set({ status: "DISABLED", updatedAt: new Date() })
-        .where(ne(schema.marketConfigs.status, "DISABLED"));
+        .where(
+          and(
+            ne(schema.marketConfigs.status, "DISABLED"),
+            ne(schema.marketConfigs.status, "FILL_TRIPPED"),
+          ),
+        );
+    },
+
+    async loadOpenPositionsFromEvents(): Promise<OpenPosition[]> {
+      // Sum opened − dumped per (tokenId, marketId). Only emit a position
+      // when the remaining size is positive (> 0). A token with no opened
+      // rows, or fully dumped opened, returns no entries.
+      //
+      // We need tickSize / makerFeeRate / minOrderSize / negRisk fields
+      // to populate OpenPosition — those are captured at fill time in
+      // position_opened_events and carried verbatim into OpenPosition
+      // (mirrors the reducer at reducePositionOpened).
+      const rows = await db.execute<{
+        token_id: string;
+        market_id: string;
+        neg_risk: boolean;
+        maker_fee_rate: number;
+        tick_size: string;
+        min_order_size: string;
+        total_opened: string;
+        weighted_notional: string;
+        first_filled_at: Date | string;
+        last_filled_at: Date | string;
+      }>(sql`
+        SELECT o.token_id,
+               o.market_id,
+               -- MIN/MAX on fields that are constant per token at fill time.
+               -- In practice every fill on a tokenId is recorded with the
+               -- same neg_risk / tick_size / maker_fee_rate / min_order_size,
+               -- but defensively we take MIN so a stale schema doesn't
+               -- crash the aggregate.
+               BOOL_AND(o.neg_risk)                AS neg_risk,
+               MIN(o.maker_fee_rate)               AS maker_fee_rate,
+               MIN(o.tick_size)                    AS tick_size,
+               MIN(o.min_order_size)               AS min_order_size,
+               SUM(o.size::numeric)                AS total_opened,
+               SUM(o.size::numeric * o.price::numeric) AS weighted_notional,
+               MIN(o.timestamp)                    AS first_filled_at,
+               MAX(o.timestamp)                    AS last_filled_at
+        FROM position_opened_events o
+        GROUP BY o.token_id, o.market_id
+      `);
+
+      // Subtract total dumped per token, then emit live positions only.
+      const dumpedRows = await db.execute<{
+        token_id: string;
+        total_dumped: string;
+      }>(sql`
+        SELECT token_id, SUM(size::numeric) AS total_dumped
+        FROM position_dumped_events
+        GROUP BY token_id
+      `);
+      const dumpedByToken = new Map<string, number>(
+        dumpedRows.map((r) => [r.token_id, Number(r.total_dumped)]),
+      );
+
+      const toDate = (v: Date | string): Date =>
+        v instanceof Date ? v : new Date(v);
+
+      const positions: OpenPosition[] = [];
+      for (const r of rows) {
+        const totalOpened = Number(r.total_opened);
+        const totalDumped = dumpedByToken.get(r.token_id) ?? 0;
+        const size = totalOpened - totalDumped;
+        if (size <= 0) continue;
+        const avgFillPrice =
+          totalOpened > 0 ? Number(r.weighted_notional) / totalOpened : 0;
+        positions.push({
+          marketId: r.market_id as OpenPosition["marketId"],
+          tokenId: r.token_id as OpenPosition["tokenId"],
+          negRisk: r.neg_risk,
+          makerFeeRate: r.maker_fee_rate,
+          tickSize: Number(r.tick_size),
+          minOrderSize: Number(r.min_order_size),
+          size,
+          avgFillPrice,
+          firstFilledAt: toDate(r.first_filled_at),
+          lastFilledAt: toDate(r.last_filled_at),
+        });
+      }
+      return positions;
     },
 
     // ── Market Runtime State (actual state) ───────────────────
@@ -690,7 +795,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         createdAt: r.createdAt,
         depthShieldMultiplier: r.depthShieldMultiplier,
         depthShieldMinUsdc: r.depthShieldMinUsdc,
-        maxDumpSlippage: r.maxDumpSlippage,
+        stopLossThreshold: r.stopLossThreshold,
         totalCapital: r.totalCapital,
         bypassMinOrderSizeCheck: r.bypassMinOrderSizeCheck,
         orderSizingTolerancePct: r.orderSizingTolerancePct ?? null,
@@ -706,7 +811,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         tickIntervalMs: r.tickIntervalMs,
         unwindIntervalMs: r.unwindIntervalMs,
         periodicRepostIntervalMs: r.periodicRepostIntervalMs ?? null,
-        passiveUnwindTimeoutMs: r.passiveUnwindTimeoutMs ?? null,
       };
     },
 
@@ -717,7 +821,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           createdAt: new Date(),
           depthShieldMultiplier: cfg.depthShieldMultiplier,
           depthShieldMinUsdc: cfg.depthShieldMinUsdc,
-          maxDumpSlippage: cfg.maxDumpSlippage,
+          stopLossThreshold: cfg.stopLossThreshold,
           totalCapital: cfg.totalCapital,
           bypassMinOrderSizeCheck: cfg.bypassMinOrderSizeCheck,
           orderSizingTolerancePct: cfg.orderSizingTolerancePct ?? null,
@@ -733,7 +837,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           tickIntervalMs: cfg.tickIntervalMs,
           unwindIntervalMs: cfg.unwindIntervalMs,
           periodicRepostIntervalMs: cfg.periodicRepostIntervalMs ?? null,
-          passiveUnwindTimeoutMs: cfg.passiveUnwindTimeoutMs ?? null,
         })
         .returning({ id: schema.botConfig.id });
       return rows[0]!.id;

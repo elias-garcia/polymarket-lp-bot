@@ -22,46 +22,53 @@ function bids(levels: [number, number][]): OrderbookLevel[] {
 // Book after fill:
 //   bids = [{ price: 0.10, size: 5673 }]   ← only remaining bid was a 10¢ stub
 //
-// Old behaviour (the bug):
-//   dumpPrice = levels[levels.length - 1].price   → 0.10
-//   FAK SELL 5673 @ 0.10 filled immediately
-//   Realized loss: (0.52 - 0.10) × 5673 = $2,382.66
+// Pre-scan behaviour (the primary fix):
+//   hasSufficientDumpLiquidity: only one price level → returns false → market
+//   skipped at scan time. The bot never enters the market in the first place,
+//   so the catastrophic-dump scenario never materializes.
 //
-// New behaviour (the fix):
-//   selectDumpPrice:          bestBid=0.10 < minAcceptable=0.39 → abort → ASK-only unwind
-//   hasSufficientDumpLiquidity: only one price level → returns false → market skipped at scan time
-//
-// These two tests are the canonical regression guard for that incident.
-// They MUST never be deleted.
+// If we DID end up in this position (e.g. the book evaporated post-entry),
+// stop-loss semantics mean we dump anyway — the alternative is holding
+// worthless inventory. The hard safety floor (fillPrice × 0.5 = 0.26) stops
+// the dump from clearing through the 10¢ stub, capping the realized loss at
+// the floor price rather than the stub price.
 
 describe("regression: Shymanovich market dump incident", () => {
-  // Exact book state when executeDump ran: bot's own 0.52 BUY was consumed by the
-  // fill, leaving only the lone 10¢ stub.
+  // Exact book state when executeDump ran: bot's own 0.52 BUY was consumed by
+  // the fill, leaving only the lone 10¢ stub.
   const incidentBook: OrderbookLevel[] = [{ price: 0.10, size: 5673 }];
-  const FILL_PRICE      = 0.52;
-  const MAX_SLIPPAGE    = 0.25;   // config.unwind.maxDumpSlippage
-  const MIN_ACCEPTABLE  = FILL_PRICE * (1 - MAX_SLIPPAGE); // 0.39
+  const FILL_PRICE       = 0.52;
+  const MAX_SLIPPAGE     = 0.25;  // scan-time dump-liquidity check
 
-  it("selectDumpPrice aborts — bestBid(0.10) < minAcceptable(0.39)", () => {
-    const result = selectDumpPrice(incidentBook, FILL_PRICE, MAX_SLIPPAGE);
-    expect(result.proceed).toBe(false);
-    if (!result.proceed) {
-      expect(result.reason).toBe("slippage_exceeded");
-      expect(result.bestPrice).toBe(0.10);
-    }
-    // Confirm the loss the old code would have caused is non-trivial.
-    const oldDumpPrice = incidentBook[incidentBook.length - 1]!.price; // 0.10
-    const impliedLoss  = (FILL_PRICE - oldDumpPrice) * incidentBook[0]!.size;
-    expect(oldDumpPrice).toBe(0.10);
-    expect(impliedLoss).toBeCloseTo(2382.66, 1); // $2,382.66
-  });
+  // Panic-triggered floor computed by the engine as
+  // fillPrice × (1 − stopLossThreshold − maxDumpSlippage).
+  // With stopLoss=0.10 and slippage=0.05, floor = 0.52 × 0.85 = 0.442.
+  const PANIC_FLOOR = FILL_PRICE * (1 - 0.10 - 0.05);
 
   it("hasSufficientDumpLiquidity rejects — only one price level, market should be skipped at scan time", () => {
     expect(hasSufficientDumpLiquidity(incidentBook, MAX_SLIPPAGE)).toBe(false);
   });
 
-  it("minAcceptable floor is correct for the incident parameters", () => {
-    expect(MIN_ACCEPTABLE).toBeCloseTo(0.39, 10);
+  it("selectDumpPrice refuses on panic path — bestBid(0.10) << floor(0.442)", () => {
+    const result = selectDumpPrice(incidentBook, PANIC_FLOOR);
+    expect(result.proceed).toBe(false);
+    if (!result.proceed) {
+      expect(result.reason).toBe("slippage_exceeded");
+      expect(result.bestPrice).toBe(0.10);
+    }
+  });
+
+  it("selectDumpPrice with floor=0 (forced-exit path) proceeds — sweeps the stub", () => {
+    // Forced paths (pre-event timeout, market-removed, fallback) pass floor=0
+    // so the dump always executes. Here we accept the 10¢ fill because the
+    // alternative is stranded inventory past a deadline.
+    const result = selectDumpPrice(incidentBook, 0);
+    expect(result.proceed).toBe(true);
+    if (result.proceed) {
+      expect(result.dumpPrice).toBe(0.10);
+      expect(result.bestPrice).toBe(0.10);
+      expect(result.floorClamped).toBe(false);
+    }
   });
 });
 
@@ -197,14 +204,22 @@ describe("orderbook sort direction (mirrors getOrderbook contract)", () => {
   });
 });
 
-// ─── selectDumpPrice ─────────────────────────────────────────────────────────
+// ─── selectDumpPrice (panic path + forced path) ─────────────────────────
+//
+// The caller computes a `floor` and passes it in:
+//   • Panic-triggered:  floor = fillPrice × (1 − stopLossThreshold − maxDumpSlippage)
+//   • Forced exit:      floor = 0
+//
+// Refuses with `slippage_exceeded` when bestBid < floor.
+// Otherwise dumpPrice = max(worstBid, floor); bids below floor are skipped
+// by the FAK's limit price.
 
 describe("selectDumpPrice", () => {
 
-  // ── Empty book ─────────────────────────────────────────────────────────────
+  // ── Empty book ─────────────────────────────────────────────────────────
 
-  it("aborts when the bid book is empty", () => {
-    const result = selectDumpPrice([], 0.52, 0.25);
+  it("empty book → empty_book refusal", () => {
+    const result = selectDumpPrice([], 0.4);
     expect(result.proceed).toBe(false);
     if (!result.proceed) {
       expect(result.reason).toBe("empty_book");
@@ -212,114 +227,118 @@ describe("selectDumpPrice", () => {
     }
   });
 
-  // ── The actual incident ────────────────────────────────────────────────────
+  // ── Panic path refusals ────────────────────────────────────────────────
 
-  it("aborts when only a 10¢ stub bid exists in a 52¢ market (Shymanovich scenario)", () => {
-    // fillPrice=0.52, maxSlippage=0.25 → minAcceptable=0.39. bestBid=0.10 < 0.39 → abort.
-    const result = selectDumpPrice(bids([[0.10, 5673]]), 0.52, 0.25);
+  it("refuses when bestBid is one tick below the floor (slippage_exceeded)", () => {
+    // floor = 0.40, bestBid = 0.39. Refuse.
+    const result = selectDumpPrice(bids([[0.39, 100], [0.10, 50]]), 0.40);
     expect(result.proceed).toBe(false);
     if (!result.proceed) {
       expect(result.reason).toBe("slippage_exceeded");
-      expect(result.bestPrice).toBe(0.10);
+      expect(result.bestPrice).toBe(0.39);
     }
   });
 
-  // ── Boundary conditions ────────────────────────────────────────────────────
-
-  it("proceeds when bestBid is exactly at the slippage boundary", () => {
-    // minAcceptable = 0.52 * 0.75 = 0.39. bestBid = 0.39, NOT < 0.39 → proceeds.
-    const result = selectDumpPrice(bids([[0.39, 100], [0.10, 50]]), 0.52, 0.25);
-    expect(result.proceed).toBe(true);
-  });
-
-  it("aborts when bestBid is one tick below the slippage boundary", () => {
-    // minAcceptable = 0.39. bestBid = 0.38 < 0.39 → abort.
-    const result = selectDumpPrice(bids([[0.38, 100], [0.10, 50]]), 0.52, 0.25);
+  it("refuses when only a deep stub exists (panic path)", () => {
+    // Shymanovich-shaped book on panic path: floor=0.442, bestBid=0.10 → refuse.
+    const result = selectDumpPrice(bids([[0.10, 5673]]), 0.442);
     expect(result.proceed).toBe(false);
-    if (!result.proceed) expect(result.reason).toBe("slippage_exceeded");
   });
 
-  // ── Normal deep book: bestBid fine, stubs below floor ─────────────────────
+  // ── Panic path proceeds ────────────────────────────────────────────────
 
-  it("proceeds — uses worstBid as dumpPrice when all levels are above the floor", () => {
-    // Book: 0.49 (best), 0.45, 0.42 — all above floor of 0.39
-    const result = selectDumpPrice(bids([[0.49, 200], [0.45, 150], [0.42, 100]]), 0.52, 0.25);
+  it("proceeds at exact boundary: bestBid == floor is accepted (strict less-than refusal)", () => {
+    const result = selectDumpPrice(bids([[0.40, 100], [0.35, 50]]), 0.40);
     expect(result.proceed).toBe(true);
     if (result.proceed) {
-      expect(result.bestPrice).toBe(0.49);
-      expect(result.worstPrice).toBe(0.42);
-      // dumpPrice = max(0.42, 0.39) = 0.42
-      expect(result.dumpPrice).toBe(0.42);
+      expect(result.bestPrice).toBe(0.40);
+      expect(result.dumpPrice).toBe(0.40); // worstBid=0.35 < floor=0.40 → clamp
+      expect(result.floorClamped).toBe(true);
     }
   });
 
-  it("proceeds — clamps dumpPrice to floor when worstBid is a deep stub below minAcceptable", () => {
-    // Book: 0.49 (best), 0.10 (deep stub). bestBid=0.49 >= 0.39 → guard passes.
-    // dumpPrice = max(0.10, 0.39) = 0.39 — the 0.10 stub is NOT swept.
-    const result = selectDumpPrice(bids([[0.49, 200], [0.10, 50]]), 0.52, 0.25);
+  it("clamps dumpPrice to floor when worstBid is a deep stub", () => {
+    // bestBid=0.49, worstBid=0.10, floor=0.39. dumpPrice=max(0.10, 0.39)=0.39.
+    const result = selectDumpPrice(bids([[0.49, 200], [0.10, 50]]), 0.39);
     expect(result.proceed).toBe(true);
     if (result.proceed) {
       expect(result.bestPrice).toBe(0.49);
       expect(result.worstPrice).toBe(0.10);
-      expect(result.dumpPrice).toBe(0.39); // floored at minAcceptable
+      expect(result.dumpPrice).toBe(0.39);
+      expect(result.floorClamped).toBe(true);
     }
   });
 
-  it("proceeds — single level at bestBid, dumpPrice equals bestBid", () => {
-    // dumpPrice = max(0.45, 0.39) = 0.45
-    const result = selectDumpPrice(bids([[0.45, 500]]), 0.52, 0.25);
+  it("uses worstBid when full book is above floor (no clamp)", () => {
+    // Book: 0.49, 0.45, 0.42. floor=0.39. dumpPrice=max(0.42, 0.39)=0.42.
+    const result = selectDumpPrice(bids([[0.49, 200], [0.45, 150], [0.42, 100]]), 0.39);
+    expect(result.proceed).toBe(true);
+    if (result.proceed) {
+      expect(result.dumpPrice).toBe(0.42);
+      expect(result.floorClamped).toBe(false);
+    }
+  });
+
+  it("single-level book: dumpPrice equals that price (floor non-binding)", () => {
+    const result = selectDumpPrice(bids([[0.45, 500]]), 0.39);
     expect(result.proceed).toBe(true);
     if (result.proceed) {
       expect(result.dumpPrice).toBe(0.45);
       expect(result.bestPrice).toBe(0.45);
       expect(result.worstPrice).toBe(0.45);
+      expect(result.floorClamped).toBe(false);
     }
   });
 
-  // ── Sort direction correctness ─────────────────────────────────────────────
-  // Proves that reading bids[0] as bestBid depends entirely on correct sort order.
-  // If getOrderbook returned bids in the wrong order (lowest first), the guard
-  // would see the worst bid as the "best" and could abort safe dumps or allow
-  // catastrophic ones.
+  // ── Forced-exit path (floor = 0) ───────────────────────────────────────
 
-  it("correctly sorted bids[0]=highest → guard passes for a viable book", () => {
-    const correctSort = bids([[0.49, 200], [0.10, 50]]); // [0.49, 0.10]
-    expect(correctSort[0]!.price).toBe(0.49);
-    const result = selectDumpPrice(correctSort, 0.52, 0.25);
-    expect(result.proceed).toBe(true); // bestBid=0.49 >= minAcceptable=0.39
-  });
-
-  it("wrongly sorted bids[0]=lowest → guard mis-fires on a viable book", () => {
-    // If the array were accidentally reversed (wrong sort), bestBid would be 0.10
-    // and the guard would incorrectly abort a book that actually has a 0.49 bid.
-    const wrongSort = bids([[0.49, 200], [0.10, 50]]).reverse(); // [0.10, 0.49]
-    expect(wrongSort[0]!.price).toBe(0.10);
-    const result = selectDumpPrice(wrongSort, 0.52, 0.25);
-    expect(result.proceed).toBe(false); // mis-fires — proves sort direction is load-bearing
-  });
-
-  // ── Edge cases ─────────────────────────────────────────────────────────────
-
-  it("maxSlippage=0 — proceeds only when bestBid equals fillPrice exactly", () => {
-    const atFill = selectDumpPrice(bids([[0.52, 100]]), 0.52, 0);
-    expect(atFill.proceed).toBe(true);
-
-    const belowFill = selectDumpPrice(bids([[0.51, 100]]), 0.52, 0);
-    expect(belowFill.proceed).toBe(false);
-  });
-
-  it("low fill price market (10¢) — computes floor correctly and clamps deep stub", () => {
-    // fillPrice=0.10, maxSlippage=0.25 → minAcceptable=0.075
-    // bestBid=0.09 >= 0.075 → proceed; worstBid=0.05 < 0.075 → floor clamp
-    const result = selectDumpPrice(bids([[0.09, 100], [0.05, 50]]), 0.10, 0.25);
+  it("floor=0 always proceeds and sweeps to worstBid (no refusal)", () => {
+    // Pre-event / market-removed path. Accept any fill to get out.
+    const result = selectDumpPrice(bids([[0.49, 200], [0.10, 50]]), 0);
     expect(result.proceed).toBe(true);
-    if (result.proceed) expect(result.dumpPrice).toBeCloseTo(0.075);
+    if (result.proceed) {
+      expect(result.dumpPrice).toBe(0.10);
+      expect(result.floorClamped).toBe(false);
+    }
   });
 
-  it("low fill price market — aborts when even the best bid is below the floor", () => {
-    // fillPrice=0.10, maxSlippage=0.25 → minAcceptable=0.075. bestBid=0.07 < 0.075 → abort.
-    const result = selectDumpPrice(bids([[0.07, 100]]), 0.10, 0.25);
-    expect(result.proceed).toBe(false);
+  it("floor=0 with only a 10¢ stub: proceed at 0.10 (forced exit)", () => {
+    const result = selectDumpPrice(bids([[0.10, 5673]]), 0);
+    expect(result.proceed).toBe(true);
+    if (result.proceed) expect(result.dumpPrice).toBe(0.10);
+  });
+
+  // ── Sort direction sanity ──────────────────────────────────────────────
+
+  it("bids[0]=highest assumption is load-bearing for bestPrice", () => {
+    const correctSort = bids([[0.49, 200], [0.10, 50]]);
+    expect(correctSort[0]!.price).toBe(0.49);
+    const result = selectDumpPrice(correctSort, 0.39);
+    expect(result.proceed).toBe(true);
+    if (result.proceed) expect(result.bestPrice).toBe(0.49);
+  });
+
+  it("wrongly sorted bids would mis-fire the refusal guard", () => {
+    // If the array were reversed (lowest first), bestPrice would be 0.10
+    // and the guard would incorrectly refuse an otherwise-viable book.
+    const wrongSort = bids([[0.49, 200], [0.10, 50]]).reverse();
+    expect(wrongSort[0]!.price).toBe(0.10);
+    const result = selectDumpPrice(wrongSort, 0.39);
+    expect(result.proceed).toBe(false); // incorrect refusal — proves sort matters
+  });
+
+  // ── Low-priced markets scale correctly ─────────────────────────────────
+
+  it("low fill price (10¢): floor and clamp scale down proportionally", () => {
+    // fillPrice=0.10, stopLoss=0.10, slippage=0.05 → floor ≈ 0.085.
+    // bestBid=0.09 ≥ 0.085 → proceed. worstBid=0.05 < 0.085 → clamp to 0.085.
+    const floor = 0.10 * (1 - 0.10 - 0.05);
+    const result = selectDumpPrice(bids([[0.09, 100], [0.05, 50]]), floor);
+    expect(result.proceed).toBe(true);
+    if (result.proceed) {
+      expect(result.dumpPrice).toBeCloseTo(0.085, 10);
+      expect(result.floorClamped).toBe(true);
+    }
   });
 });
 
@@ -561,9 +580,13 @@ describe("regression: Jarry/Moeller dump rejected — taker_amount precision", (
     expect(() => ceilToTick(0.5, -0.01)).toThrow();
   });
 
-  it("selectDumpPrice proceeds — bestBid(0.41) > minAcceptable(~0.3997)", () => {
+  it("selectDumpPrice proceeds — bestBid(0.41) > floor(~0.3997)", () => {
+    // floor = fillPrice × (1 − MAX_SLIPPAGE) = 0.41 × 0.975 = 0.39975.
+    // bestBid=0.41 above the floor, worstBid=0.39 below → dumpPrice clamped
+    // to ~0.3997 which after ceilToCent becomes 0.40.
+    const floor = FILL_PRICE * (1 - MAX_SLIPPAGE);
     const book = bids([[0.41, 4.32], [0.40, 2131.09], [0.39, 3891.06]]);
-    const result = selectDumpPrice(book, FILL_PRICE, MAX_SLIPPAGE);
+    const result = selectDumpPrice(book, floor);
     expect(result.proceed).toBe(true);
     if (result.proceed) {
       // Raw dumpPrice is a sub-cent float; after ceilToCent it becomes 0.40

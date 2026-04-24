@@ -9,6 +9,7 @@ import type { TokenId, MarketId } from "../domain/market";
 import type { OpenPosition } from "../domain/position";
 import type { Engine } from "./index";
 import { selectDumpPrice, ceilToTick, floorDumpSize, type OrderbookLevel } from "../pure/dump";
+import { computePassivePrice, computePanicTrigger } from "../pure/unwind-price";
 
 /**
  * Unwind Engine (LP — drain open positions).
@@ -16,10 +17,18 @@ import { selectDumpPrice, ceilToTick, floorDumpSize, type OrderbookLevel } from 
  * Two-phase unwind, chosen per-tick per-position:
  *
  *   Phase 1 — passive ASK (preferred):
- *     Post a GTC postOnly SELL at max(bestAsk − 1 tick, fillPrice) for the
- *     remaining position. Re-quote when the target tick moves. Fills flow
- *     through the fill-handler's normal MATCHED → MINED → CONFIRMED pipeline
- *     and emit position:dumped + lp:dump-completed when CONFIRMED.
+ *     Post a GTC postOnly SELL at max(bestAsk − 1 tick, bestBid + 1 tick) for
+ *     the remaining position — tick-improves when the spread is wider than
+ *     one tick, joins the bestAsk queue otherwise. The bestBid + tick floor
+ *     is cross-protection: any price ≤ bestBid would be a taker.
+ *     Re-quote when the target tick moves. Fills flow through the
+ *     fill-handler's normal MATCHED → MINED → CONFIRMED pipeline and emit
+ *     position:dumped + lp:dump-completed when CONFIRMED.
+ *
+ *     Note: there is intentionally no avgFillPrice floor. The passive leg
+ *     may fill below entry — the stop-loss threshold enforces the real
+ *     downside limit by escalating to Phase 2 FAK before the loss grows
+ *     unbounded.
  *
  *   Phase 2 — FAK fallback:
  *     Sign a FAK SELL and sweep the bid book down to the slippage floor.
@@ -28,10 +37,11 @@ import { selectDumpPrice, ceilToTick, floorDumpSize, type OrderbookLevel } from 
  *     not the maker-order path.
  *
  * Escalation triggers (Phase 1 → Phase 2):
- *   • passiveUnwindTimeoutMs elapsed since the position's first fill
- *   • panic: bestBid < avgFillPrice × (1 − maxDumpSlippage)
+ *   • Pre-event buffer: now ≥ eventStartTime − preEventFakBufferMs
+ *   • Fallback timeout: eventStartTime null AND elapsed ≥ fallbackAbsoluteTimeoutMs
+ *   • Stop-loss: bestBid < avgFillPrice × (1 − stopLossThreshold)
  *   • market:removed (pre-game cutoff, reward end, etc.)
- *   • passiveUnwindTimeoutMs ≤ 0 (feature disabled → FAK only)
+ *   • preEventFakBufferMs ≤ 0 (feature disabled → FAK only)
  *
  * When a Phase-2 FAK is about to be signed, any tracked passive ASK is
  * cancelled first so we don't race ourselves. The passive-ask map is
@@ -57,16 +67,35 @@ export type UnwindEngineDeps = {
   log: LogAdapter;
   /** Tick interval for the unwind loop in milliseconds. */
   intervalMs: number;
-  /** Max acceptable loss vs. avgFillPrice when selecting a dump price (0–1). */
+  /**
+   * Stop-loss threshold (0–1). When bestBid drops below avgFillPrice ×
+   * (1 − stopLossThreshold), the engine escalates the passive ASK to a
+   * Phase-2 FAK. This is the *trigger*; `maxDumpSlippage` governs what
+   * prices the FAK will accept past the trigger.
+   *
+   * Taker fees are not folded in; maker rebates offset them on net.
+   */
+  stopLossThreshold: number;
+  /**
+   * Execution slippage tolerance past the stop-loss trigger (0–1). When a
+   * stop-loss-triggered FAK's bestBid is below fillPrice × (1 − stopLoss −
+   * maxDumpSlippage), the FAK refuses this tick (waits for book recovery).
+   * Forced exits (pre-event timeout, market-removed, fallback) bypass this
+   * and sweep the book at any price.
+   */
   maxDumpSlippage: number;
   /**
-   * Time budget (ms) for the Phase-1 passive ASK. When the elapsed time since
-   * the position's first fill exceeds this, we escalate to a Phase-2 FAK on
-   * the next tick regardless of current book quality.
-   * Pass a non-positive value to disable Phase 1 entirely (FAK-only mode,
-   * useful for tests and aggressive configurations).
+   * Pre-event FAK buffer (ms). When `now >= eventStart − preEventFakBufferMs`
+   * and the position is still open, we escalate to a Phase-2 FAK on the next
+   * tick regardless of book quality or stop-loss state.
+   * Pass a non-positive value to disable Phase 1 entirely (FAK-only mode).
    */
-  passiveUnwindTimeoutMs: number;
+  preEventFakBufferMs: number;
+  /**
+   * Fallback elapsed timeout (ms) used only when the market's `eventStartTime`
+   * is null. Compared against `now − firstFilledAt` as a conservative cap.
+   */
+  fallbackAbsoluteTimeoutMs: number;
 };
 
 type PassiveAsk = Readonly<{
@@ -85,8 +114,10 @@ export function createUnwindEngine({
   notifier,
   log,
   intervalMs,
+  stopLossThreshold,
   maxDumpSlippage,
-  passiveUnwindTimeoutMs,
+  preEventFakBufferMs,
+  fallbackAbsoluteTimeoutMs,
 }: UnwindEngineDeps): Engine {
   /** Tokens currently being FAK'd. Cleared in finally. */
   const inFlightFaks = new Set<TokenId>();
@@ -106,9 +137,91 @@ export function createUnwindEngine({
   /** Reverse index: orderId → tokenId, for the order:cancelled listener. */
   const orderIdToToken = new Map<string, TokenId>();
 
+  /**
+   * Consecutive Phase-1 sign-or-post failures per token. Reset to 0 on a
+   * successful post. When the count crosses ALERT_AFTER_FAILURES, a
+   * telegram notification is sent (exactly once per breach — we store
+   * the "already alerted" state under a second map keyed by tokenId).
+   *
+   * Previously Phase 1 post failures were swallowed silently with the
+   * reasoning that retries would recover. They do, for transient
+   * failures — but a persistent error (nonce desync, auth token
+   * expired, signing exception) is invisible end-to-end: the position
+   * sits, the passive SELL is never re-posted, no alert fires, and the
+   * market waits until the 90-minute Phase-2 timeout. This counter
+   * turns that into an operator alert within ~15 seconds (3 ticks).
+   */
+  const phase1FailureCount = new Map<TokenId, number>();
+  const phase1AlertSent = new Set<TokenId>();
+  const ALERT_AFTER_FAILURES = 3;
+
+  function recordPhase1Success(tokenId: TokenId): void {
+    phase1FailureCount.delete(tokenId);
+    phase1AlertSent.delete(tokenId);
+  }
+
+  // ── Lifecycle notifications (task #82) ──────────────────────────
+  //
+  // Scope rules:
+  //  • Phase 1 start — once per (tokenId) on the FIRST successful passive
+  //    post. Silenced on reprice so the telegram channel doesn't flood.
+  //  • Phase 2 FAK trigger — fires every time runPhase2Fak signs. Includes
+  //    reason (panic / pre_event / fallback / market_removed) + expected
+  //    net (fee-adjusted worst-bid × size).
+  //  • Unwind complete — fires when a position:dumped event drives the
+  //    position's remaining size to ≤ 0 (state reducer has dropped it).
+  //    Includes realized net P&L aggregated by the `positionLedger` map.
+  //
+  // A small in-memory ledger tracks per-position cumulative-dumped amounts
+  // so the completion message can report realized P&L without re-querying
+  // the DB. Populated on position:opened + position:dumped bus events.
+  const phase1StartNotified = new Set<TokenId>();
+  type Ledger = {
+    marketId: MarketId;
+    avgFillPrice: number;
+    openedSize: number;
+    dumpedSize: number;
+    dumpedUsdc: number;
+    firstFilledAt: Date;
+  };
+  const positionLedger = new Map<TokenId, Ledger>();
+
+  function recordPhase1Failure(
+    tokenId: TokenId,
+    marketId: string,
+    stage: "sign" | "cancel" | "post",
+    size: number,
+    price: number | null,
+    err: unknown,
+  ): void {
+    const msg = err instanceof Error ? err.message : String(err);
+    const stack = err instanceof Error ? err.stack : undefined;
+    const count = (phase1FailureCount.get(tokenId) ?? 0) + 1;
+    phase1FailureCount.set(tokenId, count);
+    log.error(
+      { tokenId, marketId, stage, size, price, consecutiveFailures: count, err: msg, stack },
+      `Unwind Phase 1: ${stage} failed (attempt ${count.toString()})`,
+    );
+    // Fire telegram once per streak — further failures beyond this
+    // threshold stay silent until the counter resets via a success.
+    if (count >= ALERT_AFTER_FAILURES && !phase1AlertSent.has(tokenId)) {
+      phase1AlertSent.add(tokenId);
+      void notifier.notify(
+        `🚨 <b>Unwind stuck</b> — Phase 1 ${stage} has failed ${count.toString()}× in a row\n` +
+          `market: <code>${marketId}</code>\n` +
+          `token: <code>${tokenId}</code>\n` +
+          `size: ${size.toFixed(2)}\n` +
+          (price !== null ? `price: ${price.toFixed(4)}\n` : "") +
+          `error: ${msg}\n` +
+          `The position will sit until the Phase-2 timeout kicks in. ` +
+          `Check logs above this alert for the full stack trace.`,
+      );
+    }
+  }
+
   let timer: NodeJS.Timeout | undefined;
 
-  const passiveDisabled = !(passiveUnwindTimeoutMs > 0);
+  const passiveDisabled = !(preEventFakBufferMs > 0);
 
   // ─── Event listeners (escalation + passive-ask bookkeeping) ─────────
 
@@ -136,6 +249,67 @@ export function createUnwindEngine({
       { orderId: event.orderId, tokenId, reason: event.reason },
       "Unwind: passive ASK cancelled — map entry cleared",
     );
+  }
+
+  // ── Lifecycle listeners (for ledger + completion notification) ──
+
+  function onPositionOpened(event: BotEvents["position:opened"][0]): void {
+    const existing = positionLedger.get(event.tokenId as TokenId);
+    if (existing !== undefined) {
+      // Position grew — accumulate opened size and adjust avg fill.
+      const newOpened = existing.openedSize + event.size;
+      const newAvg =
+        (existing.avgFillPrice * existing.openedSize + event.price * event.size) / newOpened;
+      existing.openedSize = newOpened;
+      existing.avgFillPrice = newAvg;
+    } else {
+      positionLedger.set(event.tokenId as TokenId, {
+        marketId: event.marketId as MarketId,
+        avgFillPrice: event.price,
+        openedSize: event.size,
+        dumpedSize: 0,
+        dumpedUsdc: 0,
+        firstFilledAt: event.timestamp,
+      });
+    }
+  }
+
+  function onPositionDumped(event: BotEvents["position:dumped"][0]): void {
+    const tokenId = event.tokenId as TokenId;
+    const ledger = positionLedger.get(tokenId);
+    if (ledger === undefined) return;
+    ledger.dumpedSize += event.size;
+    ledger.dumpedUsdc += event.size * event.dumpPrice;
+
+    // Position drained if the bot's state no longer tracks this token (the
+    // reducer dropped it below dust). We also double-check by comparing
+    // opened vs. dumped — if we've dumped >= opened, the unwind is done.
+    const stillOpen = store.getState().openPositions[tokenId] !== undefined;
+    const drained = !stillOpen || ledger.dumpedSize >= ledger.openedSize - 1e-9;
+    if (!drained) return;
+
+    // Completion telegram: realized P&L on this drain.
+    const realizedUsdc = ledger.dumpedUsdc - ledger.openedSize * ledger.avgFillPrice;
+    const realizedPct =
+      ledger.avgFillPrice > 0
+        ? realizedUsdc / (ledger.openedSize * ledger.avgFillPrice)
+        : 0;
+    const outcomeEmoji = realizedUsdc >= 0 ? "🟢" : "🔴";
+    const signSymbol = realizedUsdc >= 0 ? "+" : "";
+    const avgDumpPrice =
+      ledger.dumpedSize > 0 ? ledger.dumpedUsdc / ledger.dumpedSize : ledger.avgFillPrice;
+    void notifier.notify(
+      `${outcomeEmoji} <b>Unwind complete</b>\n` +
+        `market: <code>${ledger.marketId}</code>\n` +
+        `token: <code>${tokenId}</code>\n` +
+        `size: ${ledger.openedSize.toFixed(2)} @ avg ${ledger.avgFillPrice.toFixed(4)}\n` +
+        `dumped: ${ledger.dumpedSize.toFixed(2)} @ avg ${avgDumpPrice.toFixed(4)}\n` +
+        `realized P&amp;L: <b>${signSymbol}${realizedUsdc.toFixed(2)} USDC</b> ` +
+        `(${signSymbol}${(realizedPct * 100).toFixed(2)}%)`,
+    );
+
+    positionLedger.delete(tokenId);
+    phase1StartNotified.delete(tokenId);
   }
 
   // ─── Tick loop ──────────────────────────────────────────────────────
@@ -187,30 +361,78 @@ export function createUnwindEngine({
     }
 
     // ── Decide Phase 1 vs Phase 2 ───────────────────────────────────
-    const bestBid = bids[0]?.price;
-    const panicThreshold = avgFillPrice * (1 - maxDumpSlippage);
-    const panic = bestBid !== undefined && bestBid < panicThreshold;
-    const elapsed = Date.now() - firstFilledAt.getTime();
-    const timedOut = passiveUnwindTimeoutMs > 0 && elapsed >= passiveUnwindTimeoutMs;
+    // Depth-aware stop-loss: walk the bid book for dumpSize tokens and compare
+    // the volume-weighted avg clearing price against the floor. Comparing
+    // bestBid alone is optimistic when the top of the book is thin — a
+    // 100-token bestBid followed by deeper levels at worse prices drags the
+    // real execution avg below bestBid. See pure/unwind-price.ts.
+    const { panic, floor: panicFloor, walkedAvg, allFilled: walkFilled } =
+      computePanicTrigger(bids, dumpSize, avgFillPrice, stopLossThreshold);
+    // Decide whether we've entered the pre-event FAK window.
+    //
+    //   If market has an eventStartTime:
+    //     timedOut ⇔ now >= eventStart − preEventFakBufferMs
+    //
+    //   If eventStartTime is null (shouldn't happen for LP markets, but we
+    //   don't want to hold indefinitely):
+    //     timedOut ⇔ now − firstFilledAt >= fallbackAbsoluteTimeoutMs
+    //
+    // This replaces the fixed 90-minute Phase-1 cap. Two wins:
+    //   1. A position opened with 30 minutes till event start gets FAK'd
+    //      immediately instead of waiting out a stale 90-minute budget.
+    //   2. A position opened with 10 hours till event start keeps trying
+    //      passive for ~2 extra hours than the old 90-minute default.
+    //
+    // The marketConfig is read from state fresh each tick — reconciler seeds
+    // it at startup for FILL_TRIPPED positions, and live fills always have
+    // it present because the fill came from the same config.
+    const marketConfig = store.getState().marketConfigs[marketId];
+    const eventStartTime = marketConfig?.eventStartTime ?? null;
+    const now = Date.now();
+    let timedOut = false;
+    let timeoutReason: "pre_event" | "fallback" | "disabled" | "none" = "none";
+    if (passiveDisabled) {
+      timedOut = true;
+      timeoutReason = "disabled";
+    } else if (eventStartTime !== null) {
+      const eventStartMs = new Date(eventStartTime).getTime();
+      // Reject NaN defensively — malformed date strings shouldn't crash
+      // the tick loop.
+      if (Number.isFinite(eventStartMs) && now >= eventStartMs - preEventFakBufferMs) {
+        timedOut = true;
+        timeoutReason = "pre_event";
+      }
+    } else {
+      const elapsed = now - firstFilledAt.getTime();
+      if (elapsed >= fallbackAbsoluteTimeoutMs) {
+        timedOut = true;
+        timeoutReason = "fallback";
+      }
+    }
     const escalatedByEvent = escalated.has(tokenId);
 
-    if (passiveDisabled || panic || timedOut || escalatedByEvent) {
+    if (panic || timedOut || escalatedByEvent) {
       // Drop the escalation flag now that we're acting on it — if the FAK
       // partially fills, the next tick re-checks triggers from scratch.
       escalated.delete(tokenId);
       await runPhase2Fak(position, bids, dumpSize, {
-        panic, timedOut, escalatedByEvent, passiveDisabled,
+        panic, timedOut, escalatedByEvent,
+        timeoutReason,
+        panicFloor,
+        walkedAvg,
+        walkFilled,
       });
       return;
     }
 
-    await runPhase1Passive(position, asks, dumpSize);
+    await runPhase1Passive(position, bids, asks, dumpSize);
   }
 
   // ─── Phase 1: passive ASK ───────────────────────────────────────────
 
   async function runPhase1Passive(
     position: OpenPosition,
+    bids: ReadonlyArray<OrderbookLevel>,
     asks: ReadonlyArray<OrderbookLevel>,
     dumpSize: number,
   ): Promise<void> {
@@ -221,22 +443,22 @@ export function createUnwindEngine({
       return;
     }
 
-    // Target price: one tick inside the spread (improve on best ask by 1 tick
-    // → stays passive behind bestAsk), but never below our entry price.
+    // Target price delegated to `computePassivePrice` (pure helper):
+    //   price = max(bestAsk − tick, bestBid + tick, tickSize), ceil to grid.
     //
-    // If we're already at the best ask, there's nothing to improve — stay
-    // resting at bestAsk rather than crossing ourselves. `max(bestAsk − tick,
-    // fillPrice)` degrades gracefully when bestAsk ≈ fillPrice.
+    // See `pure/unwind-price.ts` for the full rationale. Summary: tick-improve
+    // on bestAsk when the spread is wider than one tick, else join the bestAsk
+    // queue. No avgFillPrice floor — the stop-loss threshold governs downside.
+    const priceResult = computePassivePrice(bids, asks, tickSize);
+    if (!priceResult.ok) {
+      log.warn(
+        { tokenId, marketId, bestAsk: asks[0]?.price, bestBid: bids[0]?.price, tickSize, reason: priceResult.reason },
+        "Unwind Phase 1: price target unavailable — skipping this tick",
+      );
+      return;
+    }
+    const desiredPrice = priceResult.price;
     const bestAsk = asks[0]!.price;
-    const rawPrice = Math.max(bestAsk - tickSize, avgFillPrice);
-    const desiredPrice = ceilToTick(rawPrice, tickSize);
-
-    // Cross-protection: if the computed price is at or below the best bid,
-    // the exchange will reject postOnly — skip this tick and re-evaluate.
-    // (Happens during crossed books or when avgFillPrice < bestBid.)
-    // The next tick's panic check will likely trigger Phase 2.
-    // selectDumpPrice isn't used here because this is passive, not a dump.
-    // We check against bid liquidity via the `panic` gate earlier.
 
     const existing = passiveAsks.get(tokenId);
     if (existing !== undefined && existing.price === desiredPrice && existing.size === dumpSize) {
@@ -257,11 +479,12 @@ export function createUnwindEngine({
           await clobAdapter.cancelOrder(existing.orderId);
           cancelledOk = true;
         } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          log.warn(
-            { orderId: existing.orderId, tokenId, err: msg },
-            "Unwind Phase 1: cancel of stale passive ASK failed — proceeding",
-          );
+          // Cancel failure counts against the streak but we still proceed
+          // to sign + post. A 404-equivalent cancel means the order may
+          // already be gone (CLOB/WS race); a real error means the book
+          // still has a stale SELL, which the bot will self-heal once the
+          // next POST succeeds (the exchange rejects duplicate orders).
+          recordPhase1Failure(tokenId, marketId, "cancel", dumpSize, existing.price, err);
         }
         if (cancelledOk) {
           // Emit for the audit trail (event-logger persists to
@@ -289,15 +512,7 @@ export function createUnwindEngine({
           feeRateBps: makerFeeRate,
         });
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        log.error({ tokenId, marketId, err: msg }, "Unwind Phase 1: sign failed");
-        void notifier.notify(
-          `⚠️ <b>Passive unwind failed</b> — signing error\n` +
-            `market: <code>${marketId}</code>\n` +
-            `token: <code>${tokenId}</code>\n` +
-            `size: ${dumpSize.toFixed(2)}\n` +
-            `error: ${msg}`,
-        );
+        recordPhase1Failure(tokenId, marketId, "sign", dumpSize, desiredPrice, err);
         return;
       }
 
@@ -313,15 +528,15 @@ export function createUnwindEngine({
           postOnly: true,
         });
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        log.error({ tokenId, marketId, err: msg }, "Unwind Phase 1: HTTP post failed");
-        // Suppress notifier spam here — Phase 1 post failures are transient
-        // and the next tick will retry. If we keep failing, a FAK escalation
-        // will eventually trip via timeout / panic.
+        recordPhase1Failure(tokenId, marketId, "post", dumpSize, desiredPrice, err);
         return;
       }
 
       const now = new Date();
+      // Successful post — clear the stuck-state counter. If a prior
+      // streak crossed the alert threshold, this also re-arms the
+      // alerter so a future streak will fire a fresh notification.
+      recordPhase1Success(tokenId);
       log.info(
         {
           tokenId,
@@ -334,6 +549,24 @@ export function createUnwindEngine({
         },
         "Unwind Phase 1: passive ASK posted",
       );
+
+      // Lifecycle telegram — first passive post for this position only.
+      // Reposts during reprice stay silent (would flood the channel).
+      if (!phase1StartNotified.has(tokenId)) {
+        phase1StartNotified.add(tokenId);
+        const impliedPnlPct =
+          avgFillPrice > 0 ? (desiredPrice - avgFillPrice) / avgFillPrice : 0;
+        const sign = impliedPnlPct >= 0 ? "+" : "";
+        void notifier.notify(
+          `📤 <b>Unwind started</b> — passive SELL posted\n` +
+            `market: <code>${marketId}</code>\n` +
+            `token: <code>${tokenId}</code>\n` +
+            `size: ${dumpSize.toFixed(2)}\n` +
+            `ask: ${desiredPrice.toFixed(4)} (bestAsk ${bestAsk.toFixed(4)})\n` +
+            `entry: ${avgFillPrice.toFixed(4)}\n` +
+            `implied P&amp;L if filled: <b>${sign}${(impliedPnlPct * 100).toFixed(2)}%</b>`,
+        );
+      }
 
       passiveAsks.set(tokenId, {
         orderId: response.orderId,
@@ -367,7 +600,19 @@ export function createUnwindEngine({
     position: OpenPosition,
     bids: ReadonlyArray<OrderbookLevel>,
     dumpSize: number,
-    triggers: { panic: boolean; timedOut: boolean; escalatedByEvent: boolean; passiveDisabled: boolean },
+    triggers: {
+      panic: boolean;
+      timedOut: boolean;
+      escalatedByEvent: boolean;
+      /** Why the timeout fired ("none" if it didn't). */
+      timeoutReason: "pre_event" | "fallback" | "disabled" | "none";
+      /** Stop-loss floor at trigger time (fillPrice × (1 − threshold)). */
+      panicFloor: number;
+      /** Walked avg clearing price for a full-size FAK, if the book had bids. */
+      walkedAvg: number | undefined;
+      /** Whether the walked book could fully absorb the position. */
+      walkFilled: boolean;
+    },
   ): Promise<void> {
     const { tokenId, marketId, size, avgFillPrice, negRisk, makerFeeRate, tickSize, minOrderSize } = position;
 
@@ -404,7 +649,22 @@ export function createUnwindEngine({
       }
 
       // ── Price selection ──────────────────────────────────────────
-      const decision = selectDumpPrice(bids, avgFillPrice, maxDumpSlippage);
+      // The floor depends on why we got here:
+      //   • Stop-loss-triggered (panic only): fillPrice × (1 − stopLoss −
+      //     maxDumpSlippage). Below that, selectDumpPrice refuses and we
+      //     wait for the book to recover (next tick re-evaluates).
+      //   • Forced paths (timedOut / escalatedByEvent): floor = 0. We must
+      //     exit regardless of book quality — the market event is too close
+      //     or the market is gone. Accept any bid.
+      //
+      // When both trigger types fire simultaneously (panic + timedOut), the
+      // forced path wins — timedOut dominates because the event clock is an
+      // external deadline we can't negotiate with.
+      const isForced = triggers.timedOut || triggers.escalatedByEvent;
+      const floor = isForced
+        ? 0
+        : avgFillPrice * (1 - stopLossThreshold - maxDumpSlippage);
+      const decision = selectDumpPrice(bids, floor);
       if (!decision.proceed) {
         log.info(
           {
@@ -413,11 +673,13 @@ export function createUnwindEngine({
             reason: decision.reason,
             bestPrice: decision.bestPrice,
             avgFillPrice,
-            maxDumpSlippage,
+            floor,
             size,
             triggers,
           },
-          "Unwind Phase 2: skipping this tick — dump price unacceptable",
+          decision.reason === "empty_book"
+            ? "Unwind Phase 2: skipping this tick — bid book empty"
+            : "Unwind Phase 2: skipping this tick — bestBid below slippage floor",
         );
         return;
       }
@@ -433,10 +695,47 @@ export function createUnwindEngine({
           dumpPrice,
           bestBid: decision.bestPrice,
           worstBid: decision.worstPrice,
+          floor,
+          floorClamped: decision.floorClamped,
           avgFillPrice,
           triggers,
         },
         "Unwind Phase 2: signing FAK SELL",
+      );
+
+      // Lifecycle telegram — fire on every FAK trigger with the reason.
+      // Rare (each firing is a stop-loss or timeout moment), so no throttling.
+      const primaryReason: string = triggers.escalatedByEvent
+        ? "market_removed"
+        : triggers.panic
+          ? "stop_loss"
+          : triggers.timeoutReason !== "none"
+            ? triggers.timeoutReason // "pre_event" / "fallback" / "disabled"
+            : "unknown";
+      const reasonEmoji =
+        primaryReason === "stop_loss" ? "🛑"
+        : primaryReason === "pre_event" ? "⏱️"
+        : primaryReason === "market_removed" ? "🪦"
+        : "⚠️";
+      // Expected net at the clearing price (worst bid or clamp), after taker fees.
+      const expectedNet = dumpPrice * dumpSize;
+      const costVsEntry = avgFillPrice * dumpSize - expectedNet;
+      const costPct = avgFillPrice > 0 ? costVsEntry / (avgFillPrice * dumpSize) : 0;
+      void notifier.notify(
+        `${reasonEmoji} <b>FAK triggered</b> — reason: <code>${primaryReason}</code>\n` +
+          `market: <code>${marketId}</code>\n` +
+          `token: <code>${tokenId}</code>\n` +
+          `size: ${dumpSize.toFixed(2)}\n` +
+          `entry: ${avgFillPrice.toFixed(4)} · bestBid: ${decision.bestPrice.toFixed(4)} · dumpPrice: ${dumpPrice.toFixed(4)}\n` +
+          (triggers.panic && triggers.walkedAvg !== undefined
+            ? `walked avg: ${triggers.walkedAvg.toFixed(4)} &lt; floor: ${triggers.panicFloor.toFixed(4)}` +
+              (triggers.walkFilled ? "" : " (book shallow — partial coverage)") +
+              `\n`
+            : "") +
+          (decision.floorClamped
+            ? `⚠ slippage floor binding — book deeper than tolerance, sweep clamped at ${floor.toFixed(4)}\n`
+            : "") +
+          `expected net: ${expectedNet.toFixed(2)} USDC (cost vs entry: -${costVsEntry.toFixed(2)} / -${(costPct * 100).toFixed(2)}%)`,
       );
 
       // ── Sign + POST FAK ─────────────────────────────────────────
@@ -557,6 +856,8 @@ export function createUnwindEngine({
     async start(): Promise<void> {
       bus.on("market:removed", onMarketRemoved);
       bus.on("order:cancelled", onOrderCancelled);
+      bus.on("position:opened", onPositionOpened);
+      bus.on("position:dumped", onPositionDumped);
 
       timer = setInterval(() => {
         void tick().catch((err: unknown) => {
@@ -567,7 +868,14 @@ export function createUnwindEngine({
         });
       }, intervalMs);
       log.info(
-        { intervalMs, maxDumpSlippage, passiveUnwindTimeoutMs, passiveDisabled },
+        {
+          intervalMs,
+          stopLossThreshold,
+          maxDumpSlippage,
+          preEventFakBufferMs,
+          fallbackAbsoluteTimeoutMs,
+          passiveDisabled,
+        },
         "Unwind engine started",
       );
     },
@@ -579,6 +887,8 @@ export function createUnwindEngine({
       }
       bus.removeListener("market:removed", onMarketRemoved);
       bus.removeListener("order:cancelled", onOrderCancelled);
+      bus.removeListener("position:opened", onPositionOpened);
+      bus.removeListener("position:dumped", onPositionDumped);
 
       // Best-effort cancel of tracked passive ASKs — the top-level
       // cancelAll() in the shutdown path is the ultimate safety net.
@@ -621,6 +931,10 @@ export function createUnwindEngine({
       escalated.clear();
       passiveAsks.clear();
       orderIdToToken.clear();
+      phase1FailureCount.clear();
+      phase1AlertSent.clear();
+      phase1StartNotified.clear();
+      positionLedger.clear();
       log.info({}, "Unwind engine stopped");
     },
   };

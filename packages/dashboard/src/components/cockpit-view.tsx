@@ -169,14 +169,13 @@ type CockpitData = {
   markets: MarketRow[];
   unwindingMarkets: UnwindRow[];
   /** Phase-2 (force-FAK) timeout budget from bot_config, in ms. */
-  passiveUnwindTimeoutMs: number;
+  preEventFakBufferMs: number;
   /**
-   * Phase-2 FAK slippage gate from bot_config. Dump is skipped when
-   * bestBid < avgFillPrice × (1 − maxDumpSlippage) — surfaced on the
-   * unwind card so operators understand why a past-timeout card may
-   * sit at "now" without a FAK firing.
+   * Stop-loss threshold from bot_config (0–1). When the best bid drops below
+   * avgFillPrice × (1 − threshold), the bot escalates passive → FAK. Surfaced
+   * on the unwind card so operators see the trigger.
    */
-  maxDumpSlippage: number;
+  stopLossThreshold: number;
   totals: Totals;
 };
 
@@ -738,7 +737,7 @@ function ActivityPanel({
 //   • Passive ASK detail + distance to best ask
 //   • Recent dumps w/ polygonscan tx links
 //
-// The countdown ticks client-side from firstFilledAt + passiveUnwindTimeoutMs
+// The countdown ticks client-side from eventStart − preEventFakBufferMs
 // (matches the bot's escalation clock in unwind-engine.ts — `now −
 // firstFilledAt ≥ timeoutMs`). postedAt is shown only as a cosmetic subtext
 // because cancel+repost resets it but does NOT reset the bot's timer.
@@ -764,14 +763,99 @@ function useNowMs(intervalMs = 1_000): number {
   return now;
 }
 
+/**
+ * Walk the bid book top-down, accumulating (size × price) until the requested
+ * token count is matched. Mirrors how a FAK SELL actually clears on Polymarket
+ * — the best bid is consumed first, then the next-best, etc. Returns the
+ * volume-weighted avg clearing price and whether the displayed book was deep
+ * enough to fully absorb the position.
+ *
+ * Used on the unwinding card's "FAK now" scenario: the previous naïve
+ * implementation used `bestBid × size`, which dramatically under-estimated
+ * the cost whenever the top of the book was thinner than the position.
+ */
+function walkBidsForSize(
+  bids: ReadonlyArray<{ price: number; size: number }>,
+  size: number,
+): { avgPrice: number; matchedSize: number; allFilled: boolean; worstPrice: number } {
+  let remaining = size;
+  let usdc = 0;
+  let matched = 0;
+  let worstPrice = bids[0]?.price ?? 0;
+  for (const bid of bids) {
+    if (remaining <= 0) break;
+    const take = Math.min(bid.size, remaining);
+    usdc += take * bid.price;
+    matched += take;
+    worstPrice = bid.price;
+    remaining -= take;
+  }
+  if (matched === 0) {
+    return { avgPrice: 0, matchedSize: 0, allFilled: false, worstPrice: 0 };
+  }
+  return {
+    avgPrice: usdc / matched,
+    matchedSize: matched,
+    allFilled: matched >= size - 1e-9,
+    worstPrice,
+  };
+}
+
+/**
+ * One row in the unwinding card's scenario table: a label on the left, a
+ * "$X (±Y%)" pair on the right. Colour tracks the sign of the P&L.
+ * Used for PnL @ Mid, Passive @ X, and FAK sweep.
+ */
+function ScenarioRow({
+  label,
+  pnlUsdc,
+  pnlPct,
+  sub,
+  emptyText = "—",
+}: {
+  label: React.ReactNode;
+  pnlUsdc: number | null;
+  pnlPct?: number | null;
+  sub?: string;
+  emptyText?: string;
+}): React.JSX.Element {
+  const colour =
+    pnlUsdc === null ? "text-muted-foreground"
+    : pnlUsdc >= 0   ? "text-emerald-600 dark:text-emerald-400"
+                     : "text-rose-600 dark:text-rose-400";
+  // fmtUsdc(...) strips the sign via Math.abs, so we prefix manually to keep
+  // negatives visible as "−$16.00 (−5.13%)" — colour alone isn't enough on
+  // accessibility-first renderers and doesn't print well to PDF.
+  const renderPair = (usdc: number, pct: number | null | undefined): string => {
+    const s = usdc >= 0 ? "+" : "−";
+    const dollars = `${s}${fmtUsdc(Math.abs(usdc))}`;
+    if (pct === null || pct === undefined) return dollars;
+    const pctStr = `${pct >= 0 ? "+" : "−"}${Math.abs(pct * 100).toFixed(2)}%`;
+    return `${dollars} (${pctStr})`;
+  };
+  return (
+    <div>
+      <div className="flex items-center justify-between">
+        <div className="text-muted-foreground">{label}</div>
+        <div className={cn("font-semibold tabular-nums", colour)}>
+          {pnlUsdc === null ? emptyText : renderPair(pnlUsdc, pnlPct)}
+        </div>
+      </div>
+      {sub !== undefined && (
+        <div className="text-[10px] text-muted-foreground pl-2">{sub}</div>
+      )}
+    </div>
+  );
+}
+
 function UnwindCard({
   row,
-  passiveUnwindTimeoutMs,
-  maxDumpSlippage,
+  preEventFakBufferMs,
+  stopLossThreshold,
 }: {
   row: UnwindRow;
-  passiveUnwindTimeoutMs: number;
-  maxDumpSlippage: number;
+  preEventFakBufferMs: number;
+  stopLossThreshold: number;
 }): React.JSX.Element {
   const {
     config,
@@ -781,20 +865,40 @@ function UnwindCard({
     openPosition,
     passiveAsk,
     recentDumps,
-    queueAheadUsdc,
   } = row;
 
   const now = useNowMs(1_000);
-  // Countdown basis = firstFilledAt, NOT passiveAsk.postedAt. Cancel+repost
-  // resets postedAt but does NOT reset the bot's escalation timer.
+  // Countdown target: earliest of (eventStart − buffer) and a fallback
+  // absolute cap from firstFilledAt. Mirrors the bot's trigger logic — a
+  // position opened already inside the pre-event window shows near-zero
+  // remaining immediately; a long-dated position counts down to the buffer
+  // boundary rather than a stale 90-minute budget.
+  //
+  // When the market has no eventStartTime we fall back to the old
+  // firstFilledAt + buffer display so the card still has a meaningful
+  // countdown (though in practice all LP markets carry event times).
   const firstFilledMs = new Date(openPosition.firstFilledAt).getTime();
   const elapsedMs = now - firstFilledMs;
-  const remainingMs = passiveUnwindTimeoutMs - elapsedMs;
+  const eventStartIso = config.eventStartTime;
+  const eventStartMs =
+    eventStartIso !== null && eventStartIso !== undefined
+      ? new Date(eventStartIso).getTime()
+      : null;
+  const preEventTriggerMs =
+    eventStartMs !== null && Number.isFinite(eventStartMs)
+      ? eventStartMs - preEventFakBufferMs
+      : firstFilledMs + preEventFakBufferMs;
+  const rawRemainingMs = preEventTriggerMs - now;
+  // Clamp negative values to 0 for display — the bot fires on the next tick
+  // regardless, so showing "−3m 14s" just confuses operators. The `tone`
+  // and `stopLossTripped` warnings still reflect the imminent-FAK state.
+  const remainingMs = Math.max(0, rawRemainingMs);
 
-  // Progress of the Phase-1 window: 0 = just filled, 1 = timed out.
+  // Progress: 0 when the position was first filled, 1 when trigger fires.
+  const totalWindowMs = preEventTriggerMs - firstFilledMs;
   const progress =
-    passiveUnwindTimeoutMs > 0
-      ? Math.min(1, Math.max(0, elapsedMs / passiveUnwindTimeoutMs))
+    totalWindowMs > 0
+      ? Math.min(1, Math.max(0, elapsedMs / totalWindowMs))
       : null;
 
   // Colour tone driven by time remaining. "imminent" = under 5m OR no ASK
@@ -821,32 +925,55 @@ function UnwindCard({
     midpoint !== null
       ? (midpoint - openPosition.avgFillPrice) * openPosition.size
       : null;
-
-  // If we FAK at the current best bid, the spread cost = (entry - bid) * size.
-  const spreadCostIfFakNow =
-    liveBestBid !== null
-      ? Math.max(
-          0,
-          (openPosition.avgFillPrice - liveBestBid) * openPosition.size,
-        )
+  const unrealizedPnlAtMidPct =
+    midpoint !== null && openPosition.avgFillPrice > 0
+      ? (midpoint - openPosition.avgFillPrice) / openPosition.avgFillPrice
       : null;
 
-  // Phase-2 FAK is gated by selectDumpPrice in the bot: if
-  // bestBid < avgFillPrice × (1 − maxDumpSlippage), the dump is skipped
-  // for that tick. Surface the gate when the countdown has expired so
-  // operators understand why a card sits at "now" with no FAK firing.
-  const dumpFloorPrice = openPosition.avgFillPrice * (1 - maxDumpSlippage);
-  const fakGatedBySlippage =
-    remainingMs <= 0 &&
-    liveBestBid !== null &&
-    liveBestBid < dumpFloorPrice;
-
-  // Distance from our passive ASK to the current best ask — useful for
-  // understanding where we sit in the queue.
-  const askDistance =
-    passiveAsk !== null && liveBestAsk !== null
-      ? passiveAsk.price - liveBestAsk
+  // ── P&L scenarios ────────────────────────────────────────────────
+  //
+  // "Passive" — what we'd realize if the currently-resting ASK fills organically.
+  // "FAK sweep" — what we'd realize if we FAK'd right now, walking the live bid
+  //    book top-down until our full position is matched (or the book exhausts).
+  //
+  // Taker fees are not subtracted: the maker rebate program pays back
+  // ~20–25% of maker notional, which on net dwarfs the 0.03–0.072% × p(1−p)
+  // per-FAK taker cost.
+  const passivePriceIfFilled = passiveAsk?.price ?? null;
+  const passivePnlUsdc =
+    passivePriceIfFilled !== null && openPosition.avgFillPrice > 0
+      ? (passivePriceIfFilled - openPosition.avgFillPrice) * openPosition.size
       : null;
+  const passivePnlPct =
+    passivePriceIfFilled !== null && openPosition.avgFillPrice > 0
+      ? (passivePriceIfFilled - openPosition.avgFillPrice) / openPosition.avgFillPrice
+      : null;
+
+  const fakWalk =
+    liveBook !== null && liveBook.bids.length > 0
+      ? walkBidsForSize(liveBook.bids, openPosition.size)
+      : null;
+  const fakAvgPrice = fakWalk !== null && fakWalk.matchedSize > 0 ? fakWalk.avgPrice : null;
+  // Realized $ cost and % — use the matched portion only. If the book can't
+  // fully absorb our size, the remainder stays open (next tick retries),
+  // so computing cost on `matchedSize` reflects the actual realized leg.
+  const fakPnlUsdc =
+    fakWalk !== null && fakAvgPrice !== null
+      ? (fakAvgPrice - openPosition.avgFillPrice) * fakWalk.matchedSize
+      : null;
+  const fakPnlPct =
+    fakAvgPrice !== null && openPosition.avgFillPrice > 0
+      ? (fakAvgPrice - openPosition.avgFillPrice) / openPosition.avgFillPrice
+      : null;
+
+  // Stop-loss trigger — mirrors the bot's `computePanicTrigger` logic so
+  // the UI warning fires at exactly the same moment the engine will escalate.
+  // Taker fees are intentionally NOT folded in (see the pure helper's docs):
+  // maker rebates net them out on our LP flow, so both bot and UI compare
+  // raw bestBid against the floor.
+  const stopLossFloor = openPosition.avgFillPrice * (1 - stopLossThreshold);
+  const stopLossTripped =
+    liveBestBid !== null && liveBestBid < stopLossFloor;
 
   return (
     <Card className="transition-all border-2 border-amber-400/80 dark:border-amber-600/60">
@@ -915,13 +1042,13 @@ function UnwindCard({
               </div>
             )}
             {/* Phase-2 status hints */}
-            {fakGatedBySlippage ? (
+            {stopLossTripped ? (
               <div className="mt-2 text-xs text-rose-600 dark:text-rose-400">
-                FAK gated — best bid{" "}
+                Stop-loss tripped — best bid{" "}
                 <span className="font-mono">{fmtCents(liveBestBid ?? 0)}</span>{" "}
                 &lt; floor{" "}
-                <span className="font-mono">{fmtCents(dumpFloorPrice)}</span>{" "}
-                ({(maxDumpSlippage * 100).toFixed(1)}% slippage)
+                <span className="font-mono">{fmtCents(stopLossFloor)}</span>{" "}
+                ({(stopLossThreshold * 100).toFixed(1)}% threshold) — next tick FAKs.
               </div>
             ) : noAskLive ? (
               <div className="mt-2 text-xs text-rose-600 dark:text-rose-400">
@@ -929,10 +1056,9 @@ function UnwindCard({
               </div>
             ) : null}
             <div className="mt-1.5 text-xs text-muted-foreground">
-              timeout: {fmtDurationMs(passiveUnwindTimeoutMs)} · filled{" "}
-              {fmtRelTime(openPosition.firstFilledAt)}
+              Filled {fmtRelTime(openPosition.firstFilledAt)}
               {passiveAsk?.postedAt && (
-                <> · re-posted {fmtRelTime(passiveAsk.postedAt)}</>
+                <> · Re-posted {fmtRelTime(passiveAsk.postedAt)}</>
               )}
             </div>
           </div>
@@ -947,35 +1073,64 @@ function UnwindCard({
               <span className="ml-1 text-sm font-normal text-muted-foreground">YES</span>
             </div>
             <div className="mt-0.5 text-xs text-muted-foreground">
-              avg entry <span className="font-mono text-foreground">{fmtCents(openPosition.avgFillPrice)}</span>
-              {midpoint !== null && (
-                <> · mid <span className="font-mono text-foreground">{fmtCents(midpoint)}</span></>
-              )}
+              Avg entry{" "}
+              <span className="font-mono text-foreground">
+                {fmtCents(openPosition.avgFillPrice)}
+              </span>
+              {" · "}
+              {/* Cost basis — what we paid in USDC for the full position. */}
+              <span className="font-mono text-foreground">
+                {fmtUsdc(openPosition.avgFillPrice * openPosition.size)}
+              </span>
             </div>
-            <div className="mt-2 grid grid-cols-2 gap-2 text-xs">
-              <div>
-                <div className="text-muted-foreground">PnL @ mid</div>
-                <div
-                  className={cn(
-                    "font-semibold tabular-nums",
-                    unrealizedPnlAtMid === null ? "text-muted-foreground" :
-                    unrealizedPnlAtMid >= 0     ? "text-emerald-600 dark:text-emerald-400" :
-                                                  "text-rose-600 dark:text-rose-400",
-                  )}
-                >
-                  {unrealizedPnlAtMid === null
-                    ? "—"
-                    : fmtUsdc(unrealizedPnlAtMid, true)}
-                </div>
-              </div>
-              <div>
-                <div className="text-muted-foreground">Cost if FAK now</div>
-                <div className="font-semibold tabular-nums text-rose-600 dark:text-rose-400">
-                  {spreadCostIfFakNow === null
-                    ? "—"
-                    : `-${fmtUsdc(spreadCostIfFakNow)}`}
-                </div>
-              </div>
+
+            {/* ── Unified scenario table ─────────────────────
+              Three rows, each pairing a label (with the relevant price)
+              with a $ + % cell. Rows are consistent in format so the
+              operator's eye jumps between them cleanly.
+
+                • PnL @ Mid — unrealized mark-to-market
+                • Passive @ X¢ — what we'd realize if the resting ASK fills
+                • FAK avg Y¢ — what we'd realize if we FAK'd right now,
+                  walking the bid book for the full position size. The
+                  "FAK avg" is the volume-weighted clearing price, NOT
+                  just bestBid — thin top-of-book levels that can't absorb
+                  the position drag the average down substantially.
+            */}
+            <div className="mt-3 border-t border-border pt-2 space-y-1 text-xs">
+              <ScenarioRow
+                label={
+                  midpoint !== null
+                    ? <>PnL @ Mid <span className="font-mono text-foreground">{fmtCents(midpoint)}</span></>
+                    : "PnL @ Mid"
+                }
+                pnlUsdc={unrealizedPnlAtMid}
+                pnlPct={unrealizedPnlAtMidPct}
+              />
+              <ScenarioRow
+                label={
+                  passiveAsk !== null
+                    ? <>Passive @ <span className="font-mono text-foreground">{fmtCents(passiveAsk.price)}</span></>
+                    : "Passive"
+                }
+                pnlUsdc={passivePnlUsdc}
+                pnlPct={passivePnlPct}
+                emptyText="— (no resting ASK)"
+              />
+              <ScenarioRow
+                label={
+                  fakAvgPrice !== null
+                    ? <>FAK avg @ <span className="font-mono text-foreground">{fmtCents(fakAvgPrice)}</span></>
+                    : "FAK"
+                }
+                pnlUsdc={fakPnlUsdc}
+                pnlPct={fakPnlPct}
+                sub={
+                  fakWalk !== null && !fakWalk.allFilled
+                    ? `matched ${fmtTokenSize(fakWalk.matchedSize)} of ${fmtTokenSize(openPosition.size)} — book too thin`
+                    : undefined
+                }
+              />
             </div>
           </div>
         </div>
@@ -992,22 +1147,12 @@ function UnwindCard({
               noTokenId={config.noTokenId}
               midpoint={midpoint}
               rewardsMaxSpread={config.rewardsMaxSpread}
-              queueAheadUsdc={queueAheadUsdc}
+              // Unwinding cards don't have a "queue ahead" concept — that
+              // metric is about FIFO protection of a resting BUY, which
+              // doesn't apply here. Pass 0 to hide the "$Xk ahead" chip.
+              queueAheadUsdc={0}
             />
-            {passiveAsk !== null ? (
-              <div className="text-xs text-muted-foreground">
-                Our ASK{" "}
-                <span className="font-mono text-foreground">
-                  {fmtCents(passiveAsk.price)} × {fmtTokenSize(passiveAsk.size)}
-                </span>
-                {askDistance !== null && askDistance > 0 && (
-                  <> · {fmtCents(askDistance)} above best</>
-                )}
-                {askDistance !== null && askDistance === 0 && (
-                  <> · at best ask</>
-                )}
-              </div>
-            ) : (
+            {passiveAsk === null && (
               <div className="text-xs text-rose-600 dark:text-rose-400">
                 No passive ASK posted.
               </div>
@@ -1323,8 +1468,20 @@ export function CockpitView(): React.JSX.Element {
   const totals = data?.totals;
   const markets = data?.markets ?? [];
   const unwindingMarkets = data?.unwindingMarkets ?? [];
-  const passiveUnwindTimeoutMs = data?.passiveUnwindTimeoutMs ?? 5_400_000;
-  const maxDumpSlippage = data?.maxDumpSlippage ?? 0.03;
+  const preEventFakBufferMs = data?.preEventFakBufferMs ?? 8 * 60 * 60 * 1_000;
+  const stopLossThreshold = data?.stopLossThreshold ?? 0.03;
+
+  // Unwinding section can be collapsed — cards are dense and operators often
+  // only need to glance at the count. Open by default so the first render
+  // shows everything; persists to localStorage across reloads.
+  const [unwindOpen, setUnwindOpen] = useState<boolean>(true);
+  useEffect(() => {
+    const stored = window.localStorage.getItem("cockpit.unwindOpen");
+    if (stored !== null) setUnwindOpen(stored === "true");
+  }, []);
+  useEffect(() => {
+    window.localStorage.setItem("cockpit.unwindOpen", String(unwindOpen));
+  }, [unwindOpen]);
 
   // Projected daily: Σ ratePerDay × marketShareFactor across all markets.
   // Uses the best available share source per market (live → actual → scanner).
@@ -1427,20 +1584,33 @@ export function CockpitView(): React.JSX.Element {
 
       {unwindingMarkets.length > 0 && (
         <section className="space-y-3">
-          <h2 className="text-lg font-semibold flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setUnwindOpen((v) => !v)}
+            className="flex items-center gap-2 text-lg font-semibold select-none hover:text-muted-foreground transition-colors"
+            aria-expanded={unwindOpen}
+          >
             <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
             Unwinding ({unwindingMarkets.length})
-          </h2>
-          <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-            {unwindingMarkets.map((row) => (
-              <UnwindCard
-                key={row.config.marketId}
-                row={row}
-                passiveUnwindTimeoutMs={passiveUnwindTimeoutMs}
-                maxDumpSlippage={maxDumpSlippage}
-              />
-            ))}
-          </div>
+            <ChevronDown
+              className={cn(
+                "h-4 w-4 text-muted-foreground transition-transform",
+                !unwindOpen && "-rotate-90",
+              )}
+            />
+          </button>
+          {unwindOpen && (
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+              {unwindingMarkets.map((row) => (
+                <UnwindCard
+                  key={row.config.marketId}
+                  row={row}
+                  preEventFakBufferMs={preEventFakBufferMs}
+                  stopLossThreshold={stopLossThreshold}
+                />
+              ))}
+            </div>
+          )}
         </section>
       )}
 

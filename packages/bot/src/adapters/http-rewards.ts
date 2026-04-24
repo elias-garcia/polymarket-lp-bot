@@ -503,12 +503,12 @@ export type HttpRewardsAdapterDeps = {
    * Maximum acceptable slippage for a dump FAK SELL, as a fraction of the fill price.
    * Used at scan time to pre-filter markets where the bid book is too thin to
    * safely dump a position: if the best bid level is the ONLY meaningful level
-   * (no second level within maxDumpSlippage of bestBid), the market is skipped.
+   * (no second level within stopLossThreshold of bestBid), the market is skipped.
    *
    * Must match the value passed to the fill-handler-engine so that the scan-time
    * check and the runtime dump guard use the same tolerance.
    */
-  maxDumpSlippage: number;
+  stopLossThreshold: number;
   /**
    * Fraction of per-market capital allocated to the NO BUY under two-sided
    * quoting. Must match `config.lp.askSideCapitalRatio` so the scanner's
@@ -617,7 +617,7 @@ export function createHttpRewardsAdapter({
   depthShieldMultiplier = 0,
   depthShieldMinUsdc = 0,
   maxMakerFeeBps,
-  maxDumpSlippage = 0,
+  stopLossThreshold = 0,
   askSideCapitalRatio,
   log,
 }: HttpRewardsAdapterDeps): HttpRewardsAdapter {
@@ -1091,7 +1091,7 @@ export function createHttpRewardsAdapter({
     const dumpCostPerDay = computeDumpCostPerDay(
       expectedFillsPerDay,
       capitalPerMarket,
-      maxDumpSlippage ?? 0,
+      stopLossThreshold ?? 0,
     );
     // Maker fee comes from the CLOB; before enrichment we have no value, so
     // pass 0 (most reward markets are 0 bps anyway, and any non-zero-fee
@@ -1324,7 +1324,7 @@ export function createHttpRewardsAdapter({
     //                                  side via the complement).
     //
     // Either unwind route needs a usable next-level bid within
-    // `maxDumpSlippage` of the top. A market thin on only one side is
+    // `stopLossThreshold` of the top. A market thin on only one side is
     // still unsafe because we can't control which of our two orders fills
     // first. Run the same `hasSufficientDumpLiquidity` check on both sides
     // and skip if either fails.
@@ -1332,7 +1332,7 @@ export function createHttpRewardsAdapter({
     // Implementation: reuse the bid-oriented pure helper on the mirrored
     // book for the NO-side check. No duplicated code — the same walker
     // treats mirrored-YES-asks as NO-bids transparently.
-    if (maxDumpSlippage !== undefined && bookData?.yesBook) {
+    if (stopLossThreshold !== undefined && bookData?.yesBook) {
       // Per-side capital split — must match the order manager's allocation
       // exactly so the dump-check's `minRequiredSize` estimate reflects
       // the real fill size we'd need to exit.
@@ -1359,12 +1359,12 @@ export function createHttpRewardsAdapter({
           : bestBidForSizeEst !== undefined && bestBidForSizeEst > 0
             ? Math.floor(sideCapital / bestBidForSizeEst)
             : undefined;
-        if (hasSufficientDumpLiquidity(bidsForCheck, maxDumpSlippage, minRequiredSize)) {
+        if (hasSufficientDumpLiquidity(bidsForCheck, stopLossThreshold, minRequiredSize)) {
           return true;
         }
         const bestBid = bidsForCheck[0]?.price;
         const nextDistinctBid = bidsForCheck.find((b) => b.price < (bestBid ?? 0))?.price;
-        const rawMinDumpPrice = bestBid !== undefined ? bestBid * (1 - maxDumpSlippage) : undefined;
+        const rawMinDumpPrice = bestBid !== undefined ? bestBid * (1 - stopLossThreshold) : undefined;
         const availableSizeAboveFloor = rawMinDumpPrice !== undefined
           ? bidsForCheck.filter((b) => b.price >= rawMinDumpPrice).reduce((s, b) => s + b.size, 0)
           : undefined;
@@ -1377,7 +1377,7 @@ export function createHttpRewardsAdapter({
             bestBid: bestBid?.toFixed(4),
             nextDistinctBid: nextDistinctBid?.toFixed(4),
             minDumpPrice: rawMinDumpPrice?.toFixed(4),
-            maxDumpSlippage,
+            stopLossThreshold,
             botOrderStripped: botOrder !== undefined,
             botOrderPrice: botOrder?.price.toFixed(4),
             minRequiredSize,

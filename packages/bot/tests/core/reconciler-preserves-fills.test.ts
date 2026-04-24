@@ -39,17 +39,22 @@ function makeLog() {
 /** Fake DbAdapter that records every method name that gets called. */
 function makeRecordingDb() {
   const calls: string[] = [];
+  // Methods the reconciler is legitimately allowed to call, with their
+  // return shape. Anything else returns undefined and is caught by the
+  // whitelist assertion at the end of the test.
+  const ALLOWED_RETURNS: Record<string, () => unknown> = {
+    disableAllMarkets: () => undefined,
+    loadOpenPositionsFromEvents: () => [],
+    loadMarketConfigs: () => [],
+  };
   const db = new Proxy(
     {},
     {
       get(_t, prop: string) {
-        // Methods reconcile() is allowed to call. Every other method returns
-        // a stub that records its name + a resolved empty value — but the
-        // whitelist assertion below will still fail the test.
         return (..._args: unknown[]) => {
           calls.push(prop);
-          if (prop === "disableAllMarkets") return Promise.resolve();
-          return Promise.resolve(undefined);
+          const ret = ALLOWED_RETURNS[prop];
+          return Promise.resolve(ret !== undefined ? ret() : undefined);
         };
       },
     },

@@ -23,7 +23,7 @@ type BotStatus = "running" | "paused" | "restarting" | "crashed" | "stopped";
 type ConfigRow = {
   depthShieldMultiplier: string;
   depthShieldMinUsdc: string;
-  maxDumpSlippage: string;
+  stopLossThreshold: string;
   totalCapital: string;
   bypassMinOrderSizeCheck: boolean;
   orderSizingTolerancePct: string | null;
@@ -39,7 +39,6 @@ type ConfigRow = {
   tickIntervalMs: number | null;
   unwindIntervalMs: number | null;
   periodicRepostIntervalMs: number | null;
-  passiveUnwindTimeoutMs: number | null;
 };
 
 type ControlRow = {
@@ -60,7 +59,7 @@ type ApiResponse = {
 const EMPTY: ConfigRow = {
   depthShieldMultiplier: "",
   depthShieldMinUsdc: "",
-  maxDumpSlippage: "",
+  stopLossThreshold: "",
   totalCapital: "",
   bypassMinOrderSizeCheck: false,
   orderSizingTolerancePct: null,
@@ -76,7 +75,6 @@ const EMPTY: ConfigRow = {
   tickIntervalMs: null,
   unwindIntervalMs: null,
   periodicRepostIntervalMs: null,
-  passiveUnwindTimeoutMs: null,
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -348,7 +346,7 @@ export function SettingsView(): React.JSX.Element {
 
     pos("depthShieldMultiplier",       form.depthShieldMultiplier,       "Depth shield multiplier");
     pos("depthShieldMinUsdc",          form.depthShieldMinUsdc,          "Depth shield min");
-    range("maxDumpSlippage",           form.maxDumpSlippage,  0.001, 1,  "Max dump slippage");
+    range("stopLossThreshold",           form.stopLossThreshold,  0.001, 1,  "Stop-loss threshold");
     pos("totalCapital",                form.totalCapital,                "Total capital");
     pos("pollIntervalMs",              form.pollIntervalMs,              "Poll interval");
     pos("fastScanIntervalMs",          form.fastScanIntervalMs,          "Fast scan interval");
@@ -360,7 +358,6 @@ export function SettingsView(): React.JSX.Element {
     range("hysteresisMarginPct",       form.hysteresisMarginPct, 0, 100, "Hysteresis margin");
     pos("tickIntervalMs",              form.tickIntervalMs,              "Tick interval");
     pos("unwindIntervalMs",            form.unwindIntervalMs,            "Unwind interval");
-    pos("passiveUnwindTimeoutMs",      form.passiveUnwindTimeoutMs,      "Passive unwind timeout");
 
     // Periodic repost: null/empty = use default, 0 = disabled, otherwise must be >=1000ms.
     if (form.periodicRepostIntervalMs !== null && form.periodicRepostIntervalMs !== undefined) {
@@ -680,21 +677,12 @@ export function SettingsView(): React.JSX.Element {
             <MsHint ms={form.unwindIntervalMs} />
           </Field>
           <Field
-            label="Max dump slippage (0–1)"
-            hint="Fraction below the original fill price at which the engine escalates from a passive ASK to a FAK dump (panic trigger). Also the cap on the Phase-2 FAK: it won't post a FAK if the best bid implies worse slippage than this. Example: 0.05 = bail on the passive leg when bestBid ≤ fillPrice × 0.95."
-            error={errors["maxDumpSlippage"]}
+            label="Stop-loss threshold (0–1)"
+            hint="Maximum acceptable unrealized loss as a fraction of fill price. When best bid drops below fillPrice × (1 − threshold), the engine stops the passive ASK and sweeps the book with a FAK (stop-loss). Example: 0.05 = trigger FAK when the best bid is ≥ 5% below entry. (Taker fees are ignored — maker rebates offset them on net.)"
+            error={errors["stopLossThreshold"]}
           >
             <input className={inputCls} type="number" step="any" min="0.001" max="1" required
-              value={form.maxDumpSlippage} onChange={str("maxDumpSlippage")} placeholder="0.05" />
-          </Field>
-          <Field
-            label="Passive unwind timeout (ms)"
-            hint="Time budget for the Phase-1 passive ASK. After this window elapses since the fill, the engine escalates to a Phase-2 FAK dump regardless of slippage. Sized for the 24h–8h quoting window where adverse selection is minimal."
-            error={errors["passiveUnwindTimeoutMs"]}
-          >
-            <input className={inputCls} type="number" step="60000" min="60000" required
-              value={form.passiveUnwindTimeoutMs ?? ""} onChange={numField("passiveUnwindTimeoutMs")} placeholder="5400000" />
-            <MsHint ms={form.passiveUnwindTimeoutMs} />
+              value={form.stopLossThreshold} onChange={str("stopLossThreshold")} placeholder="0.05" />
           </Field>
         </Section>
 
