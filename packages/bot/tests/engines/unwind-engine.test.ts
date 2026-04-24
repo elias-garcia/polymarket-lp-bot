@@ -790,7 +790,8 @@ describe("unwind-engine: lifecycle telegrams", () => {
     const msgs = (notify.mock.calls as unknown as Array<[string]>).map((c) => c[0]);
     const startMsgs = msgs.filter((m) => m.includes("Unwind started"));
     expect(startMsgs).toHaveLength(1);
-    expect(startMsgs[0]!).toContain("passive SELL posted");
+    // Compact shape now: title + `SELL <size> <SIDE> @ $<price>` summary.
+    expect(startMsgs[0]!).toMatch(/SELL\s+\d+\.\d+\s+(YES|NO)\s+@\s+\$/);
     expect(startMsgs[0]!).toContain(MARKET_ID);
 
     // Second tick — we would reprice (same price though, so no-op). But
@@ -821,8 +822,11 @@ describe("unwind-engine: lifecycle telegrams", () => {
     const msgs = (notify.mock.calls as unknown as Array<[string]>).map((c) => c[0]);
     const fakMsgs = msgs.filter((m) => m.includes("FAK triggered"));
     expect(fakMsgs).toHaveLength(1);
-    expect(fakMsgs[0]!).toContain("reason:");
-    expect(fakMsgs[0]!).toContain("expected net:");
+    // New header shape: "FAK triggered — <reason>" (em-dash, no "reason:" prefix).
+    expect(fakMsgs[0]!).toMatch(/FAK triggered.*—/);
+    // Compact shape: `SELL <size> <SIDE> @ $<price> (entry $<entry>) = $<cost> (<pct>%)`.
+    expect(fakMsgs[0]!).toMatch(/SELL\s+\d+\.\d+\s+(YES|NO)\s+@\s+\$/);
+    expect(fakMsgs[0]!).toMatch(/entry\s+\$/);
     // With preEventFakBufferMs=0, the reason should be "disabled".
     expect(fakMsgs[0]!).toMatch(/disabled/);
 
@@ -891,8 +895,9 @@ describe("unwind-engine: lifecycle telegrams", () => {
     const msgs = (notify.mock.calls as unknown as Array<[string]>).map((c) => c[0]);
     const completeMsgs = msgs.filter((m) => m.includes("Unwind complete"));
     expect(completeMsgs).toHaveLength(1);
-    // Realized: 10 × 0.48 − 10 × 0.5 = −0.20 USDC → loss
-    expect(completeMsgs[0]!).toMatch(/-0\.20 USDC/);
+    // Realized: 10 × 0.48 − 10 × 0.5 = −$0.20 loss.
+    // Compact shape prints the dollar value without a "USDC" suffix.
+    expect(completeMsgs[0]!).toMatch(/-\$0\.20/);
     expect(completeMsgs[0]!).toContain("🔴"); // loss emoji
 
     await engine.stop();
@@ -950,8 +955,8 @@ describe("unwind-engine: lifecycle telegrams", () => {
     const msgs = (notify.mock.calls as unknown as Array<[string]>).map((c) => c[0]);
     const completeMsgs = msgs.filter((m) => m.includes("Unwind complete"));
     expect(completeMsgs).toHaveLength(1);
-    // Realized: 10 × (0.50 − 0.40) = +1.00 USDC
-    expect(completeMsgs[0]!).toMatch(/\+1\.00 USDC/);
+    // Realized: 10 × (0.50 − 0.40) = +$1.00 gain.
+    expect(completeMsgs[0]!).toMatch(/\+\$1\.00/);
     expect(completeMsgs[0]!).toContain("🟢");
 
     await engine.stop();
