@@ -206,15 +206,22 @@ export function createUnwindEngine({
     // threshold stay silent until the counter resets via a success.
     if (count >= ALERT_AFTER_FAILURES && !phase1AlertSent.has(tokenId)) {
       phase1AlertSent.add(tokenId);
+      // Compact format matching Fill / Dump / Unwind started: title +
+      // one-line summary + (optional) error line. Verbose multi-line
+      // payload is in the structured log line above.
+      const mc = store.getState().marketConfigs[marketId as MarketId];
+      const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
+      const title = mc?.title ?? marketId;
+      const priceFragment = price !== null ? ` @ $${price.toFixed(2)}` : "";
+      // Truncate the error to keep the message compact — full stack lives
+      // in the structured logs so this is just a quick triage hint.
+      const ERR_MAX = 180;
+      const shortErr = msg.length > ERR_MAX ? `${msg.slice(0, ERR_MAX)}…` : msg;
       void notifier.notify(
-        `🚨 <b>Unwind stuck</b> — Phase 1 ${stage} has failed ${count.toString()}× in a row\n` +
-          `market: <code>${marketId}</code>\n` +
-          `token: <code>${tokenId}</code>\n` +
-          `size: ${size.toFixed(2)}\n` +
-          (price !== null ? `price: ${price.toFixed(4)}\n` : "") +
-          `error: ${msg}\n` +
-          `The position will sit until the Phase-2 timeout kicks in. ` +
-          `Check logs above this alert for the full stack trace.`,
+        `🚨 <b>Unwind stuck</b> — Phase 1 ${stage} failed ${count.toString()}×\n` +
+          `${title}\n` +
+          `SELL ${size.toFixed(2)} ${sideLabel}${priceFragment}\n` +
+          shortErr,
       );
     }
   }
