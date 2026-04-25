@@ -987,9 +987,9 @@ export async function GET(): Promise<Response> {
               midpoint: Number(s.midpoint),
               // P&L is the cashflow (SELLs − BUYs) for this market from the
               // wallet's activity feed — the single source of truth for P&L.
-              // The DB's realizedPnl/unrealizedPnl fields were derived only
-              // from dump spread cost and missed the BUY cost basis, which
-              // produced the +$3k / −$2k dashboard drift.
+              // Only fully round-tripped (conditionId, asset) buckets count;
+              // a position with open inventory contributes 0 here until it
+              // closes out. Prevents partial-sell phantom-loss / phantom-gain.
               pnl: pnlByMarket[c.marketId] ?? 0,
               updatedAt: s.updatedAt.toISOString(),
             }

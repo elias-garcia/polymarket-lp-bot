@@ -1195,23 +1195,63 @@ export function createRewardScannerEngine({
       );
     });
 
-    // Queue the FILL_TRIPPED market for WS unsubscribe. The dump outcome is
-    // resolved via HTTP POST response (not WS trades), and subsequent partial
-    // fills from the same sweep arrive synchronously in the same WS event —
-    // so once this reducer runs, the WS subscription is no longer needed.
+    // KEEP the user WS subscribed for FILL_TRIPPED markets.
     //
-    // The drain happens inside the next scan's syncMarkets reconnect, folded
-    // together with the replacement market's add: one close+reopen covers
-    // both the free-slot-fill and the tripped-market-drop.
-    pendingWsRemovals.add(event.marketId);
+    // Earlier code queued an unsubscribe here, on the assumption that the
+    // dump completes synchronously via the FAK's HTTP POST response and
+    // therefore no further WS events are needed. That assumption broke
+    // when we moved to passive-first unwind: now the bot rests SELL orders
+    // that take takers over time, and every partial fill arrives as a WS
+    // trade event. Dropping the subscription silently swallows those
+    // fills, leaves `state.openPositions[token].size` stuck at its
+    // original value, and causes the force-FAK to sign the *full* original
+    // size when the buffer eventually trips — even after the book has
+    // already chipped away most of the position.
+    //
+    // Cleanup of the subscription happens later, when the position is
+    // fully drained — see `onPositionDumped` below.
 
     // The slot is now permanently free — trigger an immediate scan to fill it
     // rather than waiting up to pollIntervalMs. The scan will never re-select
     // this market (filtered by trippedIds + reduceMarketsRefreshed guard).
     log.info(
       { marketId: event.marketId },
-      "Market fill-tripped — slot freed, WS drain queued, triggering immediate scan",
+      "Market fill-tripped — slot freed (WS kept alive for unwind fill detection), triggering immediate scan",
     );
+    void scan();
+  }
+
+  // ─── Position Fully Drained Handler ───────────────────────────────
+  //
+  // Listens to `position:dumped` and, after the state reducer has run,
+  // checks whether the position's openPositions entry is gone (size below
+  // dust → reducer dropped it). When that happens, queue the WS unsubscribe
+  // — at that point we no longer need to listen for fills on the market.
+  //
+  // EventEmitter3 fires listeners in registration order; the state store
+  // registers its reducers before engines start, so by the time this runs
+  // the openPositions map already reflects the post-fill state.
+  function onPositionDumped(event: { tokenId: string }): void {
+    const state = store.getState();
+    if (state.openPositions[event.tokenId] !== undefined) return; // still draining
+    // PositionDumpedEvent doesn't carry marketId — derive it by scanning
+    // marketConfigs for whichever side this token belongs to. Cheap (handful
+    // of entries; runs only on full-drain, which is rare).
+    let marketId: string | undefined;
+    for (const [mid, cfg] of Object.entries(state.marketConfigs)) {
+      if (cfg.yesTokenId === event.tokenId || cfg.noTokenId === event.tokenId) {
+        marketId = mid;
+        break;
+      }
+    }
+    if (marketId === undefined) return; // config evicted before we got here
+    const phase = state.markets[marketId]?.phase;
+    if (phase !== "FILL_TRIPPED") return;
+    log.info(
+      { marketId, tokenId: event.tokenId },
+      "Position fully drained — queueing WS unsubscribe for market",
+    );
+    pendingWsRemovals.add(marketId);
     void scan();
   }
 
@@ -1219,6 +1259,7 @@ export function createRewardScannerEngine({
     start(): Promise<void> {
       bus.on("market:phase-changed", onMarketPhaseChanged);
       bus.on("market:fill-tripped", onMarketFillTripped);
+      bus.on("position:dumped", onPositionDumped);
       log.info(
         { pollIntervalMs: config.rewardScanner.pollIntervalMs },
         "Reward scanner engine started",
@@ -1241,6 +1282,7 @@ export function createRewardScannerEngine({
     async stop(): Promise<void> {
       bus.removeListener("market:phase-changed", onMarketPhaseChanged);
       bus.removeListener("market:fill-tripped", onMarketFillTripped);
+      bus.removeListener("position:dumped", onPositionDumped);
       if (pollTimer !== null) {
         clearInterval(pollTimer);
         pollTimer = null;
