@@ -72,3 +72,24 @@
     @apply bg-background text-foreground;
   }
 }
+
+/*
+ * iOS Safari zooms into any form control whose effective `font-size` is
+ * below 16px when it gains focus. Our inputs are styled with Tailwind's
+ * `text-sm` (= 14px) to stay visually dense on desktop, which is what
+ * triggers the zoom on iPhone.
+ *
+ * Fix: on narrow viewports (i.e. mobile), force inputs/selects/textareas
+ * to 16px. Desktop keeps the dense 14px look. We scope by viewport width
+ * instead of input user-agent sniffing so the rule is robust across iOS
+ * browsers (Safari, Chrome-on-iOS, Firefox-on-iOS all share WebKit's
+ * auto-zoom behaviour).
+ */
+@media (max-width: 768px) {
+  input,
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}
+

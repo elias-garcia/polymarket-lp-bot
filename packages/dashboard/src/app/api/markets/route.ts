@@ -35,6 +35,7 @@ export async function GET(): Promise<Response> {
       outcome: string;
       outcome_detail: string | null;
       event_start_time: string | null;
+      event_slug: string | null;
       min_order_size: number | null;
       volume_24h: string;
       bid_vol_12h: string | null;
@@ -50,33 +51,41 @@ export async function GET(): Promise<Response> {
       composite_score: string | null;
     }>(sql`
       SELECT
-        scanned_at,
-        rank,
-        market_id,
-        title,
-        rate_per_day,
-        competitiveness,
-        reward_score,
-        rewards_max_spread,
-        outcome,
-        outcome_detail,
-        event_start_time,
-        min_order_size,
-        COALESCE(volume_24h, 0) AS volume_24h,
-        bid_vol_12h,
-        depth_bid_usdc,
-        depth_ask_usdc,
-        queue_ahead_usdc,
-        fill_risk,
-        market_share_factor,
-        expected_daily_reward,
-        expected_fills_per_day,
-        dump_cost_per_day,
-        fee_cost_per_day,
-        composite_score
-      FROM scanner_candidates
-      WHERE scanned_at = (SELECT MAX(scanned_at) FROM scanner_candidates)
-      ORDER BY rank ASC
+        sc.scanned_at,
+        sc.rank,
+        sc.market_id,
+        sc.title,
+        sc.rate_per_day,
+        sc.competitiveness,
+        sc.reward_score,
+        sc.rewards_max_spread,
+        sc.outcome,
+        sc.outcome_detail,
+        sc.event_start_time,
+        -- Pull eventSlug from market_configs rather than duplicating the
+        -- column on scanner_candidates — the scanner upserts both tables
+        -- in the same cycle so the slug is always in sync for active rows.
+        -- LEFT JOIN so a scanner row that never landed in market_configs
+        -- (e.g. market failed upstream checks after candidate insert) still
+        -- renders; the UI falls back to plain text when slug is null.
+        mc.event_slug,
+        sc.min_order_size,
+        COALESCE(sc.volume_24h, 0) AS volume_24h,
+        sc.bid_vol_12h,
+        sc.depth_bid_usdc,
+        sc.depth_ask_usdc,
+        sc.queue_ahead_usdc,
+        sc.fill_risk,
+        sc.market_share_factor,
+        sc.expected_daily_reward,
+        sc.expected_fills_per_day,
+        sc.dump_cost_per_day,
+        sc.fee_cost_per_day,
+        sc.composite_score
+      FROM scanner_candidates sc
+      LEFT JOIN market_configs mc ON mc.market_id = sc.market_id
+      WHERE sc.scanned_at = (SELECT MAX(scanned_at) FROM scanner_candidates)
+      ORDER BY sc.rank ASC
     `);
 
     if (rows.length === 0) {
@@ -98,6 +107,7 @@ export async function GET(): Promise<Response> {
       outcome: r.outcome,
       outcomeDetail: r.outcome_detail ?? null,
       eventStartTime: r.event_start_time ?? null,
+      eventSlug: r.event_slug ?? null,
       minOrderSize: r.min_order_size ?? null,
       volume24h: Number(r.volume_24h),
       bidVol12h: toNum(r.bid_vol_12h),

@@ -237,6 +237,15 @@ type LpMarketConfigBase = {
    */
   eventStartTime: string | null;
   /**
+   * Polymarket event slug (from the rewards API's `event_slug`). Used by the
+   * dashboard to link the market title to its polymarket.com page:
+   *   https://polymarket.com/event/{eventSlug}
+   * Null when the slug is missing from the upstream response (pre-existing
+   * rows before this column was added, or the rare rewards-API market without
+   * one). Persisted so links survive bot restarts.
+   */
+  eventSlug: string | null;
+  /**
    * Maker fee rate in basis points for this market (from CLOB API `maker_base_fee`).
    * Must match the value embedded in the EIP-712 signed order struct, or the
    * exchange rejects the order with "invalid fee rate".

@@ -349,6 +349,10 @@ const rewardMarketRawSchema = z
     return {
       conditionId: raw.condition_id,
       question: raw.question,
+      /** URL slug for the market page on polymarket.com — used by the
+       *  dashboard to link titles to https://polymarket.com/event/{slug}. */
+      eventSlug: raw.event_slug,
+      marketSlug: raw.market_slug,
       yesTokenId: yesToken?.token_id,
       noTokenId: noToken?.token_id,
       /** YES token price — used as the market midpoint for filtering. */
@@ -1113,6 +1117,10 @@ export function createHttpRewardsAdapter({
     const clobBaseSkip = {
       ...baseSkip,
       eventStartTime: clobMarket.gameStartTime,
+      // Prefer event_slug (links to the event page that lists this market)
+      // over market_slug (only useful when an event has multiple markets).
+      // For LP reward markets they're usually 1:1 anyway.
+      eventSlug: market.eventSlug ?? market.marketSlug ?? null,
       minOrderSize: rewardsMinSize,
       // Carry the max spread for every skip so the scanner UI can display it.
       rewardsMaxSpread: market.rewardsMaxSpread / 100,
@@ -1366,6 +1374,10 @@ export function createHttpRewardsAdapter({
       rewardScore: market.rewardScore,
       maxPosition,
       eventStartTime: clobMarket.gameStartTime,
+      // Prefer event_slug (links to the event page that lists this market)
+      // over market_slug (only useful when an event has multiple markets).
+      // For LP reward markets they're usually 1:1 anyway.
+      eventSlug: market.eventSlug ?? market.marketSlug ?? null,
       // Maker fee rate in bps — must match the signed order or exchange rejects it.
       // LP reward markets are almost always 0; carry the real value from the CLOB.
       makerFeeRate: clobMarket.makerFeeRate,
@@ -1444,6 +1456,10 @@ export function createHttpRewardsAdapter({
     const clobBase = {
       ...baseSkip,
       eventStartTime: clobMarket.gameStartTime,
+      // Prefer event_slug (links to the event page that lists this market)
+      // over market_slug (only useful when an event has multiple markets).
+      // For LP reward markets they're usually 1:1 anyway.
+      eventSlug: market.eventSlug ?? market.marketSlug ?? null,
       minOrderSize: rewardsMinSize,
     } as const;
 

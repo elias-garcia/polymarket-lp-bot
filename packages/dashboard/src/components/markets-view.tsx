@@ -26,6 +26,8 @@ type Candidate = {
   outcome: string;
   outcomeDetail: string | null;
   eventStartTime: string | null;
+  /** Polymarket event slug — used to build https://polymarket.com/event/{slug}. */
+  eventSlug: string | null;
   minOrderSize: number | null;
   volume24h: number;
   bidVol12h: number | null;
@@ -407,17 +409,35 @@ export function MarketsView() {
                         {c.rank}
                       </td>
 
-                      {/* Market title */}
+                      {/* Market title — clickable link to the Polymarket
+                          event page when we have the slug. Falls back to
+                          plain text for stale rows that predate the
+                          event_slug column. */}
                       <td className="px-4 py-3 max-w-xs">
-                        <span
-                          className={cn(
-                            "text-base leading-tight line-clamp-2",
-                            isActive ? "font-medium text-foreground" : "text-muted-foreground",
-                          )}
-                          title={c.title}
-                        >
-                          {c.title}
-                        </span>
+                        {c.eventSlug !== null && c.eventSlug !== "" ? (
+                          <a
+                            href={`https://polymarket.com/event/${c.eventSlug}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className={cn(
+                              "text-base leading-tight line-clamp-2 hover:underline decoration-dotted underline-offset-2",
+                              isActive ? "font-medium text-foreground" : "text-muted-foreground",
+                            )}
+                            title={`${c.title} — open on Polymarket`}
+                          >
+                            {c.title}
+                          </a>
+                        ) : (
+                          <span
+                            className={cn(
+                              "text-base leading-tight line-clamp-2",
+                              isActive ? "font-medium text-foreground" : "text-muted-foreground",
+                            )}
+                            title={c.title}
+                          >
+                            {c.title}
+                          </span>
+                        )}
                         <span className="block text-sm text-muted-foreground/60 font-mono mt-0.5">
                           {c.marketId.slice(0, 10)}…
                         </span>

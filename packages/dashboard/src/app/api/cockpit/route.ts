@@ -970,6 +970,7 @@ export async function GET(): Promise<Response> {
           maxPosition: c.maxPosition,
           rewardsMaxSpread: Number(c.rewardsMaxSpread),
           eventStartTime: c.eventStartTime,
+          eventSlug: c.eventSlug,
           negRisk: c.negRisk,
           minOrderSize: Number(c.minOrderSize),
           yesTokenId: c.yesTokenId,

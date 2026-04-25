@@ -206,6 +206,13 @@ export const marketConfigs = pgTable("market_configs", {
   rewardScore: numeric("reward_score").notNull().default("0"),
   maxPosition: integer("max_position").notNull(),
   eventStartTime: text("event_start_time"),
+  /**
+   * Polymarket event slug — the URL segment for the public market page:
+   *   https://polymarket.com/event/{eventSlug}
+   * Populated from the rewards API's `event_slug`. Nullable because
+   * pre-existing rows migrated into this column with NULL.
+   */
+  eventSlug: text("event_slug"),
   negRisk: boolean("neg_risk").notNull().default(false),
   negRiskMarketId: text("neg_risk_market_id"),
   /**

@@ -313,6 +313,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           competitiveness: Number(row.competitiveness),
           maxPosition: row.maxPosition,
           eventStartTime: row.eventStartTime ?? null,
+          eventSlug: row.eventSlug ?? null,
           makerFeeRate: row.makerFeeRate ?? 0,
           volume24h: 0, // two-sided, diagnostic only — not persisted
           bidVol12h: Number(row.bidVol12h ?? 0),
@@ -364,6 +365,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         rewardScore: String(rewardScore),
         maxPosition: config.maxPosition,
         eventStartTime: config.eventStartTime ?? null,
+        eventSlug: config.eventSlug ?? null,
         makerFeeRate: config.makerFeeRate,
         bidVol12h: String(config.bidVol12h),
         marketShareFactor: String(config.marketShareFactor),

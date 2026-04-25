@@ -49,6 +49,8 @@ type MarketConfig = {
   maxPosition: number;
   rewardsMaxSpread: number;
   eventStartTime: string | null;
+  /** Polymarket event slug — used to build https://polymarket.com/event/{slug}. */
+  eventSlug: string | null;
   negRisk: boolean;
   minOrderSize: number;
   yesTokenId: string;
@@ -186,6 +188,37 @@ type CockpitData = {
 
 function fetcher<T>(url: string): Promise<T> {
   return fetch(url).then((r) => r.json() as Promise<T>);
+}
+
+/**
+ * Render a market title. When the market has a Polymarket `eventSlug`, the
+ * title becomes a subtle anchor to https://polymarket.com/event/{slug};
+ * otherwise it renders as plain text (no anchor, no hover state) so stale
+ * rows from before this column existed don't show dead links.
+ */
+function MarketTitleLink({
+  title,
+  eventSlug,
+  className,
+}: {
+  title: string;
+  eventSlug: string | null;
+  className?: string;
+}): React.JSX.Element {
+  if (eventSlug === null || eventSlug === "") {
+    return <span className={className}>{title}</span>;
+  }
+  return (
+    <a
+      href={`https://polymarket.com/event/${eventSlug}`}
+      target="_blank"
+      rel="noopener noreferrer"
+      className={cn("hover:underline decoration-dotted underline-offset-2", className)}
+      title="Open on Polymarket"
+    >
+      {title}
+    </a>
+  );
 }
 
 // ─── Stat Card ────────────────────────────────────────────────────
@@ -912,7 +945,7 @@ function UnwindCard({
       <CardHeader className="pb-3">
         <div className="flex items-start justify-between gap-2">
           <CardTitle className="text-base leading-tight line-clamp-2">
-            {config.title}
+            <MarketTitleLink title={config.title} eventSlug={config.eventSlug} />
           </CardTitle>
           <div className="flex items-center gap-1.5 shrink-0">
             {config.eventStartTime !== null && (
@@ -1211,7 +1244,9 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
       {/* ── Header ─────────────────────────────────────────── */}
       <CardHeader className="pb-3">
         <div className="flex items-start justify-between gap-2">
-          <CardTitle className="text-base leading-tight line-clamp-2">{config.title}</CardTitle>
+          <CardTitle className="text-base leading-tight line-clamp-2">
+            <MarketTitleLink title={config.title} eventSlug={config.eventSlug} />
+          </CardTitle>
           <div className="flex items-center gap-1.5 shrink-0">
             {shieldUsdc > 0 && (
               <span
