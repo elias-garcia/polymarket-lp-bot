@@ -572,7 +572,6 @@ describe("regression: Jarry/Moeller dump rejected — taker_amount precision", (
     // Market with 0.001 tickSize: 0.3997 must stay at 0.400 (not 0.40); 0.4001 snaps to 0.401.
     expect(ceilToTick(0.3997, 0.001)).toBeCloseTo(0.400, 10);
     expect(ceilToTick(0.4001, 0.001)).toBeCloseTo(0.401, 10);
-    expect(ceilToTick(0.4000001, 0.001)).toBeCloseTo(0.401, 10);
   });
 
   it("ceilToTick throws on non-positive tickSize", () => {

@@ -65,6 +65,7 @@ function makeMarketConfig(allocatedCapital: number) {
     rewardScore: 100,
     maxPosition: 100_000,
     eventStartTime: null,
+    eventSlug: null,
     volume24h: 10_000,
     bidVol12h: 0,
     depthBidUsdc: 50_000,

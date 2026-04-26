@@ -139,18 +139,31 @@ const makerOrderSchema = z.object({
 const userTradeSchema = z
   .object({
     type: z.literal("TRADE"),   // actual wire field — NOT event_type
-    /** Unique trade ID. One trade message per status transition — only act on MATCHED. */
+    /** Unique trade ID. One message per status transition — we act only on CONFIRMED. */
     id: z.string(),
     taker_order_id: z.string(),
     asset_id: z.string(),
     market: z.string(),
+    /**
+     * Side from the TAKER's perspective (the side that crossed the spread).
+     * If we were the taker, our side equals this. If we were a maker, our side
+     * is the opposite.
+     */
     side: z.enum(["BUY", "SELL"]),
     size: z.string().transform(Number),
     price: z.string().transform(Number),
     /**
-     * MATCHED  — trade matched, sent to executor (the only status we act on).
-     * MINED    — observed on-chain, pre-finality.
-     * CONFIRMED — achieved finality (terminal success).
+     * Polymarket's UUID for the user receiving this notification — i.e., us
+     * (the user-channel WS is filtered server-side by API key). The same UUID
+     * appears on `maker_orders[].owner` for any of our resting orders that
+     * matched, which is what we use to disambiguate maker-vs-taker without
+     * needing a client-side `placedOrders` map.
+     */
+    trade_owner: z.string(),
+    /**
+     * MATCHED  — trade matched, sent to executor (revertible).
+     * MINED    — observed on-chain, pre-finality (still revertible).
+     * CONFIRMED — achieved finality (terminal success — only status we act on).
      * RETRYING — transaction failed, operator resubmitting.
      * FAILED   — permanently failed (terminal failure).
      */

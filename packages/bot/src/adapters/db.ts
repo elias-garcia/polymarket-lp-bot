@@ -169,7 +169,12 @@ export type DbAdapter = {
 
   // ── Event inserts (one per event type) ─────────────────────────
   insertMidpointEvent(event: MidpointUpdatedEvent): Promise<void>;
-  insertFillEvent(event: OrderFilledEvent): Promise<void>;
+  /**
+   * Record a single executed order leg (BUY fill, passive SELL fill, FAK
+   * SELL fill — anything that produced a confirmed on-chain trade).
+   * Persists to `order_executions` (formerly `fill_events`).
+   */
+  insertOrderExecution(event: OrderFilledEvent): Promise<void>;
   insertOrderPlacedEvent(event: OrderPlacedEvent): Promise<void>;
   insertOrderCancelledEvent(event: OrderCancelledEvent): Promise<void>;
   insertLpSpreadEvent(event: LpSpreadCalculatedEvent): Promise<void>;
@@ -313,6 +318,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           competitiveness: Number(row.competitiveness),
           maxPosition: row.maxPosition,
           eventStartTime: row.eventStartTime ?? null,
+          eventSlug: row.eventSlug ?? null,
           makerFeeRate: row.makerFeeRate ?? 0,
           volume24h: 0, // two-sided, diagnostic only — not persisted
           bidVol12h: Number(row.bidVol12h ?? 0),
@@ -364,6 +370,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         rewardScore: String(rewardScore),
         maxPosition: config.maxPosition,
         eventStartTime: config.eventStartTime ?? null,
+        eventSlug: config.eventSlug ?? null,
         makerFeeRate: config.makerFeeRate,
         bidVol12h: String(config.bidVol12h),
         marketShareFactor: String(config.marketShareFactor),
@@ -531,8 +538,8 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
       });
     },
 
-    async insertFillEvent(e: OrderFilledEvent): Promise<void> {
-      await db.insert(schema.fillEvents).values({
+    async insertOrderExecution(e: OrderFilledEvent): Promise<void> {
+      await db.insert(schema.orderExecutions).values({
         orderId: e.orderId,
         marketId: e.marketId,
         tokenId: e.tokenId,

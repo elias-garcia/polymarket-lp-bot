@@ -46,6 +46,7 @@ const MARKET_CONFIG = {
   rewardScore: 100,
   maxPosition: 10_000,
   eventStartTime: null,
+  eventSlug: null,
   volume24h: 10_000,
   bidVol12h: 5_000,
   depthBidUsdc: 5_000,

@@ -35,8 +35,17 @@ export const midpointEvents = pgTable(
 
 // ─── order:filled ────────────────────────────────────────────────
 
-export const fillEvents = pgTable(
-  "fill_events",
+/**
+ * `order_executions` — one row per executed order leg the bot is involved in.
+ *
+ * Covers every kind of order execution we care to record: passive maker BUY
+ * fills (LP entry), passive maker SELL fills (unwind drain), FAK-taker SELL
+ * fills (Phase-2 dump), and any future order type. Renamed from the old
+ * `fill_events` so the table name matches what it actually stores: the
+ * audit trail of every order that produced a CONFIRMED on-chain leg.
+ */
+export const orderExecutions = pgTable(
+  "order_executions",
   {
     id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
     orderId: text("order_id").notNull(),
@@ -44,17 +53,26 @@ export const fillEvents = pgTable(
     tokenId: text("token_id").notNull(),
     side: text("side").notNull(),
     price: numeric("price").notNull(),
+    /** Amount of the order that executed (filled). Kept as `filled_size` for
+     *  backwards-compatibility with existing dashboards / queries. */
     filledSize: numeric("filled_size").notNull(),
-    /** On-chain tx hash from the MINED WS event. Null for pre-migration rows. */
+    /** On-chain tx hash from the WS CONFIRMED event. */
     transactionHash: text("transaction_hash"),
     timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [
-    index("idx_fill_events_market").on(table.marketId),
-    index("idx_fill_events_order").on(table.orderId),
-    index("idx_fill_events_timestamp").on(table.timestamp),
+    index("idx_order_executions_market").on(table.marketId),
+    index("idx_order_executions_order").on(table.orderId),
+    index("idx_order_executions_timestamp").on(table.timestamp),
   ],
 );
+
+/**
+ * Backwards-compat alias for code paths that still import `fillEvents`.
+ * Prefer the `orderExecutions` name in new code; this re-export lets us
+ * land the table rename without a synchronized rename of every caller.
+ */
+export const fillEvents = orderExecutions;
 
 // ─── order:placed ────────────────────────────────────────────────
 
@@ -206,6 +224,13 @@ export const marketConfigs = pgTable("market_configs", {
   rewardScore: numeric("reward_score").notNull().default("0"),
   maxPosition: integer("max_position").notNull(),
   eventStartTime: text("event_start_time"),
+  /**
+   * Polymarket event slug — the URL segment for the public market page:
+   *   https://polymarket.com/event/{eventSlug}
+   * Populated from the rewards API's `event_slug`. Nullable because
+   * pre-existing rows migrated into this column with NULL.
+   */
+  eventSlug: text("event_slug"),
   negRisk: boolean("neg_risk").notNull().default(false),
   negRiskMarketId: text("neg_risk_market_id"),
   /**

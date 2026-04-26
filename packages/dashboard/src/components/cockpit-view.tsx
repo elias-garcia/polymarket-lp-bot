@@ -49,6 +49,8 @@ type MarketConfig = {
   maxPosition: number;
   rewardsMaxSpread: number;
   eventStartTime: string | null;
+  /** Polymarket event slug — used to build https://polymarket.com/event/{slug}. */
+  eventSlug: string | null;
   negRisk: boolean;
   minOrderSize: number;
   yesTokenId: string;
@@ -186,6 +188,37 @@ type CockpitData = {
 
 function fetcher<T>(url: string): Promise<T> {
   return fetch(url).then((r) => r.json() as Promise<T>);
+}
+
+/**
+ * Render a market title. When the market has a Polymarket `eventSlug`, the
+ * title becomes a subtle anchor to https://polymarket.com/event/{slug};
+ * otherwise it renders as plain text (no anchor, no hover state) so stale
+ * rows from before this column existed don't show dead links.
+ */
+function MarketTitleLink({
+  title,
+  eventSlug,
+  className,
+}: {
+  title: string;
+  eventSlug: string | null;
+  className?: string;
+}): React.JSX.Element {
+  if (eventSlug === null || eventSlug === "") {
+    return <span className={className}>{title}</span>;
+  }
+  return (
+    <a
+      href={`https://polymarket.com/event/${eventSlug}`}
+      target="_blank"
+      rel="noopener noreferrer"
+      className={cn("hover:underline decoration-dotted underline-offset-2", className)}
+      title="Open on Polymarket"
+    >
+      {title}
+    </a>
+  );
 }
 
 // ─── Stat Card ────────────────────────────────────────────────────
@@ -745,9 +778,9 @@ function ActivityPanel({
 // firstFilledAt ≥ timeoutMs`). postedAt is shown only as a cosmetic subtext
 // because cancel+repost resets it but does NOT reset the bot's timer.
 
-/** Format an ms duration as "Nh Mm" / "Mm Ss" / "Ss". Negative → "now". */
+/** Format an ms duration as "Nh Mm" / "Mm Ss" / "Ss". Negative → "Now". */
 function fmtDurationMs(ms: number): string {
-  if (ms <= 0) return "now";
+  if (ms <= 0) return "Now";
   const secs = Math.floor(ms / 1_000);
   const mins = Math.floor(secs / 60);
   const hours = Math.floor(mins / 60);
@@ -984,7 +1017,7 @@ function UnwindCard({
       <CardHeader className="pb-3">
         <div className="flex items-start justify-between gap-2">
           <CardTitle className="text-base leading-tight line-clamp-2">
-            {config.title}
+            <MarketTitleLink title={config.title} eventSlug={config.eventSlug} />
           </CardTitle>
           <div className="flex items-center gap-1.5 shrink-0">
             {config.eventStartTime !== null && (
@@ -1044,8 +1077,12 @@ function UnwindCard({
                 />
               </div>
             )}
-            {/* Phase-2 status hints */}
-            {stopLossTripped ? (
+            {/* Phase-2 status hints — only the stop-loss case earns a line.
+                "no passive ASK live" was previously surfaced here too but
+                the same fact is already obvious from the Passive row in
+                the position panel (shows "—") and the empty depth ladder,
+                so the redundant line just added noise. */}
+            {stopLossTripped && (
               <div className="mt-2 text-xs text-rose-600 dark:text-rose-400">
                 Stop-loss tripped — best bid{" "}
                 <span className="font-mono">{fmtCents(liveBestBid ?? 0)}</span>{" "}
@@ -1053,11 +1090,7 @@ function UnwindCard({
                 <span className="font-mono">{fmtCents(stopLossFloor)}</span>{" "}
                 ({(stopLossThreshold * 100).toFixed(1)}% threshold) — next tick FAKs.
               </div>
-            ) : noAskLive ? (
-              <div className="mt-2 text-xs text-rose-600 dark:text-rose-400">
-                No passive ASK live — next unwind tick will FAK.
-              </div>
-            ) : null}
+            )}
             <div className="mt-1.5 text-xs text-muted-foreground">
               Filled {fmtRelTime(openPosition.firstFilledAt)}
               {passiveAsk?.postedAt && (
@@ -1120,7 +1153,7 @@ function UnwindCard({
                 }
                 pnlUsdc={passivePnlUsdc}
                 pnlPct={passivePnlPct}
-                emptyText="— (no resting ASK)"
+                emptyText="—"
               />
               <ScenarioRow
                 label={
@@ -1164,11 +1197,6 @@ function UnwindCard({
               // doesn't apply here. Pass 0 to hide the "$Xk ahead" chip.
               queueAheadUsdc={0}
             />
-            {passiveAsk === null && (
-              <div className="text-xs text-rose-600 dark:text-rose-400">
-                No passive ASK posted.
-              </div>
-            )}
           </div>
 
           {/* RIGHT — Recent dumps */}
@@ -1283,7 +1311,9 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
       {/* ── Header ─────────────────────────────────────────── */}
       <CardHeader className="pb-3">
         <div className="flex items-start justify-between gap-2">
-          <CardTitle className="text-base leading-tight line-clamp-2">{config.title}</CardTitle>
+          <CardTitle className="text-base leading-tight line-clamp-2">
+            <MarketTitleLink title={config.title} eventSlug={config.eventSlug} />
+          </CardTitle>
           <div className="flex items-center gap-1.5 shrink-0">
             {shieldUsdc > 0 && (
               <span
@@ -1602,7 +1632,6 @@ export function CockpitView(): React.JSX.Element {
             className="flex items-center gap-2 text-lg font-semibold select-none hover:text-muted-foreground transition-colors"
             aria-expanded={unwindOpen}
           >
-            <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
             Unwinding ({unwindingMarkets.length})
             <ChevronDown
               className={cn(

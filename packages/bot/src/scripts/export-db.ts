@@ -77,7 +77,7 @@ const tables = [
   { name: "position_dumped_events", orderBy: "id" },
 
   // ── Core trading events ───────────────────────────────────────
-  { name: "fill_events", orderBy: "id" },
+  { name: "order_executions", orderBy: "id" },
   { name: "order_placed_events", orderBy: "id" },
   { name: "order_cancelled_events", orderBy: "id" },
 
@@ -155,7 +155,7 @@ async function main(): Promise<void> {
   console.log(`  Midpoint updates:     ${String(get("midpoint_events"))}`);
   console.log(`  LP spreads calc'd:    ${String(get("lp_spread_events"))}`);
   console.log(`  Orders placed:        ${String(get("order_placed_events"))}`);
-  console.log(`  Orders filled:        ${String(get("fill_events"))}`);
+  console.log(`  Orders executed:      ${String(get("order_executions"))}`);
   console.log(`  Orders cancelled:     ${String(get("order_cancelled_events"))}`);
   console.log(`  Positions opened:     ${String(get("position_opened_events"))}`);
   console.log(`  Positions dumped:     ${String(get("position_dumped_events"))}`);

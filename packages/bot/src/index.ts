@@ -357,7 +357,11 @@ async function main(): Promise<void> {
   // ── 2. Reconcile State ─────────────────────────────────────────────
   // Note: on first run, marketConfigs will be empty — the reward scanner
   // will populate them after starting. Reconcile handles this gracefully.
-  await reconcile({
+  // For FILL_TRIPPED markets (positions carried across a restart) reconcile
+  // also returns the persisted market_configs rows so the unwind engine can
+  // resolve title / yesTokenId / tickSize / makerFeeRate / negRisk before
+  // the next scanner run rebuilds the ACTIVE set.
+  const reconciled = await reconcile({
     clob: clobAdapter,
     chain: chainAdapter,
     db,
@@ -380,13 +384,19 @@ async function main(): Promise<void> {
     log: log.child("position-reconciler"),
     walletAddress: positionWallet,
   });
-  // Both maps start empty: the reconciler already disabled all market_configs
-  // rows in DB and cancelled any stale CLOB orders. The reward scanner's
-  // onReady() fires its first scan() immediately after engines start (~1-2 s
-  // round trip) and will re-populate both state and DB with a fresh desired
-  // set. openPositions is kept so the unwind engine can drain any carried-over
-  // long positions right away without waiting for the scanner.
-  const seededState = { markets: {}, marketConfigs: {}, openPositions };
+  // openPositions comes from data-api (on-chain truth — authoritative for
+  // what we actually hold). markets / marketConfigs come from the DB-side
+  // reconciler — those rows carry the human-readable title plus the
+  // yes/no tokenId mapping the unwind engine needs to label SELLs as YES vs
+  // NO and to surface the market name in telegrams. Without this seed, the
+  // unwind engine on a restart would emit "Unwind started" with the raw
+  // marketId hex and default the side label to NO until the scanner's next
+  // run rebuilt the configs (which never happens for FILL_TRIPPED markets).
+  const seededState = {
+    markets: reconciled.state.markets,
+    marketConfigs: reconciled.state.marketConfigs,
+    openPositions,
+  };
 
   // ── 3. Start Event Logger ──────────────────────────────────────────
   const eventLogger = createEventLogger({
@@ -454,7 +464,6 @@ async function main(): Promise<void> {
       store,
       wsAdapter: userWs,
       auth: userWsAuth,
-      notifier,
       log: log.child("fill-handler"),
     }),
     createUnwindEngine({

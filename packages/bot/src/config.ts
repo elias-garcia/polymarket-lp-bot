@@ -72,9 +72,11 @@ export const config: Config = {
 
   // ─── Reward Scanner ──────────────────────────────────────────────
   rewardScanner: {
-    pollIntervalMs: 15 * 60 * 1_000, // 15 min — full refresh
-    fastScanIntervalMs: 2 * 60 * 1_000,     // 2 min — book-only re-evaluate of active set
+    pollIntervalMs: 10 * 60 * 1_000, // 10 min — full refresh
+    fastScanIntervalMs: 1.5 * 60 * 1_000,     // 2 min — book-only re-evaluate of active set
     minRatePerDay: 50,              // skip micro-reward markets
+    // Two-sided quoting (YES + NO) doubles capital deployed per market,
+    // so we cap the active set tighter than the BUY-YES-only branch.
     maxActiveMarkets: 2,
 
     // Category filter: one API call is made per slug (results are rate-sorted

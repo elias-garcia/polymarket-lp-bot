@@ -15,16 +15,15 @@ export type ActivityStats = {
     /** REWARD + MAKER_REBATE usdcSize in the last 24h */
     rewardsUsdc: number;
     /**
-     * Pure cashflow P&L: sum(SELL.usdcSize) − sum(BUY.usdcSize) across all
-     * TRADEs in the last 24h, grouped per market (conditionId) then summed.
+     * Pure cashflow P&L: sum(SELL.usdcSize) − sum(BUY.usdcSize), bucketed
+     * per (conditionId, asset) and counted ONLY for fully round-tripped
+     * positions (BUY token size ≈ SELL token size). Per-conditionId values
+     * are then summed for the response.
      *
-     * NO mark-to-market on open inventory — open positions are counted at
-     * −100% of cost until they're sold or resolved. This matches the actual
-     * USDC that has moved in/out of the wallet and is the same definition
-     * the user is reconciling against on Polymarket's UI.
-     *
-     * Previous formula `sells − buys + inventoryValue` inflated P&L by the
-     * mark-to-market value of held tokens (the bug the dashboard had).
+     * Open inventory is excluded entirely — partial sells never produce a
+     * misleading "phantom loss" that disappears when the rest of the
+     * position dumps. Once a token is fully sold, its full cashflow joins
+     * the headline figure.
      */
     pnlUsdc: number;
     /** Per-market cashflow P&L for drill-down/audit. */

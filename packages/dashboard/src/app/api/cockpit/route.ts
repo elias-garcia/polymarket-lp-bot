@@ -662,7 +662,7 @@ export async function GET(): Promise<Response> {
 
       db.execute<{ market_id: string; fill_count: string }>(sql`
         SELECT market_id, COUNT(*)::int AS fill_count
-        FROM fill_events
+        FROM order_executions
         GROUP BY market_id
       `),
 
@@ -675,7 +675,7 @@ export async function GET(): Promise<Response> {
       `),
 
       db.execute<{ total: string }>(sql`
-        SELECT COUNT(*)::int AS total FROM fill_events
+        SELECT COUNT(*)::int AS total FROM order_executions
       `),
 
       db.execute<{ total: string }>(sql`
@@ -970,6 +970,7 @@ export async function GET(): Promise<Response> {
           maxPosition: c.maxPosition,
           rewardsMaxSpread: Number(c.rewardsMaxSpread),
           eventStartTime: c.eventStartTime,
+          eventSlug: c.eventSlug,
           negRisk: c.negRisk,
           minOrderSize: Number(c.minOrderSize),
           yesTokenId: c.yesTokenId,
@@ -986,9 +987,9 @@ export async function GET(): Promise<Response> {
               midpoint: Number(s.midpoint),
               // P&L is the cashflow (SELLs − BUYs) for this market from the
               // wallet's activity feed — the single source of truth for P&L.
-              // The DB's realizedPnl/unrealizedPnl fields were derived only
-              // from dump spread cost and missed the BUY cost basis, which
-              // produced the +$3k / −$2k dashboard drift.
+              // Only fully round-tripped (conditionId, asset) buckets count;
+              // a position with open inventory contributes 0 here until it
+              // closes out. Prevents partial-sell phantom-loss / phantom-gain.
               pnl: pnlByMarket[c.marketId] ?? 0,
               updatedAt: s.updatedAt.toISOString(),
             }

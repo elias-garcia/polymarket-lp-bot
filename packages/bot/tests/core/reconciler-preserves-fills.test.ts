@@ -80,7 +80,7 @@ function makeClob(openOrders: Array<{ orderId: string }> = []) {
 // MUST NOT appear in the reconciler's call list — fills have to survive a
 // restart.
 const EVENT_TABLE_METHODS_THAT_MUST_NOT_RUN = [
-  "insertFillEvent",
+  "insertOrderExecution",
   "insertOrderCancelledEvent",
   "insertOrderPlacedEvent",
   "insertLpDumpCompletedEvent",

@@ -4,7 +4,7 @@ import { getDb } from "@/lib/db";
 import {
   orderPlacedEvents,
   orderCancelledEvents,
-  fillEvents,
+  orderExecutions,
   lpDumpCompletedEvents,
   marketConfigs,
 } from "@polymarket/db";
@@ -61,9 +61,9 @@ export async function GET(req: Request): Promise<Response> {
       .limit(perTypeCap),
     db
       .select()
-      .from(fillEvents)
-      .where(gte(fillEvents.timestamp, twentyFourHoursAgo))
-      .orderBy(desc(fillEvents.timestamp))
+      .from(orderExecutions)
+      .where(gte(orderExecutions.timestamp, twentyFourHoursAgo))
+      .orderBy(desc(orderExecutions.timestamp))
       .limit(perTypeCap),
     db
       .select()

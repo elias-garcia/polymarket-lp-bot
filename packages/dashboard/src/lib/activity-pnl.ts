@@ -7,12 +7,17 @@
  * cost basis entirely, which led to a +$3k headline figure when the wallet
  * was actually down ~$2k.
  *
- * Formula (per market, then summed):
+ * Formula (per closed (conditionId, asset) bucket, then summed):
  *   pnl = Σ SELL.usdcSize  −  Σ BUY.usdcSize
  *
+ * "Closed" means the bucket's BUY token size equals its SELL token size
+ * (within an epsilon). Buckets with open inventory are EXCLUDED — counting
+ * a partial sell against the full BUY cost would overstate losses today
+ * and overstate gains tomorrow when the rest of the position dumps.
+ *
  * Open inventory is intentionally NOT marked-to-market here. Tokens the bot
- * still holds count as a negative until they are sold or resolved. This
- * matches the actual USDC that has moved in/out of the wallet and is the
+ * still holds simply don't appear in the headline P&L until the position
+ * round-trips. This matches the actual realized USDC movement and is the
  * same number a user would compute by hand from Polymarket's UI.
  */
 
@@ -21,6 +26,10 @@ export type RawTradeActivity = Readonly<{
   side: string;
   /** USDC notional for this fill (price × size, no fees). */
   usdcSize: number;
+  /** Token count for this fill (positive). Used for round-trip detection. */
+  size: number;
+  /** Outcome token id (uint256 as decimal string). Distinguishes YES vs NO. */
+  asset: string;
   /** Polymarket marketId (conditionId). Used to bucket per-market P&L. */
   conditionId: string;
 }>;
@@ -34,6 +43,10 @@ export type RawActivity = Readonly<{
   type: string;
   side: string;
   usdcSize: number;
+  /** Token count. Zero for non-trade rows (REWARD, MAKER_REBATE). */
+  size: number;
+  /** Outcome tokenId. Empty string for non-trade rows. */
+  asset: string;
   timestamp: number;
   transactionHash: string;
   conditionId: string;
@@ -47,50 +60,73 @@ export type CashflowPnlResult = Readonly<{
 }>;
 
 /**
- * Group trades by conditionId, sum SELL proceeds and subtract BUY costs,
- * return per-market and total.
+ * Bucket trades by (conditionId, asset), sum SELL proceeds and subtract BUY
+ * costs, and return per-market and total — but ONLY for buckets where the
+ * position has been fully round-tripped (BUY size ≈ SELL size).
  *
- * Trades with empty/missing conditionId are bucketed under "unknown" so
- * they're still reflected in the total — silently dropping them would hide
- * money movement from the operator.
+ * Why per-(conditionId, asset)? A single market has two outcome tokens
+ * (YES and NO). The bot may close out one side while still holding the
+ * other; counting a closed YES round-trip in the same conditionId where
+ * NO is still open is correct — the YES cashflow is realized — and is
+ * cleanly handled by tokenId-level bucketing.
  *
- * Only markets with BOTH a BUY and a SELL in the window are included:
+ * Why "closed only"?
  *
- *   BUY-only  (fill with no dump yet): position is still open — no realized
- *     P&L. Counting the BUY cost would show a large loss that disappears
- *     tomorrow when the dump arrives, making daily figures misleading.
+ *   Partial sell (BUY 800 then SELL 200, still hold 600): counting the
+ *     full BUY cost against just $200-worth of proceeds would show a
+ *     phantom $230 loss that disappears later when the rest dumps.
  *
- *   SELL-only (dump whose fill was before the window): the buy cost is not
- *     in the window, so counting just the proceeds would show phantom profit.
+ *   BUY-only  (fill with no dump yet): position still open — no realized
+ *     P&L yet.
  *
- * Both cases are excluded so the metric only reflects completed round-trips.
+ *   SELL-only (dump whose buy fell outside the window): cost basis is
+ *     missing, so counting just the proceeds would show phantom profit.
+ *
+ * All three are excluded by the same rule: |buySize − sellSize| > epsilon.
+ *
+ * Trades with empty conditionId or asset are bucketed under "unknown" so
+ * they're still reflected when round-tripped — silently dropping them
+ * would hide money movement from the operator.
  */
 export function computeCashflowPnl(
   trades: ReadonlyArray<RawTradeActivity>,
 ): CashflowPnlResult {
-  const perMarket: Record<string, number> = {};
+  // Per (conditionId, asset) bucket, accumulate token sizes and signed cashflow.
+  type Bucket = Readonly<{
+    conditionId: string;
+    /** Mutable accumulators — reassigned in place to keep the shape simple. */
+  }> & { buySize: number; sellSize: number; cashflow: number };
+  const buckets = new Map<string, Bucket>(); // key = `${conditionId}|${asset}`
 
-  const marketsWithBuy  = new Set<string>();
-  const marketsWithSell = new Set<string>();
   for (const t of trades) {
     if (!Number.isFinite(t.usdcSize) || t.usdcSize === 0) continue;
-    const key = t.conditionId !== "" ? t.conditionId : "unknown";
-    if (t.side === "BUY")  marketsWithBuy.add(key);
-    if (t.side === "SELL") marketsWithSell.add(key);
+    if (!Number.isFinite(t.size) || t.size === 0) continue;
+    const cond = t.conditionId !== "" ? t.conditionId : "unknown";
+    const asset = t.asset !== "" ? t.asset : "unknown";
+    const key = `${cond}|${asset}`;
+    const b = buckets.get(key) ?? { conditionId: cond, buySize: 0, sellSize: 0, cashflow: 0 };
+    if (t.side === "BUY") {
+      b.buySize += t.size;
+      b.cashflow -= t.usdcSize;
+    } else if (t.side === "SELL") {
+      b.sellSize += t.size;
+      b.cashflow += t.usdcSize;
+    } else {
+      continue; // unknown side — ignore
+    }
+    buckets.set(key, b);
   }
 
-  for (const t of trades) {
-    if (!Number.isFinite(t.usdcSize) || t.usdcSize === 0) continue;
-    const key = t.conditionId !== "" ? t.conditionId : "unknown";
-    // Require both sides in the window — incomplete round-trips are excluded.
-    if (!marketsWithBuy.has(key) || !marketsWithSell.has(key)) continue;
-    const signed = t.side === "SELL"
-      ? t.usdcSize
-      : t.side === "BUY"
-        ? -t.usdcSize
-        : 0;
-    if (signed === 0) continue;
-    perMarket[key] = (perMarket[key] ?? 0) + signed;
+  // Epsilon for "closed". Polymarket sizes are token counts (not USDC) and
+  // can carry sub-cent dust from price/size rounding at the matcher. 0.01
+  // tokens = 1¢ worth at price 1.00 — well below any minOrderSize.
+  const CLOSED_EPSILON = 0.01;
+
+  const perMarket: Record<string, number> = {};
+  for (const b of buckets.values()) {
+    const open = b.buySize - b.sellSize;
+    if (Math.abs(open) > CLOSED_EPSILON) continue; // position still open
+    perMarket[b.conditionId] = (perMarket[b.conditionId] ?? 0) + b.cashflow;
   }
 
   let totalPnl = 0;
@@ -117,6 +153,11 @@ function parseActivityRow(raw: unknown): RawActivity {
     type: String(row["type"] ?? ""),
     side: String(row["side"] ?? ""),
     usdcSize: Number(row["usdcSize"] ?? 0),
+    // `size` is the token count for TRADE rows. REWARD/MAKER_REBATE rows
+    // either omit the field or set it to 0 — Number(undefined) → NaN, so
+    // coalesce to 0 to keep downstream filters happy.
+    size: Number(row["size"] ?? 0),
+    asset: String(row["asset"] ?? ""),
     timestamp: Number(row["timestamp"] ?? 0),
     transactionHash: String(row["transactionHash"] ?? ""),
     conditionId: String(row["conditionId"] ?? ""),
@@ -197,7 +238,13 @@ export function tradesFromActivity(
   const trades: RawTradeActivity[] = [];
   for (const it of items) {
     if (it.type !== "TRADE") continue;
-    trades.push({ side: it.side, usdcSize: it.usdcSize, conditionId: it.conditionId });
+    trades.push({
+      side: it.side,
+      usdcSize: it.usdcSize,
+      size: it.size,
+      asset: it.asset,
+      conditionId: it.conditionId,
+    });
   }
   return trades;
 }

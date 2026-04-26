@@ -43,7 +43,7 @@ export function fmtTokenSize(n: number): string {
 
 export function fmtCountdown(isoString: string): string {
   const diff = new Date(isoString).getTime() - Date.now();
-  if (diff <= 0) return "started";
+  if (diff <= 0) return "Started";
   const secs = Math.floor(diff / 1_000);
   const mins = Math.floor(secs / 60);
   const hours = Math.floor(mins / 60);
