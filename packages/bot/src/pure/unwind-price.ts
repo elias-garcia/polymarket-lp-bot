@@ -53,41 +53,44 @@ export type PassivePriceResult =
     };
 
 /**
+ * Polymarket's price grid maxes out at 4 decimal places (smallest tick is
+ * 0.0001). Working in integer 1/10000ths means we never produce or compare
+ * floats whose `.toString()` carries trailing dust like
+ * `0.29000000000000004`, which is the entire reason this function exists.
+ */
+const PRICE_SCALE = 10_000;
+
+/**
  * Round a price UP to the nearest tick of the given grid size.
  *
  * Mirrors `pure/dump.ts#ceilToTick` — duplicated here to keep this module
  * free of cross-imports.
  *
- * Naive `Math.ceil(price / tickSize) * tickSize` (or its inverted-scale
+ * The naive `Math.ceil(price / tickSize) * tickSize` (or its inverted-scale
  * cousin) loses to floating-point dust: e.g. `0.28 + 0.01` evaluates to
- * `0.29000000000000004`, and `Math.ceil(0.29000000000000004 * 100)` is
- * `30`, returning `0.30` when the answer should clearly be `0.29`. This
+ * `0.29000000000000004`, so `Math.ceil(0.29000000000000004 * 100) = 30`,
+ * returning `0.30` when the answer is clearly `0.29`. Recorded bug: this
  * single-tick mis-pricing kept an unwind SELL stuck at `0.30` instead of
  * `0.29`, no-oping every tick because the cached "existing" price kept
  * matching the (wrong) recomputed target.
  *
- * Fix: scale the price into "tick units" and check whether the result is
- * already an integer modulo IEEE-754 precision. If yes, return it as-is —
- * no `ceil` needed, the price was already on the grid. Otherwise `ceil`.
- *
- * `Number.EPSILON` is JS's standard relative-precision constant (≈ 2.22e-16);
- * the 8× factor budgets for a few arithmetic operations of accumulated
- * error. No magic constants, no per-tick tuning.
+ * Fix: convert the price and tick to integer 1/10000ths up front via
+ * `Math.round`. After that, all arithmetic is integer, the `% tick` test
+ * is exact, and the "is this already on the grid?" question has no
+ * floating-point ambiguity to resolve.
  */
 export function ceilToTick(price: number, tickSize: number): number {
   if (!(tickSize > 0)) throw new Error(`ceilToTick: invalid tickSize ${tickSize.toString()}`);
-  const inv = Math.round(1 / tickSize);
-  const scaled = price * inv;
-  const nearestInt = Math.round(scaled);
-  const ulp = Math.max(Math.abs(scaled), 1) * Number.EPSILON * 8;
-  // Within float precision of an integer tick → snap to it. This both
-  // avoids spurious ceil-ups from below (29.000…4 → 30) and from below-and-
-  // looking-down (27.999…7 from `0.29 − 0.01` already returns 0.28 because
-  // it ceils to 28, but the snap is still the principled answer).
-  if (Math.abs(scaled - nearestInt) <= ulp) {
-    return nearestInt / inv;
+  const tickInt = Math.round(tickSize * PRICE_SCALE);
+  if (tickInt === 0) {
+    throw new Error(`ceilToTick: tickSize ${tickSize.toString()} below grid precision`);
   }
-  return Math.ceil(scaled) / inv;
+  const priceInt = Math.round(price * PRICE_SCALE);
+  // Standard "ceiling toward next multiple of tickInt", with the no-op
+  // shortcut when priceInt already lands on a tick boundary.
+  const remainder = ((priceInt % tickInt) + tickInt) % tickInt;
+  const ceiledInt = remainder === 0 ? priceInt : priceInt + (tickInt - remainder);
+  return ceiledInt / PRICE_SCALE;
 }
 
 /**

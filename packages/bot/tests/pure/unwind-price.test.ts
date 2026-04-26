@@ -432,23 +432,25 @@ describe("ceilToTick", () => {
   // ── Floating-point dust regression ─────────────────────────────────
   // Recorded bug (Galatasaray vs Fenerbahçe market): bestBid=0.28,
   // bestAsk=0.29, tick=0.01. Phase-1 target = bestBid + tick = 0.29.
-  // JS computes 0.28 + 0.01 = 0.29000000000000004; without the epsilon
-  // guard `Math.ceil(0.29000000000000004 * 100) = 30` returns 0.30 —
-  // an entire tick above the intended price. The bot then re-derives
-  // the same wrong answer every tick, no-ops on the existing-order
-  // match, and the SELL sits at 0.30 forever even as the book moves.
+  // JS computes 0.28 + 0.01 = 0.29000000000000004; under the old
+  // float-arithmetic path, `Math.ceil(0.29000000000000004 * 100) = 30`
+  // returned 0.30 — an entire tick above the intended price. The bot
+  // then re-derived the same wrong answer every tick, no-oped on the
+  // existing-order match, and the SELL sat at 0.30 forever.
   it("absorbs IEEE-754 dust at tick boundaries (0.28 + 0.01 → 0.29, not 0.30)", () => {
     expect(ceilToTick(0.28 + 0.01, 0.01)).toBe(0.29);
     expect(ceilToTick(0.29 - 0.01, 0.01)).toBe(0.28);
-    // Another classic: 0.1 + 0.2 = 0.30000000000000004 must stay 0.30, not 0.31
+    // Classic float quirk: 0.1 + 0.2 = 0.30000000000000004 must stay 0.30
     expect(ceilToTick(0.1 + 0.2, 0.01)).toBe(0.30);
   });
 
-  it("still rounds genuine sub-tick increments UP", () => {
-    // The epsilon is small enough that any real sub-tick fraction
-    // rounds up — only sub-1e-9 dust is absorbed.
+  it("still rounds genuine sub-tick increments UP within Polymarket precision", () => {
+    // Polymarket prices have at most 4 decimal places (tightest tick =
+    // 0.0001), so legitimate sub-tick fractions like 0.291, 0.2901, or
+    // 0.0001-above-tick must still ceil. Anything finer than 4 decimals
+    // would never appear in real book data.
     expect(ceilToTick(0.291, 0.01)).toBe(0.30);
     expect(ceilToTick(0.2901, 0.01)).toBe(0.30);
-    expect(ceilToTick(0.2900001, 0.01)).toBe(0.30);
+    expect(ceilToTick(0.2001, 0.001)).toBe(0.201);
   });
 });

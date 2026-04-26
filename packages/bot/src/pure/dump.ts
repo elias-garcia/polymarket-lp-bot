@@ -237,21 +237,30 @@ export function ceilToCent(price: number): number {
  * Examples (tickSize = 0.001):
  *   0.3997 → 0.400  0.4001 → 0.401
  */
+/**
+ * Polymarket's price grid maxes out at 4 decimal places (smallest tick is
+ * 0.0001). Working in integer 1/10000ths means we never produce or compare
+ * floats whose `.toString()` carries trailing dust like
+ * `0.29000000000000004`, which is the entire reason this function exists.
+ */
+const PRICE_SCALE = 10_000;
+
 export function ceilToTick(price: number, tickSize: number): number {
   if (!(tickSize > 0)) throw new Error(`ceilToTick: invalid tickSize ${tickSize}`);
-  const inv = Math.round(1 / tickSize);
-  const scaled = price * inv;
-  // If `scaled` differs from an integer tick only by IEEE-754 dust, snap to
-  // that integer instead of ceiling — see `pure/unwind-price.ts#ceilToTick`
-  // for the full rationale (one-line summary: `0.28 + 0.01 * 100` is
-  // `29.000000000000004`, which `Math.ceil` lifts to `30`, mis-pricing the
-  // unwind SELL by an entire tick).
-  const nearestInt = Math.round(scaled);
-  const ulp = Math.max(Math.abs(scaled), 1) * Number.EPSILON * 8;
-  if (Math.abs(scaled - nearestInt) <= ulp) {
-    return nearestInt / inv;
+  const tickInt = Math.round(tickSize * PRICE_SCALE);
+  if (tickInt === 0) {
+    throw new Error(`ceilToTick: tickSize ${tickSize} below grid precision`);
   }
-  return Math.ceil(scaled) / inv;
+  const priceInt = Math.round(price * PRICE_SCALE);
+  // See `pure/unwind-price.ts#ceilToTick` for the full rationale. Short
+  // version: `0.28 + 0.01` evaluates to `0.29000000000000004` in IEEE-754,
+  // and a naive `Math.ceil(. * 100)` lifts that to `30`, mis-pricing the
+  // unwind SELL by an entire tick. Doing the math in integer 1/10000ths
+  // means we round the input to the price grid up front and `% tick` is
+  // exact afterwards.
+  const remainder = ((priceInt % tickInt) + tickInt) % tickInt;
+  const ceiledInt = remainder === 0 ? priceInt : priceInt + (tickInt - remainder);
+  return ceiledInt / PRICE_SCALE;
 }
 
 /**
