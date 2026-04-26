@@ -428,4 +428,27 @@ describe("ceilToTick", () => {
     expect(() => ceilToTick(0.5, 0)).toThrow();
     expect(() => ceilToTick(0.5, -0.01)).toThrow();
   });
+
+  // ── Floating-point dust regression ─────────────────────────────────
+  // Recorded bug (Galatasaray vs Fenerbahçe market): bestBid=0.28,
+  // bestAsk=0.29, tick=0.01. Phase-1 target = bestBid + tick = 0.29.
+  // JS computes 0.28 + 0.01 = 0.29000000000000004; without the epsilon
+  // guard `Math.ceil(0.29000000000000004 * 100) = 30` returns 0.30 —
+  // an entire tick above the intended price. The bot then re-derives
+  // the same wrong answer every tick, no-ops on the existing-order
+  // match, and the SELL sits at 0.30 forever even as the book moves.
+  it("absorbs IEEE-754 dust at tick boundaries (0.28 + 0.01 → 0.29, not 0.30)", () => {
+    expect(ceilToTick(0.28 + 0.01, 0.01)).toBe(0.29);
+    expect(ceilToTick(0.29 - 0.01, 0.01)).toBe(0.28);
+    // Another classic: 0.1 + 0.2 = 0.30000000000000004 must stay 0.30, not 0.31
+    expect(ceilToTick(0.1 + 0.2, 0.01)).toBe(0.30);
+  });
+
+  it("still rounds genuine sub-tick increments UP", () => {
+    // The epsilon is small enough that any real sub-tick fraction
+    // rounds up — only sub-1e-9 dust is absorbed.
+    expect(ceilToTick(0.291, 0.01)).toBe(0.30);
+    expect(ceilToTick(0.2901, 0.01)).toBe(0.30);
+    expect(ceilToTick(0.2900001, 0.01)).toBe(0.30);
+  });
 });

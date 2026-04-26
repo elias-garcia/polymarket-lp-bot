@@ -240,7 +240,18 @@ export function ceilToCent(price: number): number {
 export function ceilToTick(price: number, tickSize: number): number {
   if (!(tickSize > 0)) throw new Error(`ceilToTick: invalid tickSize ${tickSize}`);
   const inv = Math.round(1 / tickSize);
-  return Math.ceil(price * inv) / inv;
+  const scaled = price * inv;
+  // If `scaled` differs from an integer tick only by IEEE-754 dust, snap to
+  // that integer instead of ceiling — see `pure/unwind-price.ts#ceilToTick`
+  // for the full rationale (one-line summary: `0.28 + 0.01 * 100` is
+  // `29.000000000000004`, which `Math.ceil` lifts to `30`, mis-pricing the
+  // unwind SELL by an entire tick).
+  const nearestInt = Math.round(scaled);
+  const ulp = Math.max(Math.abs(scaled), 1) * Number.EPSILON * 8;
+  if (Math.abs(scaled - nearestInt) <= ulp) {
+    return nearestInt / inv;
+  }
+  return Math.ceil(scaled) / inv;
 }
 
 /**
