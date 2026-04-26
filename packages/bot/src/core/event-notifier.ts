@@ -3,22 +3,12 @@ import type { BotEvents } from "../domain/events";
 import type { NotifierAdapter } from "../adapters/notifier";
 import type { StateStore } from "./state";
 import type { LogAdapter } from "../domain/log";
+import { marketLink } from "../pure/telegram-format";
 
 export type EventNotifier = {
   /** Stop listening to bus events. */
   destroy(): void;
 };
-
-/**
- * Escape HTML special chars so market titles like "A < B" render correctly
- * when Telegram parses the message with parse_mode: "HTML".
- */
-function esc(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
-}
 
 /**
  * Subscribes to fill / dump events and forwards concise human-readable
@@ -52,9 +42,16 @@ export function createEventNotifier({
    */
   explorerTxBaseUrl: string;
 }): EventNotifier {
-  function titleFor(marketId: string): string {
+  /**
+   * Build the market-title line — an HTML anchor to the Polymarket event
+   * page when the config has a slug, plain escaped title otherwise. Falls
+   * back to a truncated marketId hex when no config is loaded yet (first
+   * scanner cycle or out-of-band fills).
+   */
+  function titleLine(marketId: string): string {
     const cfg = store.getState().marketConfigs[marketId];
-    return cfg?.title ?? marketId.slice(0, 10) + "…";
+    const title = cfg?.title ?? marketId.slice(0, 10) + "…";
+    return marketLink(title, cfg?.eventSlug);
   }
 
   function send(msg: string): void {
@@ -65,26 +62,34 @@ export function createEventNotifier({
   }
 
   const onFilled = (e: BotEvents["order:filled"][0]): void => {
-    const title = titleFor(e.marketId);
+    // SELL fills are surfaced via the dedicated `✅ Dump done` / `✅ Dump
+    // matched` telegrams below — sending both would duplicate the same
+    // size+price+pnl line under two different headers. The fill-handler
+    // still emits order:filled for SELLs so the audit log (fill_events)
+    // captures every leg; we just skip the per-fill ping for them.
+    if (e.side !== "BUY") return;
     const total = e.filledSize * e.price;
-    // order:filled is only emitted on MINED, so transactionHash is always present.
+    // order:filled is emitted on WS CONFIRMED, so transactionHash is always present.
     const txLink = e.transactionHash
       ? `\n<a href="${explorerTxBaseUrl}${e.transactionHash}">View on Polygonscan</a>`
       : "";
     const msg =
       `🔔 <b>Fill</b>\n` +
-      `${esc(title)}\n` +
-      `${e.side} ${e.filledSize} YES @ $${e.price.toFixed(2)} = $${total.toFixed(2)}` +
+      `${titleLine(e.marketId)}\n` +
+      `BUY ${e.filledSize} @ $${e.price.toFixed(2)} = $${total.toFixed(2)}` +
       txLink;
     send(msg);
   };
 
   const onDumpCompleted = (e: BotEvents["lp:dump-completed"][0]): void => {
-    const title = titleFor(e.marketId);
     const total = e.size * e.dumpPrice;
+    // YES vs NO label — derived from marketConfigs so a NO-side dump (rare
+    // but possible when two-sided quoting is enabled) reads correctly.
+    const cfg = store.getState().marketConfigs[e.marketId];
+    const sideLabel = cfg?.yesTokenId === e.tokenId ? "YES" : "NO";
     const baseLines =
-      `${esc(title)}\n` +
-      `SELL ${e.size} YES @ $${e.dumpPrice.toFixed(2)} = $${total.toFixed(2)}\n` +
+      `${titleLine(e.marketId)}\n` +
+      `SELL ${e.size} ${sideLabel} @ $${e.dumpPrice.toFixed(2)} = $${total.toFixed(2)}\n` +
       `Spread cost $${e.spreadCost.toFixed(2)}`;
 
     if (e.transactionHashes.length > 0) {

@@ -226,59 +226,11 @@ describe("unwind-engine decision logic", () => {
     await engine.stop();
   });
 
-  it("clamps spreadCost to 0 when dump price exceeds avgFillPrice (favorable exit)", async () => {
-    const bus = new EventEmitter<BotEvents>();
-    // avgFillPrice 0.40, dump at 0.48 → raw (0.40 - 0.48) * 10 = -0.8 → clamp to 0.
-    const store = makeStore(makePosition({ avgFillPrice: 0.4 }));
-    const log = makeLog();
-
-    const getOrderbook = vi.fn(async () => ({
-      marketId: MARKET_ID,
-      tokenId: TOKEN_ID,
-      bids: [{ price: 0.48, size: 500 }],
-      asks: [{ price: 0.52, size: 500 }],
-      timestamp: new Date(),
-    }));
-    const postOrder = vi.fn(async () => ({
-      orderId: "dump_favorable",
-      status: "matched",
-      makingAmount: 10,
-      takingAmount: 4.8, // avg 0.48
-      transactionsHashes: ["0xfavorable"],
-    }));
-    const signOrder = vi.fn(async () => signedOrder());
-
-    // The unwind engine emits dump:submitted (not lp:dump-completed directly —
-    // that fires from the fill-handler on WS MINED). spreadCost is computed and
-    // stored in dump:submitted; here we verify the clamp-to-0 logic.
-    const submittedEvents: BotEvents["dump:submitted"][0][] = [];
-    bus.on("dump:submitted", (e) => submittedEvents.push(e));
-
-    const engine = createUnwindEngine({
-      bus,
-      store,
-      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
-      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
-      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
-      log,
-      intervalMs: 50,
-      stopLossThreshold: 0.05,
-      maxDumpSlippage: 0.5,
-      // Force Phase 2 FAK path for tests that assert historical behaviour.
-      preEventFakBufferMs: 0,
-      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
-    });
-
-    await engine.start();
-    await vi.advanceTimersByTimeAsync(75);
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(submittedEvents).toHaveLength(1);
-    expect(submittedEvents[0]!.spreadCost).toBe(0);
-
-    await engine.stop();
-  });
+  // The spread-cost clamp-to-0 (favorable-exit) path lives in the fill-handler
+  // now — when WS CONFIRMED arrives the fill-handler computes
+  // `Math.max(0, (avgFillPrice − price) × size)` and emits lp:dump-completed.
+  // The unwind engine no longer optimistically computes or emits this; tests
+  // for the clamp behaviour belong with the fill-handler.
 
   it("notifier fires on HTTP error from postOrder; no dump event emitted", async () => {
     const bus = new EventEmitter<BotEvents>();

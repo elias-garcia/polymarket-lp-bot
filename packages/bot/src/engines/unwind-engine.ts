@@ -10,6 +10,7 @@ import type { OpenPosition } from "../domain/position";
 import type { Engine } from "./index";
 import { selectDumpPrice, ceilToTick, floorDumpSize, type OrderbookLevel } from "../pure/dump";
 import { computePassivePrice, computePanicTrigger } from "../pure/unwind-price";
+import { marketLink } from "../pure/telegram-format";
 
 /**
  * Unwind Engine (LP — drain open positions).
@@ -155,6 +156,24 @@ export function createUnwindEngine({
   const phase1AlertSent = new Set<TokenId>();
   const ALERT_AFTER_FAILURES = 3;
 
+  /**
+   * Tokens with an in-flight FAK awaiting WebSocket CONFIRMED. The HTTP
+   * /order response tells us the FAK matched, but state.openPositions
+   * doesn't shrink until the fill-handler processes the WS CONFIRMED
+   * event (single source of truth for fills). While we wait, the next
+   * unwind tick must NOT try to FAK again on the same position — the
+   * second attempt would either re-sell tokens we've already drained
+   * (HTTP "not enough balance") or, worse, double-dump if the wait was
+   * a few seconds.
+   *
+   * Stored as a `submittedAt` epoch-ms so we can time out an entry that
+   * never gets a WS confirmation (network hiccup, WS reconnect window).
+   * After `FAK_CONFIRMATION_TIMEOUT_MS` the entry is dropped and the
+   * unwind loop is allowed to retry.
+   */
+  const fakAwaitingConfirmation = new Map<TokenId, number>();
+  const FAK_CONFIRMATION_TIMEOUT_MS = 90_000;
+
   function recordPhase1Success(tokenId: TokenId): void {
     phase1FailureCount.delete(tokenId);
     phase1AlertSent.delete(tokenId);
@@ -211,7 +230,7 @@ export function createUnwindEngine({
       // payload is in the structured log line above.
       const mc = store.getState().marketConfigs[marketId as MarketId];
       const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
-      const title = mc?.title ?? marketId;
+      const title = marketLink(mc?.title ?? marketId, mc?.eventSlug);
       const priceFragment = price !== null ? ` @ $${price.toFixed(2)}` : "";
       // Truncate the error to keep the message compact — full stack lives
       // in the structured logs so this is just a quick triage hint.
@@ -283,6 +302,24 @@ export function createUnwindEngine({
 
   function onPositionDumped(event: BotEvents["position:dumped"][0]): void {
     const tokenId = event.tokenId as TokenId;
+    // Any position:dumped (passive ASK or FAK) clears the FAK confirmation
+    // wait — the WS has confirmed the dump on-chain, so the next tick is
+    // free to act on whatever's left of the position.
+    fakAwaitingConfirmation.delete(tokenId);
+
+    // If the position is fully drained (reducer dropped the openPositions
+    // entry below dust) any cached passive-ASK entry for this token is
+    // stale — the resting order on the CLOB book was fully consumed. Drop
+    // it so the next position opening on this tokenId starts clean.
+    const stillOpenAfterDump = store.getState().openPositions[tokenId] !== undefined;
+    if (!stillOpenAfterDump) {
+      const stale = passiveAsks.get(tokenId);
+      if (stale !== undefined) {
+        passiveAsks.delete(tokenId);
+        orderIdToToken.delete(stale.orderId);
+      }
+    }
+
     const ledger = positionLedger.get(tokenId);
     if (ledger === undefined) return;
     ledger.dumpedSize += event.size;
@@ -291,8 +328,7 @@ export function createUnwindEngine({
     // Position drained if the bot's state no longer tracks this token (the
     // reducer dropped it below dust). We also double-check by comparing
     // opened vs. dumped — if we've dumped >= opened, the unwind is done.
-    const stillOpen = store.getState().openPositions[tokenId] !== undefined;
-    const drained = !stillOpen || ledger.dumpedSize >= ledger.openedSize - 1e-9;
+    const drained = !stillOpenAfterDump || ledger.dumpedSize >= ledger.openedSize - 1e-9;
     if (!drained) return;
 
     // Completion telegram: realized P&L on this drain. Matches the compact
@@ -309,7 +345,10 @@ export function createUnwindEngine({
       ledger.dumpedSize > 0 ? ledger.dumpedUsdc / ledger.dumpedSize : ledger.avgFillPrice;
     const mcComplete = store.getState().marketConfigs[ledger.marketId];
     const sideComplete = mcComplete?.yesTokenId === tokenId ? "YES" : "NO";
-    const titleComplete = mcComplete?.title ?? ledger.marketId;
+    const titleComplete = marketLink(
+      mcComplete?.title ?? ledger.marketId,
+      mcComplete?.eventSlug,
+    );
     void notifier.notify(
       `${outcomeEmoji} <b>Unwind complete</b>\n` +
         `${titleComplete}\n` +
@@ -338,6 +377,27 @@ export function createUnwindEngine({
       log.debug({ tokenId, marketId }, "Unwind: skipping — work already in flight");
       return;
     }
+
+    // FAK awaiting WS CONFIRMED — don't retry until the fill-handler shrinks
+    // state.openPositions. Auto-expires after FAK_CONFIRMATION_TIMEOUT_MS so
+    // a missed WS event can't permanently freeze the position.
+    const fakSubmittedAt = fakAwaitingConfirmation.get(tokenId);
+    if (fakSubmittedAt !== undefined) {
+      const elapsed = Date.now() - fakSubmittedAt;
+      if (elapsed < FAK_CONFIRMATION_TIMEOUT_MS) {
+        log.debug(
+          { tokenId, marketId, elapsedMs: elapsed },
+          "Unwind: skipping — FAK awaiting WS confirmation",
+        );
+        return;
+      }
+      log.warn(
+        { tokenId, marketId, elapsedMs: elapsed },
+        "Unwind: FAK confirmation wait timed out — dropping cooldown and retrying",
+      );
+      fakAwaitingConfirmation.delete(tokenId);
+    }
+
     if (size <= 0) return;
 
     // Grid-align size to the CLOB maker-accuracy rules (see floorDumpSize).
@@ -573,7 +633,7 @@ export function createUnwindEngine({
         // position itself, because OpenPosition only carries tokenId.
         const mc = store.getState().marketConfigs[marketId];
         const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
-        const title = mc?.title ?? marketId;
+        const title = marketLink(mc?.title ?? marketId, mc?.eventSlug);
         void notifier.notify(
           `📤 <b>Unwind started</b>\n` +
             `${title}\n` +
@@ -629,7 +689,7 @@ export function createUnwindEngine({
       walkFilled: boolean;
     },
   ): Promise<void> {
-    const { tokenId, marketId, size, avgFillPrice, negRisk, makerFeeRate, tickSize, minOrderSize } = position;
+    const { tokenId, marketId, size, avgFillPrice, negRisk, makerFeeRate, tickSize } = position;
 
     inFlightFaks.add(tokenId);
     try {
@@ -738,7 +798,7 @@ export function createUnwindEngine({
       const costPct = avgFillPrice > 0 ? costVsEntry / (avgFillPrice * dumpSize) : 0;
       const mcFak = store.getState().marketConfigs[marketId];
       const sideFak = mcFak?.yesTokenId === tokenId ? "YES" : "NO";
-      const titleFak = mcFak?.title ?? marketId;
+      const titleFak = marketLink(mcFak?.title ?? marketId, mcFak?.eventSlug);
       const fakSignCost = costVsEntry >= 0 ? "-" : "+"; // cost is positive ⇒ loss
       // Extra context line only surfaces when the trigger carries info
       // beyond the reason — walked-avg-vs-floor on stop-loss, floor clamp
@@ -829,7 +889,6 @@ export function createUnwindEngine({
 
       const actualDumpPrice = response.takingAmount / matchedSize;
       const spreadCost = Math.max(0, (avgFillPrice - actualDumpPrice) * matchedSize);
-      const now = new Date();
 
       log.info(
         {
@@ -842,33 +901,16 @@ export function createUnwindEngine({
           spreadCost: spreadCost.toFixed(4),
           hashCount: hashes.length,
         },
-        "Unwind Phase 2: FAK matched — clearing position, awaiting on-chain confirmation",
+        "Unwind Phase 2: FAK matched — awaiting WS CONFIRMED to shrink position",
       );
 
-      bus.emit("position:dumped", {
-        orderId: response.orderId,
-        tokenId,
-        size: matchedSize,
-        dumpPrice: actualDumpPrice,
-        transactionHashes: hashes,
-        timestamp: now,
-      });
-
-      bus.emit("dump:submitted", {
-        orderId: response.orderId,
-        tokenId,
-        marketId,
-        size: matchedSize,
-        originalSize: size,
-        dumpPrice: actualDumpPrice,
-        spreadCost,
-        avgFillPrice,
-        negRisk,
-        makerFeeRate,
-        tickSize,
-        minOrderSize,
-        transactionHashes: hashes,
-      });
+      // Park the position in the FAK-awaiting-confirmation set. The next
+      // unwind tick will skip it; the fill-handler will emit position:dumped
+      // (and clear the entry below) when the WS CONFIRMED event arrives.
+      // No optimistic position:dumped emission here — the WS is the single
+      // source of truth for fills, so any double-emit would create
+      // duplicate fill_events / lp_dump_completed_events DB rows.
+      fakAwaitingConfirmation.set(tokenId, Date.now());
     } finally {
       inFlightFaks.delete(tokenId);
     }
@@ -950,6 +992,7 @@ export function createUnwindEngine({
 
       inFlightFaks.clear();
       inFlightPassive.clear();
+      fakAwaitingConfirmation.clear();
       escalated.clear();
       passiveAsks.clear();
       orderIdToToken.clear();

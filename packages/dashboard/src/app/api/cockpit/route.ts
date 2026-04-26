@@ -662,7 +662,7 @@ export async function GET(): Promise<Response> {
 
       db.execute<{ market_id: string; fill_count: string }>(sql`
         SELECT market_id, COUNT(*)::int AS fill_count
-        FROM fill_events
+        FROM order_executions
         GROUP BY market_id
       `),
 
@@ -675,7 +675,7 @@ export async function GET(): Promise<Response> {
       `),
 
       db.execute<{ total: string }>(sql`
-        SELECT COUNT(*)::int AS total FROM fill_events
+        SELECT COUNT(*)::int AS total FROM order_executions
       `),
 
       db.execute<{ total: string }>(sql`

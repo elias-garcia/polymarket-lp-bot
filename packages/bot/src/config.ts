@@ -67,10 +67,10 @@ export const config: Config = {
 
   // ─── Reward Scanner ──────────────────────────────────────────────
   rewardScanner: {
-    pollIntervalMs: 15 * 60 * 1_000, // 15 min — full refresh
-    fastScanIntervalMs: 2 * 60 * 1_000,     // 2 min — book-only re-evaluate of active set
+    pollIntervalMs: 10 * 60 * 1_000, // 10 min — full refresh
+    fastScanIntervalMs: 1.5 * 60 * 1_000,     // 2 min — book-only re-evaluate of active set
     minRatePerDay: 50,              // skip micro-reward markets
-    maxActiveMarkets: 1,
+    maxActiveMarkets: 20,
 
     // Category filter: one API call is made per slug (results are rate-sorted
     // per slug — combining them in a single request breaks the sort order).

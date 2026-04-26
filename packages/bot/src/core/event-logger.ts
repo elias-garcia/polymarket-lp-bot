@@ -36,7 +36,7 @@ export function createEventLogger({
       db.insertMidpointEvent(e).catch(err("midpoint:updated"));
     },
     "order:filled": (e: BotEvents["order:filled"][0]) => {
-      db.insertFillEvent(e).catch(err("order:filled"));
+      db.insertOrderExecution(e).catch(err("order:filled"));
     },
     "order:placed": (e: BotEvents["order:placed"][0]) => {
       db.insertOrderPlacedEvent(e).catch(err("order:placed"));

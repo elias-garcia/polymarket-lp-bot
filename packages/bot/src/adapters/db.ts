@@ -169,7 +169,12 @@ export type DbAdapter = {
 
   // ── Event inserts (one per event type) ─────────────────────────
   insertMidpointEvent(event: MidpointUpdatedEvent): Promise<void>;
-  insertFillEvent(event: OrderFilledEvent): Promise<void>;
+  /**
+   * Record a single executed order leg (BUY fill, passive SELL fill, FAK
+   * SELL fill — anything that produced a confirmed on-chain trade).
+   * Persists to `order_executions` (formerly `fill_events`).
+   */
+  insertOrderExecution(event: OrderFilledEvent): Promise<void>;
   insertOrderPlacedEvent(event: OrderPlacedEvent): Promise<void>;
   insertOrderCancelledEvent(event: OrderCancelledEvent): Promise<void>;
   insertLpSpreadEvent(event: LpSpreadCalculatedEvent): Promise<void>;
@@ -533,8 +538,8 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
       });
     },
 
-    async insertFillEvent(e: OrderFilledEvent): Promise<void> {
-      await db.insert(schema.fillEvents).values({
+    async insertOrderExecution(e: OrderFilledEvent): Promise<void> {
+      await db.insert(schema.orderExecutions).values({
         orderId: e.orderId,
         marketId: e.marketId,
         tokenId: e.tokenId,
