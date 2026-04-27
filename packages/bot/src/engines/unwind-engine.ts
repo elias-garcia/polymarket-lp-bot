@@ -6,10 +6,11 @@ import type { ChainAdapter } from "../adapters/chain";
 import type { NotifierAdapter } from "../adapters/notifier";
 import type { LogAdapter } from "../domain/log";
 import type { TokenId, MarketId } from "../domain/market";
+import type { OrderId } from "../domain/order";
 import type { OpenPosition } from "../domain/position";
 import type { Engine } from "./index";
 import { selectDumpPrice, ceilToTick, floorDumpSize, type OrderbookLevel } from "../pure/dump";
-import { computePassivePrice, computePanicTrigger } from "../pure/unwind-price";
+import { computePassivePrice, computePanicTrigger, walkBidsForSize } from "../pure/unwind-price";
 import { marketLink } from "../pure/telegram-format";
 
 /**
@@ -157,6 +158,49 @@ export function createUnwindEngine({
   const ALERT_AFTER_FAILURES = 3;
 
   /**
+   * Same throttle pattern as `phase1FailureCount`, but for the
+   * pre-decision `getOrderbook` fetch — the unwind tick can't proceed
+   * without a book, and the call can fail intermittently (network,
+   * 429, gateway). Without throttling, the alert telegram fires every
+   * tick (sub-second at the fastest interval). Reset on the next
+   * successful fetch for that token; alert once per streak after
+   * `ALERT_AFTER_FAILURES` consecutive failures.
+   */
+  const orderbookFetchFailureCount = new Map<TokenId, number>();
+  const orderbookFetchAlertSent = new Set<TokenId>();
+
+  /**
+   * Phase-2 (FAK) per-tokenId throttle state.
+   *
+   * Bug context: under the old code a stop-loss panic + a stale `state.
+   * openPositions[tokenId]` (e.g. balance:0 from a dump that the WS missed
+   * + position state still showing the original size) caused the unwind
+   * tick to fire a FAK every 5s. Each attempt fired both `🛑 FAK triggered`
+   * and `⚠️ Unwind failed` telegrams — hundreds of messages over a few
+   * minutes.
+   *
+   * The throttle replicates the Phase-1 streak-gate pattern:
+   *   • `failureCount`     — consecutive failed FAK attempts.
+   *   • `nextAttemptAt`    — earliest epoch-ms a retry is allowed (exp. backoff).
+   *   • `triggerAlerted`   — first `🛑 FAK triggered` in this streak fired.
+   *   • `failedAlerted`    — `🚨 FAK failed` (manual intervention) fired after N.
+   *
+   * After PHASE2_GIVE_UP_AFTER_FAILURES consecutive failures we fire one
+   * "give up" alert and then keep retrying silently at the cap interval.
+   * On a successful HTTP POST the entire entry is deleted (clean slate).
+   */
+  type Phase2Streak = {
+    failureCount: number;
+    nextAttemptAt: number;
+    triggerAlerted: boolean;
+    failedAlerted: boolean;
+  };
+  const phase2Streak = new Map<TokenId, Phase2Streak>();
+  const PHASE2_GIVE_UP_AFTER_FAILURES = 10;
+  const PHASE2_BACKOFF_INITIAL_MS = 5_000;
+  const PHASE2_BACKOFF_CAP_MS = 5 * 60 * 1_000;
+
+  /**
    * Tokens with an in-flight FAK awaiting WebSocket CONFIRMED. The HTTP
    * /order response tells us the FAK matched, but state.openPositions
    * doesn't shrink until the fill-handler processes the WS CONFIRMED
@@ -177,6 +221,75 @@ export function createUnwindEngine({
   function recordPhase1Success(tokenId: TokenId): void {
     phase1FailureCount.delete(tokenId);
     phase1AlertSent.delete(tokenId);
+  }
+
+  /**
+   * Phase-2 throttle helpers. The streak entry is created lazily on the
+   * first attempt of a streak; it accumulates state across consecutive
+   * failures and gets nuked entirely on the first success.
+   */
+  function getOrCreatePhase2Streak(tokenId: TokenId): Phase2Streak {
+    const existing = phase2Streak.get(tokenId);
+    if (existing !== undefined) return existing;
+    const fresh: Phase2Streak = {
+      failureCount: 0,
+      nextAttemptAt: 0,
+      triggerAlerted: false,
+      failedAlerted: false,
+    };
+    phase2Streak.set(tokenId, fresh);
+    return fresh;
+  }
+
+  function recordFakSuccess(tokenId: TokenId): void {
+    phase2Streak.delete(tokenId);
+  }
+
+  function recordFakFailure(tokenId: TokenId): void {
+    const s = getOrCreatePhase2Streak(tokenId);
+    s.failureCount += 1;
+    const backoff = Math.min(
+      PHASE2_BACKOFF_INITIAL_MS * Math.pow(2, s.failureCount - 1),
+      PHASE2_BACKOFF_CAP_MS,
+    );
+    s.nextAttemptAt = Date.now() + backoff;
+  }
+
+  /** True when the streak's backoff window hasn't elapsed yet. */
+  function isFakBackoffActive(tokenId: TokenId): boolean {
+    const s = phase2Streak.get(tokenId);
+    return s !== undefined && Date.now() < s.nextAttemptAt;
+  }
+
+  /**
+   * Bump the streak counter, set the next backoff window, and fire the
+   * "FAK failed — manual intervention" telegram exactly once per streak
+   * (after `PHASE2_GIVE_UP_AFTER_FAILURES` consecutive failures). Earlier
+   * failures stay silent — the operator already saw the `🛑 FAK triggered`
+   * alert at the top of the streak.
+   */
+  function recordFakFailureAndMaybeAlert(
+    tokenId: TokenId,
+    marketId: string,
+    reason: string,
+    size: number,
+    errMsg: string,
+  ): void {
+    recordFakFailure(tokenId);
+    const s = getOrCreatePhase2Streak(tokenId);
+    if (s.failureCount >= PHASE2_GIVE_UP_AFTER_FAILURES && !s.failedAlerted) {
+      s.failedAlerted = true;
+      const mc = store.getState().marketConfigs[marketId as MarketId];
+      const title = marketLink(mc?.title ?? marketId, mc?.eventSlug);
+      const ERR_MAX = 180;
+      const shortErr = errMsg.length > ERR_MAX ? `${errMsg.slice(0, ERR_MAX)}…` : errMsg;
+      void notifier.notify(
+        `🚨 <b>FAK failed</b> — manual intervention needed\n` +
+          `${title}\n` +
+          `${s.failureCount.toString()} consecutive ${reason} failures · size ${size.toFixed(2)}\n` +
+          shortErr,
+      );
+    }
   }
 
   // ── Lifecycle notifications (task #82) ──────────────────────────
@@ -417,16 +530,36 @@ export function createUnwindEngine({
       const book = await clobAdapter.getOrderbook(tokenId);
       bids = book.bids;
       asks = book.asks;
+      // Reset the streak — book is healthy again. Closes the loop on the
+      // alert: if a follow-up failure stretches into a new streak, the
+      // operator hears about it again.
+      orderbookFetchFailureCount.delete(tokenId);
+      orderbookFetchAlertSent.delete(tokenId);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      log.error({ tokenId, marketId, err: msg }, "Unwind: failed to fetch orderbook");
-      void notifier.notify(
-        `⚠️ <b>Unwind failed</b> — could not fetch orderbook\n` +
-          `market: <code>${marketId}</code>\n` +
-          `token: <code>${tokenId}</code>\n` +
-          `size: ${size.toFixed(2)}\n` +
-          `error: ${msg}`,
+      const count = (orderbookFetchFailureCount.get(tokenId) ?? 0) + 1;
+      orderbookFetchFailureCount.set(tokenId, count);
+      log.error(
+        { tokenId, marketId, consecutiveFailures: count, err: msg },
+        "Unwind: failed to fetch orderbook",
       );
+      // Compact format mirroring `🛑 FAK triggered` / `🚨 Unwind stuck`:
+      // title link + one-line summary + truncated error. Verbose payload
+      // (stack, full URL) lives in the structured log line above.
+      if (count >= ALERT_AFTER_FAILURES && !orderbookFetchAlertSent.has(tokenId)) {
+        orderbookFetchAlertSent.add(tokenId);
+        const mc = store.getState().marketConfigs[marketId as MarketId];
+        const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
+        const title = marketLink(mc?.title ?? marketId, mc?.eventSlug);
+        const ERR_MAX = 180;
+        const shortErr = msg.length > ERR_MAX ? `${msg.slice(0, ERR_MAX)}…` : msg;
+        void notifier.notify(
+          `⚠️ <b>Unwind stuck</b> — orderbook unreachable ${count.toString()}×\n` +
+            `${title}\n` +
+            `SELL ${size.toFixed(2)} ${sideLabel} (entry $${avgFillPrice.toFixed(2)})\n` +
+            shortErr,
+        );
+      }
       return;
     }
 
@@ -482,6 +615,18 @@ export function createUnwindEngine({
     const escalatedByEvent = escalated.has(tokenId);
 
     if (panic || timedOut || escalatedByEvent) {
+      // Phase-2 throttle: skip silently while the streak's exponential
+      // backoff window is still active. Without this gate a stuck FAK
+      // (e.g. balance:0 because state.openPositions is wrong) would
+      // re-fire every 5s — both a FAK telegram AND an Unwind-failed
+      // telegram per attempt — and produce hundreds of messages.
+      if (isFakBackoffActive(tokenId)) {
+        log.debug(
+          { tokenId, marketId, nextAttemptAt: phase2Streak.get(tokenId)?.nextAttemptAt },
+          "Unwind Phase 2: skipping — backoff window still active",
+        );
+        return;
+      }
       // Drop the escalation flag now that we're acting on it — if the FAK
       // partially fills, the next tick re-checks triggers from scratch.
       escalated.delete(tokenId);
@@ -761,6 +906,58 @@ export function createUnwindEngine({
 
       const dumpPrice = ceilToTick(decision.dumpPrice, tickSize);
 
+      // ── Pre-execution safety gate ───────────────────────────────────
+      // `selectDumpPrice` only looks at bestBid + worstBid. On forced
+      // paths (`floor = 0`) and on shallow books, that's not enough — a
+      // FAK at limit `worstBid` can sweep through all the bids in
+      // between, including stubs at 1¢, and clear at a catastrophic
+      // weighted-average price (the Galatasaray-style 98%-loss bug).
+      //
+      // Walk the book top-down for `dumpSize`, ignoring bids below our
+      // FAK limit (they won't match anyway), and refuse to send the
+      // order if the simulated VW-avg execution falls below
+      // `avgFillPrice × (1 − stopLossThreshold − maxDumpSlippage)`. The
+      // check runs on every path (panic, pre-event, fallback,
+      // market-removed): we'd rather hold an unsold position than dump
+      // it at 10¢ when entry was 50¢.
+      //
+      // Each rejection counts as a Phase-2 streak failure so the
+      // existing throttle eventually fires the `🚨 FAK failed` operator
+      // alert if the book stays unfillable for 10 ticks.
+      const matchableBids = bids.filter((b) => b.price >= dumpPrice);
+      const sim = walkBidsForSize(matchableBids, dumpSize);
+      const safetyFloor = avgFillPrice * (1 - stopLossThreshold - maxDumpSlippage);
+      if (sim.matchedSize > 0 && sim.avgPrice < safetyFloor) {
+        log.warn(
+          {
+            tokenId,
+            marketId,
+            dumpPrice,
+            dumpSize,
+            simulatedAvg: sim.avgPrice,
+            simulatedMatched: sim.matchedSize,
+            simulatedAllFilled: sim.allFilled,
+            simulatedWorstPrice: sim.worstPrice,
+            avgFillPrice,
+            safetyFloor,
+            stopLossThreshold,
+            maxDumpSlippage,
+            triggers,
+          },
+          "Unwind Phase 2: REFUSING FAK — simulated VW-avg below stop-loss + slippage floor",
+        );
+        recordFakFailureAndMaybeAlert(
+          tokenId,
+          marketId,
+          "execution-price guard",
+          dumpSize,
+          `walked avg $${sim.avgPrice.toFixed(4)} < floor $${safetyFloor.toFixed(4)} ` +
+            `(entry $${avgFillPrice.toFixed(4)}, stopLoss ${(stopLossThreshold * 100).toFixed(2)}%, ` +
+            `slippage ${(maxDumpSlippage * 100).toFixed(2)}%)`,
+        );
+        return;
+      }
+
       log.info(
         {
           tokenId,
@@ -773,14 +970,18 @@ export function createUnwindEngine({
           floor,
           floorClamped: decision.floorClamped,
           avgFillPrice,
+          simulatedAvg: sim.avgPrice,
+          simulatedAllFilled: sim.allFilled,
+          safetyFloor,
           triggers,
         },
         "Unwind Phase 2: signing FAK SELL",
       );
 
-      // Lifecycle telegram — fire on every FAK trigger with the reason.
-      // Rare (each firing is a stop-loss or timeout moment), so no throttling.
-      // Compact shape matching the Fill/Dump messages.
+      // Lifecycle telegram — gated by the Phase-2 streak so we fire ONCE
+      // per streak. Subsequent failed attempts within the same streak stay
+      // silent (operator already knows about the situation; the streak
+      // give-up alert below is the next signal).
       const primaryReason: string = triggers.escalatedByEvent
         ? "market_removed"
         : triggers.panic
@@ -800,25 +1001,25 @@ export function createUnwindEngine({
       const sideFak = mcFak?.yesTokenId === tokenId ? "YES" : "NO";
       const titleFak = marketLink(mcFak?.title ?? marketId, mcFak?.eventSlug);
       const fakSignCost = costVsEntry >= 0 ? "-" : "+"; // cost is positive ⇒ loss
-      // Extra context line only surfaces when the trigger carries info
-      // beyond the reason — walked-avg-vs-floor on stop-loss, floor clamp
-      // on a shallow book. Drop it entirely on the timeout paths so the
-      // message stays two lines for the most common case.
       const extra = triggers.panic && triggers.walkedAvg !== undefined
         ? `walked avg $${triggers.walkedAvg.toFixed(2)} &lt; floor $${triggers.panicFloor.toFixed(2)}` +
           (triggers.walkFilled ? "" : " · book shallow")
         : decision.floorClamped
           ? `⚠ sweep clamped at $${floor.toFixed(2)} (slippage floor)`
           : "";
-      void notifier.notify(
-        `${reasonEmoji} <b>FAK triggered</b> — ${primaryReason}\n` +
-          `${titleFak}\n` +
-          `SELL ${dumpSize.toFixed(2)} ${sideFak} @ $${dumpPrice.toFixed(2)} ` +
-          `(entry $${avgFillPrice.toFixed(2)}) = ` +
-          `<b>${fakSignCost}$${Math.abs(costVsEntry).toFixed(2)}</b> ` +
-          `(${fakSignCost}${Math.abs(costPct * 100).toFixed(2)}%)` +
-          (extra !== "" ? `\n${extra}` : ""),
-      );
+      const streak = getOrCreatePhase2Streak(tokenId);
+      if (!streak.triggerAlerted) {
+        streak.triggerAlerted = true;
+        void notifier.notify(
+          `${reasonEmoji} <b>FAK triggered</b> — ${primaryReason}\n` +
+            `${titleFak}\n` +
+            `SELL ${dumpSize.toFixed(2)} ${sideFak} @ $${dumpPrice.toFixed(2)} ` +
+            `(entry $${avgFillPrice.toFixed(2)}) = ` +
+            `<b>${fakSignCost}$${Math.abs(costVsEntry).toFixed(2)}</b> ` +
+            `(${fakSignCost}${Math.abs(costPct * 100).toFixed(2)}%)` +
+            (extra !== "" ? `\n${extra}` : ""),
+        );
+      }
 
       // ── Sign + POST FAK ─────────────────────────────────────────
       let signedOrder;
@@ -834,13 +1035,7 @@ export function createUnwindEngine({
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         log.error({ tokenId, marketId, err: msg }, "Unwind Phase 2: signing error");
-        void notifier.notify(
-          `⚠️ <b>Unwind failed</b> — signing error\n` +
-            `market: <code>${marketId}</code>\n` +
-            `token: <code>${tokenId}</code>\n` +
-            `size: ${size.toFixed(2)}\n` +
-            `error: ${msg}`,
-        );
+        recordFakFailureAndMaybeAlert(tokenId, marketId, "signing error", size, msg);
         return;
       }
 
@@ -857,14 +1052,7 @@ export function createUnwindEngine({
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
         log.error({ tokenId, marketId, err: msg }, "Unwind Phase 2: HTTP error posting dump FAK");
-        void notifier.notify(
-          `⚠️ <b>Unwind failed</b> — HTTP error posting FAK\n` +
-            `market: <code>${marketId}</code>\n` +
-            `token: <code>${tokenId}</code>\n` +
-            `size: ${size.toFixed(2)}\n` +
-            `dumpPrice: ${dumpPrice}\n` +
-            `error: ${msg}`,
-        );
+        recordFakFailureAndMaybeAlert(tokenId, marketId, "HTTP error posting FAK", size, msg);
         return;
       }
 
@@ -901,16 +1089,33 @@ export function createUnwindEngine({
           spreadCost: spreadCost.toFixed(4),
           hashCount: hashes.length,
         },
-        "Unwind Phase 2: FAK matched — awaiting WS CONFIRMED to shrink position",
+        "Unwind Phase 2: FAK matched — awaiting WS MINED to shrink position",
       );
 
-      // Park the position in the FAK-awaiting-confirmation set. The next
-      // unwind tick will skip it; the fill-handler will emit position:dumped
-      // (and clear the entry below) when the WS CONFIRMED event arrives.
-      // No optimistic position:dumped emission here — the WS is the single
-      // source of truth for fills, so any double-emit would create
-      // duplicate fill_events / lp_dump_completed_events DB rows.
+      // Tell the fill-handler about this taker order so its `placedOrders`
+      // map can recognise the WS event when MINED arrives. Without this, the
+      // fill-handler would fall into the external-trade branch and the dump
+      // wouldn't get its accurate maker-orders weighted-average price (the
+      // exact gap that made the old dump-detection path unreliable).
+      bus.emit("order:placed", {
+        orderId: response.orderId as OrderId,
+        marketId,
+        tokenId,
+        side: "SELL",
+        price: dumpPrice,
+        size: dumpSize,
+        layer: 0,
+        timestamp: new Date(),
+      });
+
+      // Park the position so the next unwind tick skips it; fill-handler's
+      // position:dumped (driven by WS MINED) clears the entry. No optimistic
+      // emission — WS is the single source of truth for fills.
       fakAwaitingConfirmation.set(tokenId, Date.now());
+
+      // Phase-2 FAK reached the chain — reset the streak gate so a future
+      // failure starts the alert sequence from scratch.
+      recordFakSuccess(tokenId);
     } finally {
       inFlightFaks.delete(tokenId);
     }
@@ -999,6 +1204,9 @@ export function createUnwindEngine({
       phase1FailureCount.clear();
       phase1AlertSent.clear();
       phase1StartNotified.clear();
+      orderbookFetchFailureCount.clear();
+      orderbookFetchAlertSent.clear();
+      phase2Streak.clear();
       positionLedger.clear();
       log.info({}, "Unwind engine stopped");
     },

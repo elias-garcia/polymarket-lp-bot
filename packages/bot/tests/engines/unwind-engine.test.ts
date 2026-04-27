@@ -232,7 +232,12 @@ describe("unwind-engine decision logic", () => {
   // The unwind engine no longer optimistically computes or emits this; tests
   // for the clamp behaviour belong with the fill-handler.
 
-  it("notifier fires on HTTP error from postOrder; no dump event emitted", async () => {
+  it("single HTTP error from postOrder stays silent (throttled); no dump event emitted", async () => {
+    // The FAK-failure telegram is throttled — earlier failures stay silent
+    // and the operator only sees a single `🚨 FAK failed` after 10
+    // consecutive failures (see PHASE2_GIVE_UP_AFTER_FAILURES). A one-off
+    // 503 should NOT spam the channel; the dumped event must still not
+    // fire because the POST never succeeded.
     const bus = new EventEmitter<BotEvents>();
     const store = makeStore(makePosition());
     const log = makeLog();
@@ -273,16 +278,20 @@ describe("unwind-engine decision logic", () => {
     await Promise.resolve();
     await Promise.resolve();
 
+    // No `🚨 FAK failed` alert yet — only one failure has occurred.
     const errorNotifs = errorNotifyCalls(notify);
-    expect(errorNotifs).toHaveLength(1);
-    expect(errorNotifs[0]!).toMatch(/HTTP error posting FAK/);
-    expect(errorNotifs[0]!).toMatch(/HTTP 503/);
+    expect(errorNotifs).toHaveLength(0);
     expect(dumped).not.toHaveBeenCalled();
 
     await engine.stop();
   });
 
-  it("notifier fires on getOrderbook HTTP error", async () => {
+  it("orderbook fetch failures: throttled — silent on first miss, compact alert after streak", async () => {
+    // The orderbook-fetch failure path used to fire a verbose 5-line
+    // telegram every tick, spamming the channel during transient
+    // outages. The new behavior mirrors Phase-1 stuck alerting: silent
+    // until ALERT_AFTER_FAILURES (3) consecutive failures, then a
+    // single compact alert in the FAK-triggered style.
     const bus = new EventEmitter<BotEvents>();
     const store = makeStore(makePosition());
     const log = makeLog();
@@ -310,11 +319,35 @@ describe("unwind-engine decision logic", () => {
     });
 
     await engine.start();
+
+    // First failure — silent.
     await vi.advanceTimersByTimeAsync(75);
     await Promise.resolve();
+    await Promise.resolve();
+    expect(errorNotifyCalls(notify)).toHaveLength(0);
 
-    expect(notify).toHaveBeenCalledTimes(1);
-    expect((notify.mock.calls as unknown as Array<[string]>)[0]![0]).toMatch(/could not fetch orderbook/);
+    // Second failure — still silent.
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errorNotifyCalls(notify)).toHaveLength(0);
+
+    // Third failure — alert fires once.
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.resolve();
+    await Promise.resolve();
+    const errors = errorNotifyCalls(notify);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!).toMatch(/Unwind stuck/);
+    expect(errors[0]!).toMatch(/orderbook unreachable/);
+    expect(errors[0]!).toMatch(/connection reset/);
+
+    // Fourth failure — already alerted, stays silent until reset.
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errorNotifyCalls(notify)).toHaveLength(1);
+
     expect(postOrder).not.toHaveBeenCalled();
 
     await engine.stop();
@@ -418,6 +451,128 @@ describe("unwind-engine decision logic", () => {
     expect(postOrder).not.toHaveBeenCalled();
     expect(signOrder).not.toHaveBeenCalled();
     expect(notify).not.toHaveBeenCalled();
+
+    await engine.stop();
+  });
+
+  it("execution-price guard: thin top-of-book + deep stub — FAK refused, no order posted", async () => {
+    // Galatasaray-style book: a wisp of liquidity at a fair price followed
+    // by a thick stub at $0.01. Without the guard, a forced FAK would set
+    // its limit at the stub and sweep the entire book, clearing at ~$0.10
+    // (98% loss) — that's the whole reason the guard exists.
+    //
+    // Position: 10 tokens at avgFillPrice $0.50.
+    // stopLoss 0.05, slippage 0.10 → safetyFloor = 0.50 × 0.85 = $0.425.
+    // Book: 2 tokens @ $0.40 (top) + 100 tokens @ $0.01 (deep stub).
+    // selectDumpPrice on forced path uses floor=0 → dumpPrice = $0.01.
+    // VW-avg over 10 = (2×0.40 + 8×0.01) / 10 = $0.088. < $0.425 → REFUSE.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(makePosition({ avgFillPrice: 0.5, size: 10 }));
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [
+        { price: 0.4, size: 2 },
+        { price: 0.01, size: 100 },
+      ],
+      asks: [{ price: 0.55, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn();
+    const signOrder = vi.fn(async () => signedOrder());
+    const notify = vi.fn(async () => {});
+
+    const dumped = vi.fn();
+    bus.on("position:dumped", dumped);
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.1,
+      // Force Phase 2 FAK every tick — same configuration as Galatasaray
+      // when eventStartTime was inside the buffer.
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // The guard rejects before signing — neither sign nor post is called.
+    expect(signOrder).not.toHaveBeenCalled();
+    expect(postOrder).not.toHaveBeenCalled();
+    expect(dumped).not.toHaveBeenCalled();
+    // First failure stays silent (10-failure throttle on the operator alert).
+    expect(errorNotifyCalls(notify)).toHaveLength(0);
+
+    await engine.stop();
+  });
+
+  it("execution-price guard: deep top-of-book absorbs full size — FAK proceeds", async () => {
+    // Mirror of the previous test but with a healthy book: the entire
+    // position fills at the top level. VW-avg ≈ bestBid, well above the
+    // safety floor, guard passes, FAK is signed and posted.
+    //
+    // Position: 10 tokens at avgFillPrice $0.50.
+    // stopLoss 0.05, slippage 0.10 → safetyFloor = $0.425.
+    // Book: 50 tokens @ $0.48 (deep top) + 100 tokens @ $0.01 (stub).
+    // FAK fills all 10 at $0.48 → VW-avg = $0.48 ≥ $0.425 → PROCEED.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(makePosition({ avgFillPrice: 0.5, size: 10 }));
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [
+        { price: 0.48, size: 50 },
+        { price: 0.01, size: 100 },
+      ],
+      asks: [{ price: 0.52, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn(async () => ({
+      orderId: "fak_ok",
+      status: "matched",
+      makingAmount: 10,
+      takingAmount: 10 * 0.48,
+      transactionsHashes: ["0xok"],
+    }));
+    const signOrder = vi.fn(async () => signedOrder());
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.1,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(signOrder).toHaveBeenCalledTimes(1);
+    expect(postOrder).toHaveBeenCalledTimes(1);
+    expect(errorNotifyCalls(notify)).toHaveLength(0);
 
     await engine.stop();
   });
