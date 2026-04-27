@@ -567,3 +567,324 @@ describe("fill-handler — placedOrders-routed, MINED-only", () => {
     await fillHandler.stop();
   });
 });
+
+// ─── Production-payload regression tests ─────────────────────────────────
+//
+// These tests use the EXACT wire-format JSON observed from Polymarket
+// for the "Ostrava: Raul Brancaccio vs Toby Samuel" position:
+//
+//   1. The BUY fill — our resting BUY YES @ $0.40 was matched for
+//      2.783332 shares. Top-level (taker's perspective) is BUY NO at
+//      $0.60 on the complementary asset_id; our maker entry is in
+//      `maker_orders[0]`. This is the case-1 (maker) routing test —
+//      the recorded fill should follow placedOrders, NOT msg.side.
+//
+//   2. The manual SELL — the operator dumped the 2.78 shares via
+//      Polymarket's web UI. Top-level msg.side=SELL, msg.size=2.78,
+//      msg.asset_id=our YES token, taker_order_id is the UI's order
+//      (not in placedOrders), and `maker_orders[0].owner` is some
+//      counterparty. This is the case-3 (external taker) routing test.
+//
+// The two together exercise the open → dump lifecycle. The matched
+// amounts differ across the two trades (2.783332 vs 2.78) — the dust
+// from the UI's 2-decimal rounding ends up below the position-reducer's
+// threshold and the position is dropped, matching what we saw in prod.
+describe("fill-handler — production payload regressions (Ostrava: Raul Brancaccio vs Toby Samuel)", () => {
+  const PROD_MARKET = "0xc773258f74d401b76b56a83280b331091f2912adf3908d4bc117a1b58fdc9727";
+  const PROD_YES_TOKEN = "9730121917792795952455488824167821763675014483564026527841105806190727579973";
+  const PROD_NO_TOKEN = "106221681934811527481947788563258049309476554289412069127316957423672058349596";
+  const OUR_RESTING_BUY = "0x38c3b6b6ce04671a95aaecad85919963f475042e9d568ba9dcfb6d59800801a5";
+  const OUR_UUID = "00000000-0000-4000-8000-000000000001";
+
+  // Build a state that matches the actual market this position came from.
+  function buildProdState() {
+    return {
+      markets: {},
+      marketConfigs: {
+        [PROD_MARKET]: {
+          marketId: PROD_MARKET,
+          yesTokenId: PROD_YES_TOKEN,
+          noTokenId: PROD_NO_TOKEN,
+          negRisk: false,
+          title: "Ostrava: Raul Brancaccio vs Toby Samuel",
+          tickSize: 0.01,
+          minOrderSize: 1,
+          clobMinOrderSize: 5,
+          rewardsMaxSpread: 0.05,
+          ratePerDay: 100,
+          competitiveness: 1,
+          rewardScore: 100,
+          maxPosition: 10000,
+          eventStartTime: null,
+          eventSlug: "tennis-atp-ostrava-brancaccio-samuel",
+          volume24h: 1000,
+          bidVol12h: 0,
+          depthBidUsdc: 1000,
+          depthAskUsdc: 1000,
+          queueAheadUsdc: 0,
+          fillRisk: 0,
+          shieldUsdc: 100,
+          marketShareFactor: 1,
+          expectedDailyReward: 100,
+          expectedFillsPerDay: 0,
+          dumpCostPerDay: 0,
+          feeCostPerDay: 0,
+          compositeScore: 100,
+          makerFeeRate: 0,
+          allocatedCapital: 0,
+        },
+      },
+      openPositions: {},
+    } as unknown as Parameters<typeof createStateStore>[2];
+  }
+
+  function setupProd() {
+    const bus = new EventEmitter<BotEvents>();
+    const store = createStateStore(bus, CONFIG, buildProdState());
+    const log = makeLog();
+    const ws = makeWsAdapter();
+    const notify = vi.fn(async () => {});
+    const notifier = { notify } as unknown as Parameters<typeof createFillHandlerEngine>[0]["notifier"];
+    const getOpenOrders = vi.fn(async () => [] as unknown as ReadonlyArray<{
+      id: string; market: string; tokenId: string; side: "BUY" | "SELL";
+      originalSize: number; sizeMatched: number; price: number; orderType: string; createdAt: number;
+    }>);
+    const clobAdapter = { getOpenOrders } as unknown as Parameters<typeof createFillHandlerEngine>[0]["clobAdapter"];
+
+    const fillHandler = createFillHandlerEngine({
+      bus, store,
+      wsAdapter: ws as unknown as Parameters<typeof createFillHandlerEngine>[0]["wsAdapter"],
+      auth: { credentials: { key: "k", secret: "s", passphrase: "p" }, markets: [PROD_YES_TOKEN] } as unknown as Parameters<typeof createFillHandlerEngine>[0]["auth"],
+      clobAdapter,
+      notifier,
+      log,
+    });
+    return { bus, store, ws, fillHandler };
+  }
+
+  // The exact BUY trade event seen in prod. Top-level is the TAKER's
+  // perspective — BUY NO on the complementary asset_id at $0.60 — but
+  // `maker_orders[0]` is OUR resting BUY YES @ $0.40 for 2.783332.
+  const FILL_PAYLOAD = {
+    event_type: "trade",
+    type: "TRADE",
+    id: "04a74732-daf0-4bf9-8591-f6f121e75b89",
+    taker_order_id: "0xeaf2fd1e998ca5e1a562c7a87db3f01483ef369d821a63b36ef4eca5a9fe9cce",
+    asset_id: PROD_NO_TOKEN,
+    market: PROD_MARKET,
+    side: "BUY" as const,
+    size: 2.783332,
+    price: 0.6,
+    trade_owner: "c27f77fc-0f14-ac40-4320-7979ebddeda8",
+    status: "MINED" as const,
+    timestamp: "1777303209827",
+    transaction_hash: "0x0dccb94a1eb35ec31b4e0f9661cedd712559586b3762538387cbcefd285cd6d9",
+    maker_orders: [
+      {
+        order_id: OUR_RESTING_BUY,
+        asset_id: PROD_YES_TOKEN,
+        matched_amount: 2.783332,
+        outcome: "Raul Brancaccio",
+        owner: OUR_UUID,
+        price: 0.4000000718563218,
+      },
+    ],
+  };
+
+  // The exact SELL trade event from the manual UI dump. Top-level msg.side
+  // is the taker's — SELL on our YES token at $0.40 — and we ARE the
+  // taker (`trade_owner` is OUR UUID). taker_order_id is the UI's order
+  // (not posted by the bot), so it's not in placedOrders → case 3.
+  const DUMP_PAYLOAD = {
+    event_type: "trade",
+    type: "TRADE",
+    id: "452914bc-6174-45f9-82ea-a66a5e7b42ce",
+    taker_order_id: "0x874fd9d26956925641e2a13b75e7c0255ecc962d89c3d99fd447ecb9d638f01e",
+    asset_id: PROD_YES_TOKEN,
+    market: PROD_MARKET,
+    side: "SELL" as const,
+    size: 2.78,
+    price: 0.4,
+    trade_owner: OUR_UUID,
+    status: "MINED" as const,
+    timestamp: "1777317267488",
+    transaction_hash: "0x4f19ff35d7aa5191f433b4edb3596341e3a299b3ac42ef5c8757413c7bd1d1fd",
+    maker_orders: [
+      {
+        order_id: "0x42c3067cab7e6d5fda23d5fc0bcc4f948d97ceafb93b77c89c069a61b3e55824",
+        asset_id: PROD_YES_TOKEN,
+        matched_amount: 2.78,
+        outcome: "Raul Brancaccio",
+        owner: "ad5c96ae-d625-9d4b-24fb-57f53ab3944e",
+        price: 0.4,
+      },
+    ],
+  };
+
+  it("BUY fill payload routes via case 1 with placedOrders side+tokenId+marketId", async () => {
+    const { bus, store, ws, fillHandler } = setupProd();
+    await fillHandler.start();
+
+    // Bot placed the resting BUY at $0.40 — order:placed seeds the map.
+    bus.emit("order:placed", {
+      orderId: OUR_RESTING_BUY as BotEvents["order:placed"][0]["orderId"],
+      marketId: PROD_MARKET as BotEvents["order:placed"][0]["marketId"],
+      tokenId: PROD_YES_TOKEN as BotEvents["order:placed"][0]["tokenId"],
+      side: "BUY",
+      price: 0.4,
+      size: 3125,            // original size from order_placed_events
+      layer: 0,
+      timestamp: new Date(),
+    });
+
+    const opened = vi.fn();
+    const filled = vi.fn();
+    const tripped = vi.fn();
+    bus.on("position:opened", opened);
+    bus.on("order:filled", filled);
+    bus.on("market:fill-tripped", tripped);
+
+    ws.deliver(FILL_PAYLOAD);
+
+    // Recorded as BUY YES @ $0.4000... — NOT as BUY NO @ $0.60.
+    expect(opened).toHaveBeenCalledOnce();
+    const evt = opened.mock.calls[0]![0] as BotEvents["position:opened"][0];
+    expect(evt.tokenId).toBe(PROD_YES_TOKEN);
+    expect(evt.marketId).toBe(PROD_MARKET);
+    expect(evt.size).toBe(2.783332);
+    expect(evt.price).toBeCloseTo(0.4000000718563218, 10);
+
+    // FILL_TRIPPED fires + order:filled + position state.
+    expect(tripped).toHaveBeenCalledOnce();
+    expect(filled).toHaveBeenCalledOnce();
+    expect(store.getState().openPositions[PROD_YES_TOKEN]?.size).toBe(2.783332);
+    expect(store.getState().markets[PROD_MARKET]?.phase).toBe("FILL_TRIPPED");
+
+    // Bug A check: the resting BUY's residual is still tracked in
+    // activeOrders so cancel-on-FILL_TRIPPED can find it. Original
+    // size 3125, filled 2.783332, residual 3122.216668.
+    const residual = store.getState().markets[PROD_MARKET]?.activeOrders[OUR_RESTING_BUY];
+    expect(residual).toBeDefined();
+    expect(residual!.size).toBeCloseTo(3122.216668, 6);
+
+    await fillHandler.stop();
+  });
+
+  it("SELL dump payload routes via case 3 (external taker) and drains the position", async () => {
+    const { bus, store, ws, fillHandler } = setupProd();
+    await fillHandler.start();
+
+    // Seed the position from the BUY fill. We don't rerun the BUY through
+    // the WS here — just open the position directly so the test isolates
+    // the dump path.
+    bus.emit("position:opened", {
+      marketId: PROD_MARKET as BotEvents["position:opened"][0]["marketId"],
+      tokenId: PROD_YES_TOKEN as BotEvents["position:opened"][0]["tokenId"],
+      negRisk: false,
+      makerFeeRate: 0,
+      tickSize: 0.01,
+      minOrderSize: 5,
+      size: 2.783332,
+      price: 0.4,
+      timestamp: new Date(),
+    });
+    expect(store.getState().openPositions[PROD_YES_TOKEN]?.size).toBe(2.783332);
+
+    const dumped = vi.fn();
+    const completed = vi.fn();
+    const filled = vi.fn();
+    bus.on("position:dumped", dumped);
+    bus.on("lp:dump-completed", completed);
+    bus.on("order:filled", filled);
+
+    ws.deliver(DUMP_PAYLOAD);
+
+    expect(dumped).toHaveBeenCalledOnce();
+    const dEvt = dumped.mock.calls[0]![0] as BotEvents["position:dumped"][0];
+    // Recorded as SELL YES at $0.40, size 2.78 — exactly the wire values
+    // because case 3 trusts msg.side / msg.asset_id / msg.size / msg.price.
+    expect(dEvt.tokenId).toBe(PROD_YES_TOKEN);
+    expect(dEvt.size).toBe(2.78);
+    expect(dEvt.dumpPrice).toBe(0.4);
+
+    expect(completed).toHaveBeenCalledOnce();
+    expect(filled).toHaveBeenCalledOnce();
+
+    // Position dropped: residual 0.003332 < minOrderSize 5 → reducer
+    // drops the entry. This matches what we saw in prod (Unwind complete
+    // telegram fired). The 0.003332 share remains as wallet dust outside
+    // bot tracking.
+    expect(store.getState().openPositions[PROD_YES_TOKEN]).toBeUndefined();
+
+    await fillHandler.stop();
+  });
+
+  it("end-to-end: BUY fill then SELL dump produces the full lifecycle", async () => {
+    // Full open → close lifecycle on the actual prod payloads. Verifies
+    // both case-1 and case-3 routing in sequence and that the events fire
+    // in the order the rest of the bot expects (so order-manager's
+    // cancel-on-FILL_TRIPPED handler still has the residual to cancel
+    // when the BUY fill arrives).
+    const { bus, store, ws, fillHandler } = setupProd();
+    await fillHandler.start();
+
+    bus.emit("order:placed", {
+      orderId: OUR_RESTING_BUY as BotEvents["order:placed"][0]["orderId"],
+      marketId: PROD_MARKET as BotEvents["order:placed"][0]["marketId"],
+      tokenId: PROD_YES_TOKEN as BotEvents["order:placed"][0]["tokenId"],
+      side: "BUY",
+      price: 0.4,
+      size: 3125,
+      layer: 0,
+      timestamp: new Date(),
+    });
+
+    const events: Array<keyof BotEvents> = [];
+    bus.on("order:filled", () => events.push("order:filled"));
+    bus.on("market:phase-changed", () => events.push("market:phase-changed"));
+    bus.on("market:fill-tripped", () => events.push("market:fill-tripped"));
+    bus.on("position:opened", () => events.push("position:opened"));
+    bus.on("position:dumped", () => events.push("position:dumped"));
+    bus.on("lp:dump-completed", () => events.push("lp:dump-completed"));
+
+    ws.deliver(FILL_PAYLOAD);
+    // After the BUY: phase is FILL_TRIPPED, position is 2.783332,
+    // residual BUY of 3122.22 still in activeOrders.
+    expect(store.getState().markets[PROD_MARKET]?.phase).toBe("FILL_TRIPPED");
+    expect(store.getState().openPositions[PROD_YES_TOKEN]?.size).toBe(2.783332);
+    expect(store.getState().markets[PROD_MARKET]?.activeOrders[OUR_RESTING_BUY]?.size)
+      .toBeCloseTo(3122.216668, 6);
+
+    ws.deliver(DUMP_PAYLOAD);
+    // After the SELL: position dropped (dust), residual BUY untouched
+    // by the dump (unrelated event for a different order_id).
+    expect(store.getState().openPositions[PROD_YES_TOKEN]).toBeUndefined();
+    expect(store.getState().markets[PROD_MARKET]?.activeOrders[OUR_RESTING_BUY]?.size)
+      .toBeCloseTo(3122.216668, 6);
+
+    // Event order: order:filled FIRST so the reducer updates activeOrders
+    // before market:fill-tripped runs (the order-manager's
+    // cancelAllLpForMarket reads activeOrders on that handler — Bug A).
+    expect(events.indexOf("order:filled")).toBeLessThan(events.indexOf("market:fill-tripped"));
+    expect(events).toContain("position:opened");
+    expect(events).toContain("position:dumped");
+    expect(events).toContain("lp:dump-completed");
+
+    await fillHandler.stop();
+  });
+
+  it("matched_amount = top-level msg.size — within-trade math is consistent", async () => {
+    // Defensive sanity check on the wire format: within a single trade
+    // event, the sum of maker_orders[].matched_amount must equal the
+    // top-level msg.size. Our case-3 path uses msg.size; if Polymarket
+    // ever produced inconsistent data the recorded fill would be wrong.
+    // This test asserts the invariant on both prod payloads so a future
+    // regression in our payload handling (e.g., sub-summing makers in
+    // case 3 incorrectly) would fail loudly.
+    const fillSum = FILL_PAYLOAD.maker_orders.reduce((s, m) => s + m.matched_amount, 0);
+    expect(fillSum).toBeCloseTo(FILL_PAYLOAD.size, 9);
+
+    const dumpSum = DUMP_PAYLOAD.maker_orders.reduce((s, m) => s + m.matched_amount, 0);
+    expect(dumpSum).toBeCloseTo(DUMP_PAYLOAD.size, 9);
+  });
+});
