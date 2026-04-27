@@ -232,7 +232,12 @@ describe("unwind-engine decision logic", () => {
   // The unwind engine no longer optimistically computes or emits this; tests
   // for the clamp behaviour belong with the fill-handler.
 
-  it("notifier fires on HTTP error from postOrder; no dump event emitted", async () => {
+  it("single HTTP error from postOrder stays silent (Phase-2 throttle); no dump event emitted", async () => {
+    // The `🚨 FAK failed` telegram is now throttled — earlier failures
+    // stay silent and the operator only sees a single alert after 10
+    // consecutive failures (PHASE2_GIVE_UP_AFTER_FAILURES). A one-off
+    // 503 should NOT spam the channel; the dumped event must still not
+    // fire because the POST never succeeded.
     const bus = new EventEmitter<BotEvents>();
     const store = makeStore(makePosition());
     const log = makeLog();
@@ -273,16 +278,21 @@ describe("unwind-engine decision logic", () => {
     await Promise.resolve();
     await Promise.resolve();
 
+    // No `🚨 FAK failed` alert yet — only one failure has occurred. The
+    // `🛑 FAK triggered` lifecycle telegram fires once and is filtered
+    // out by errorNotifyCalls.
     const errorNotifs = errorNotifyCalls(notify);
-    expect(errorNotifs).toHaveLength(1);
-    expect(errorNotifs[0]!).toMatch(/HTTP error posting FAK/);
-    expect(errorNotifs[0]!).toMatch(/HTTP 503/);
+    expect(errorNotifs).toHaveLength(0);
     expect(dumped).not.toHaveBeenCalled();
 
     await engine.stop();
   });
 
-  it("notifier fires on getOrderbook HTTP error", async () => {
+  it("orderbook fetch failures: throttled — silent on first miss, compact alert after streak", async () => {
+    // Was: verbose 5-line telegram on every tick (channel spam during
+    // transient outages). Now: silent until ALERT_AFTER_FAILURES (3)
+    // consecutive failures, then a single compact alert in the
+    // FAK-triggered style.
     const bus = new EventEmitter<BotEvents>();
     const store = makeStore(makePosition());
     const log = makeLog();
@@ -304,17 +314,39 @@ describe("unwind-engine decision logic", () => {
       intervalMs: 50,
       stopLossThreshold: 0.05,
       maxDumpSlippage: 0.5,
-      // Force Phase 2 FAK path for tests that assert historical behaviour.
       preEventFakBufferMs: 0,
       fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
     });
 
     await engine.start();
+
+    // First and second failures — silent.
     await vi.advanceTimersByTimeAsync(75);
     await Promise.resolve();
+    await Promise.resolve();
+    expect(errorNotifyCalls(notify)).toHaveLength(0);
 
-    expect(notify).toHaveBeenCalledTimes(1);
-    expect((notify.mock.calls as unknown as Array<[string]>)[0]![0]).toMatch(/could not fetch orderbook/);
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errorNotifyCalls(notify)).toHaveLength(0);
+
+    // Third failure — alert fires once.
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.resolve();
+    await Promise.resolve();
+    const errors = errorNotifyCalls(notify);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!).toMatch(/Unwind stuck/);
+    expect(errors[0]!).toMatch(/orderbook unreachable/);
+    expect(errors[0]!).toMatch(/connection reset/);
+
+    // Fourth failure — already alerted, stays silent until reset.
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errorNotifyCalls(notify)).toHaveLength(1);
+
     expect(postOrder).not.toHaveBeenCalled();
 
     await engine.stop();
@@ -418,6 +450,325 @@ describe("unwind-engine decision logic", () => {
     expect(postOrder).not.toHaveBeenCalled();
     expect(signOrder).not.toHaveBeenCalled();
     expect(notify).not.toHaveBeenCalled();
+
+    await engine.stop();
+  });
+
+  it("forced exit + book below floor: throttled `FAK held` telegram fires after 3 ticks", async () => {
+    // Operator visibility: when Phase 2 fires but bestBid stays below
+    // the safety floor for a sustained period, the operator gets one
+    // compact telegram. Without this, a position could hold silently
+    // through an event resolution.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(makePosition({ avgFillPrice: 0.5, size: 10 }));
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      // bestBid 0.40 < floor 0.425
+      bids: [{ price: 0.4, size: 10 }],
+      asks: [{ price: 0.55, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn();
+    const signOrder = vi.fn(async () => signedOrder());
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.10, // floor = 0.425
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+
+    // Tick 1 — silent.
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errorNotifyCalls(notify)).toHaveLength(0);
+
+    // Tick 2 — silent.
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errorNotifyCalls(notify)).toHaveLength(0);
+
+    // Tick 3 — alert fires once.
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.resolve();
+    await Promise.resolve();
+    const errors = errorNotifyCalls(notify);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!).toMatch(/FAK held/);
+    expect(errors[0]!).toMatch(/book below safety floor/);
+    expect(errors[0]!).toMatch(/floor \$0\.42/); // 0.425 truncated by toFixed(2)
+
+    // Tick 4 — already alerted, stays silent.
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errorNotifyCalls(notify)).toHaveLength(1);
+
+    expect(signOrder).not.toHaveBeenCalled();
+    expect(postOrder).not.toHaveBeenCalled();
+
+    await engine.stop();
+  });
+
+  it("forced exit + bestBid below safety floor: FAK refused (no $0.01 sweep), no order posted", async () => {
+    // Galatasaray-style scenario. Even on a forced path (preEventFakBufferMs=0
+    // → every tick is a forced FAK), the FAK limit is bounded by the
+    // safety floor `avgFillPrice × (1 − stopLoss − slippage)`. If the
+    // book's best bid sits below that floor, `selectDumpPrice` refuses
+    // and Phase 2 skips the tick — no FAK, no $0.01 sweep telegram, no
+    // catastrophic loss.
+    //
+    // Position: 10 tokens at avgFillPrice $0.50.
+    // stopLoss 0.05, slippage 0.10 → safetyFloor = 0.50 × 0.85 = $0.425.
+    // Book: 2 tokens @ $0.40 + 100 tokens @ $0.01.
+    // bestBid $0.40 < safetyFloor $0.425 → REFUSE (skip tick).
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(makePosition({ avgFillPrice: 0.5, size: 10 }));
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [
+        { price: 0.4, size: 2 },
+        { price: 0.01, size: 100 },
+      ],
+      asks: [{ price: 0.55, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn();
+    const signOrder = vi.fn(async () => signedOrder());
+    const notify = vi.fn(async () => {});
+
+    const dumped = vi.fn();
+    bus.on("position:dumped", dumped);
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.1,
+      // Force Phase 2 FAK every tick — same configuration as Galatasaray
+      // when eventStartTime was inside the buffer.
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Refused upstream by selectDumpPrice — neither sign nor post called.
+    expect(signOrder).not.toHaveBeenCalled();
+    expect(postOrder).not.toHaveBeenCalled();
+    expect(dumped).not.toHaveBeenCalled();
+    // No telegram either — the slippage_exceeded log line is structured
+    // log only; the operator's `🚨 FAK failed` alert is reserved for
+    // hard errors (sign / HTTP).
+    expect(errorNotifyCalls(notify)).toHaveLength(0);
+
+    await engine.stop();
+  });
+
+  it("forced exit + healthy book absorbs full size: FAK proceeds at safety floor limit", async () => {
+    // Healthy book: 50 tokens at the top. The FAK limit is clamped to
+    // safetyFloor (=$0.425) — the deep $0.01 stub is irrelevant because
+    // the limit excludes it. Actual fills occur at top of book ($0.48);
+    // the limit only matters if the top-of-book vanishes mid-flight.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(makePosition({ avgFillPrice: 0.5, size: 10 }));
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [
+        { price: 0.48, size: 50 },
+        { price: 0.01, size: 100 },
+      ],
+      asks: [{ price: 0.52, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn(async () => ({
+      orderId: "fak_ok",
+      status: "matched",
+      makingAmount: 10,
+      takingAmount: 10 * 0.48,
+      transactionsHashes: ["0xok"],
+    }));
+    const signOrder = vi.fn(async () => signedOrder());
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.1,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(signOrder).toHaveBeenCalledTimes(1);
+    expect(postOrder).toHaveBeenCalledTimes(1);
+    expect(errorNotifyCalls(notify)).toHaveLength(0);
+
+    await engine.stop();
+  });
+
+  it("forced exit: FAK limit clamps to safety floor (worst bid below floor never reaches the wire)", async () => {
+    // The strict invariant of the new design: regardless of why Phase 2
+    // fired (panic / pre-event / market-removed), the FAK is always
+    // signed at a limit ≥ avgFillPrice × (1 − stopLoss − slippage). The
+    // exchange refuses to fill below the limit, so the worst-case
+    // realized average is bounded.
+    //
+    // Position: 10 tokens at $0.50. stopLoss 0.05, slippage 0.10 →
+    // safetyFloor $0.425. Book has bestBid $0.50 (passes upstream
+    // refusal) followed by a deep $0.20 level. Without the floor clamp
+    // the FAK limit would be `worstBid` = $0.20; with it the limit is
+    // $0.425. Asserts the actual price the FAK was signed at.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(makePosition({ avgFillPrice: 0.5, size: 10 }));
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [
+        { price: 0.5, size: 1 },
+        { price: 0.2, size: 100 },
+      ],
+      asks: [{ price: 0.55, size: 500 }],
+      timestamp: new Date(),
+    }));
+
+    let signedPrice: number | undefined;
+    const signOrder = vi.fn(async (req: { price: number }) => {
+      signedPrice = req.price;
+      return signedOrder();
+    });
+    const postOrder = vi.fn(async () => ({
+      orderId: "fak_clamped",
+      status: "matched",
+      makingAmount: 1,
+      takingAmount: 0.5,
+      transactionsHashes: ["0xclamp"],
+    }));
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.1,
+      preEventFakBufferMs: 0, // forced exit on every tick
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(signOrder).toHaveBeenCalledTimes(1);
+    expect(signedPrice).toBeDefined();
+    // Limit clamps to safety floor ($0.425), then ceilToTick rounds it
+    // UP to the next $0.01 tick → $0.43. Critically, NOT $0.20 (the
+    // worst bid) and NOT below the floor.
+    expect(signedPrice!).toBeCloseTo(0.43, 5);
+    expect(signedPrice!).toBeGreaterThanOrEqual(0.425);
+
+    await engine.stop();
+  });
+
+  it("FAK success emits order:placed so fill-handler can route the resulting fill", async () => {
+    // The fill-handler's placedOrders map needs every bot-posted order
+    // — including FAK takers — so the WS trade event for a Phase-2
+    // sweep gets attributed to us correctly.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(makePosition({ avgFillPrice: 0.5 }));
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [{ price: 0.48, size: 500 }],
+      asks: [{ price: 0.52, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn(async () => ({
+      orderId: "fak_emitted",
+      status: "matched",
+      makingAmount: 10,
+      takingAmount: 4.8,
+      transactionsHashes: ["0xfak"],
+    }));
+    const signOrder = vi.fn(async () => signedOrder());
+    const notify = vi.fn(async () => {});
+
+    const placed = vi.fn();
+    bus.on("order:placed", placed);
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.5,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(placed).toHaveBeenCalledOnce();
+    const evt = placed.mock.calls[0]![0] as { orderId: string; side: string; tokenId: string };
+    expect(evt.orderId).toBe("fak_emitted");
+    expect(evt.side).toBe("SELL");
+    expect(evt.tokenId).toBe(TOKEN_ID);
 
     await engine.stop();
   });
@@ -912,5 +1263,340 @@ describe("unwind-engine: lifecycle telegrams", () => {
     expect(completeMsgs[0]!).toContain("🟢");
 
     await engine.stop();
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────
+// FAK safety floor — invariant tests
+//
+// The floor `avgFillPrice × (1 − stopLossThreshold − maxDumpSlippage)`
+// is the single line of defense against catastrophic Phase-2 sells.
+// Every Phase-2 trigger path (panic / pre-event / market-removed /
+// fallback) must clamp the FAK limit at-or-above this floor. This
+// suite verifies:
+//
+//   A. The formula is computed correctly across many parameter combos.
+//   B. Boundary behavior at the floor (=, +tick, −tick) is consistent.
+//   C. The SAME signed price comes out across all trigger paths for
+//      the same book + parameters — no path bypasses the floor.
+//   D. ceilToTick rounding always lands at-or-above the floor (never
+//      below) so the invariant survives the price-grid quantization.
+//
+// All tests sniff the price passed to `chainAdapter.signOrder` — the
+// last point in the bot before the order leaves the process. If this
+// suite passes, no path can sign a sell below the operator's tolerated
+// loss budget.
+// ─────────────────────────────────────────────────────────────────────
+
+describe("unwind-engine: FAK safety floor invariants", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  type FloorTriggerOpts = {
+    avgFillPrice: number;
+    stopLossThreshold: number;
+    maxDumpSlippage: number;
+    tickSize?: number;
+    /** Bid book to feed getOrderbook. Defaults to a high-bid + deep-stub shape. */
+    bids?: Array<{ price: number; size: number }>;
+    /** How to fire Phase 2: "pre_event" / "fallback" / "market_removed" / "panic". */
+    trigger: "pre_event" | "fallback" | "market_removed" | "panic";
+  };
+
+  /**
+   * Run a single tick that fires Phase 2 via the named trigger. Returns
+   * the price that was passed to `chainAdapter.signOrder`. If no FAK
+   * was signed (book refused upstream), returns `undefined`.
+   */
+  async function signedFakPrice(opts: FloorTriggerOpts): Promise<number | undefined> {
+    const tickSize = opts.tickSize ?? 0.01;
+    const position = makePosition({
+      avgFillPrice: opts.avgFillPrice,
+      tickSize,
+      size: 10,
+      // firstFilledAt deep in the past so fallback timeout can fire.
+      firstFilledAt: new Date(Date.now() - 48 * 60 * 60 * 1_000),
+    });
+
+    // Set up event timing so exactly the requested trigger fires.
+    let eventStartTime: string | null;
+    let preEventFakBufferMs: number;
+    let fallbackAbsoluteTimeoutMs: number;
+    let escalateMarketRemoved = false;
+
+    switch (opts.trigger) {
+      case "pre_event":
+        // Event 1h from now, buffer 8h → we're inside the buffer.
+        eventStartTime = new Date(Date.now() + 60 * 60 * 1_000).toISOString();
+        preEventFakBufferMs = 8 * 60 * 60 * 1_000;
+        fallbackAbsoluteTimeoutMs = 365 * 24 * 60 * 60 * 1_000;
+        break;
+      case "fallback":
+        // No eventStartTime → fallback timer applies. firstFilledAt is
+        // 48h ago, fallback set to 1h, so timeout has elapsed.
+        eventStartTime = null;
+        preEventFakBufferMs = 8 * 60 * 60 * 1_000;
+        fallbackAbsoluteTimeoutMs = 60 * 60 * 1_000;
+        break;
+      case "market_removed":
+        // Long-far event so pre-event doesn't fire; trigger via bus event.
+        eventStartTime = new Date(Date.now() + 30 * 24 * 60 * 60 * 1_000).toISOString();
+        preEventFakBufferMs = 8 * 60 * 60 * 1_000;
+        fallbackAbsoluteTimeoutMs = 365 * 24 * 60 * 60 * 1_000;
+        escalateMarketRemoved = true;
+        break;
+      case "panic":
+        // Long-far event so pre-event/fallback don't fire; the depth-aware
+        // panic trigger will fire if the walked avg over `size` drops below
+        // `avgFillPrice × (1 − stopLossThreshold)`.
+        eventStartTime = new Date(Date.now() + 30 * 24 * 60 * 60 * 1_000).toISOString();
+        preEventFakBufferMs = 8 * 60 * 60 * 1_000;
+        fallbackAbsoluteTimeoutMs = 365 * 24 * 60 * 60 * 1_000;
+        break;
+    }
+
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(position, { eventStartTime });
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      // Default: top is well above any reasonable floor, deep stub at $0.01
+      // so dumpPrice is forced to clamp to the floor (otherwise it'd
+      // equal worstBid).
+      bids: opts.bids ?? [
+        { price: 1.0, size: 1 },
+        { price: 0.01, size: 1000 },
+      ],
+      asks: [{ price: 1.5, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn(async () => ({
+      orderId: "fak_floor",
+      status: "matched",
+      makingAmount: 1,
+      takingAmount: 0.5,
+      transactionsHashes: ["0xfloor"],
+    }));
+
+    let signedPrice: number | undefined;
+    const signOrder = vi.fn(async (req: { price: number }) => {
+      signedPrice = req.price;
+      return signedOrder();
+    });
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: opts.stopLossThreshold,
+      maxDumpSlippage: opts.maxDumpSlippage,
+      preEventFakBufferMs,
+      fallbackAbsoluteTimeoutMs,
+    });
+
+    await engine.start();
+    if (escalateMarketRemoved) {
+      bus.emit("market:removed", { marketId: MARKET_ID, reason: "reward_ended", timestamp: new Date() });
+    }
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+    await engine.stop();
+
+    return signedPrice;
+  }
+
+  // ── A. Floor formula correctness ────────────────────────────────
+  // Each row: (avgFillPrice, stopLoss, slippage, expectedFloor) — the
+  // pure arithmetic of `entry × (1 − stop − slip)` rounded UP to a 1¢
+  // tick. Test forces dumpPrice to clamp to floor by giving the book a
+  // deep $0.01 stub as worstBid, so the signed price should equal
+  // ceilToTick(floor, 0.01).
+  const floorCases = [
+    { avgFillPrice: 0.50, stopLossThreshold: 0.00, maxDumpSlippage: 0.00, expected: 0.50 },
+    { avgFillPrice: 0.50, stopLossThreshold: 0.05, maxDumpSlippage: 0.00, expected: 0.48 }, // 0.475 → ceil 0.48
+    { avgFillPrice: 0.50, stopLossThreshold: 0.00, maxDumpSlippage: 0.05, expected: 0.48 }, // 0.475 → ceil 0.48
+    { avgFillPrice: 0.50, stopLossThreshold: 0.05, maxDumpSlippage: 0.10, expected: 0.43 }, // 0.425 → ceil 0.43
+    { avgFillPrice: 0.50, stopLossThreshold: 0.05, maxDumpSlippage: 0.40, expected: 0.28 }, // 0.275 → ceil 0.28
+    { avgFillPrice: 0.74, stopLossThreshold: 0.05, maxDumpSlippage: 0.10, expected: 0.63 }, // 0.629 → ceil 0.63 (Galatasaray)
+    { avgFillPrice: 0.20, stopLossThreshold: 0.05, maxDumpSlippage: 0.10, expected: 0.17 }, // 0.170 → 0.17
+    { avgFillPrice: 0.95, stopLossThreshold: 0.05, maxDumpSlippage: 0.05, expected: 0.86 }, // 0.855 → ceil 0.86
+  ] as const;
+
+  for (const c of floorCases) {
+    const slipPct = (c.maxDumpSlippage * 100).toFixed(0);
+    const stopPct = (c.stopLossThreshold * 100).toFixed(0);
+    it(`floor formula: entry $${c.avgFillPrice.toFixed(2)} × (1 − ${stopPct}% − ${slipPct}%) → signed $${c.expected.toFixed(2)}`, async () => {
+      const signed = await signedFakPrice({
+        avgFillPrice: c.avgFillPrice,
+        stopLossThreshold: c.stopLossThreshold,
+        maxDumpSlippage: c.maxDumpSlippage,
+        trigger: "pre_event",
+      });
+      expect(signed).toBeDefined();
+      expect(signed!).toBeCloseTo(c.expected, 5);
+      // The actual (unrounded) floor must always be a lower bound on
+      // the signed price — ceilToTick can only round UP.
+      const rawFloor = c.avgFillPrice * (1 - c.stopLossThreshold - c.maxDumpSlippage);
+      expect(signed!).toBeGreaterThanOrEqual(rawFloor - 1e-9);
+    });
+  }
+
+  // ── B. Boundary behavior at the floor ───────────────────────────
+  it("bestBid exactly at the floor: proceeds, signs at floor", async () => {
+    // entry $0.50, stop 5%, slip 5% → floor = 0.45
+    const signed = await signedFakPrice({
+      avgFillPrice: 0.5,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.05,
+      bids: [{ price: 0.45, size: 1 }, { price: 0.01, size: 1000 }],
+      trigger: "pre_event",
+    });
+    expect(signed).toBeDefined();
+    expect(signed!).toBeCloseTo(0.45, 5);
+  });
+
+  it("bestBid one tick BELOW the floor: refused, no FAK signed", async () => {
+    // entry $0.50, stop 5%, slip 5% → floor = 0.45. bestBid 0.44 < 0.45 → refuse.
+    const signed = await signedFakPrice({
+      avgFillPrice: 0.5,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.05,
+      bids: [{ price: 0.44, size: 1 }, { price: 0.01, size: 1000 }],
+      trigger: "pre_event",
+    });
+    expect(signed).toBeUndefined();
+  });
+
+  it("bestBid one tick ABOVE the floor: proceeds, signs at floor (worstBid below)", async () => {
+    // entry $0.50, stop 5%, slip 5% → floor = 0.45. bestBid 0.46, worstBid 0.01.
+    // dumpPrice = max(worstBid, floor) = 0.45.
+    const signed = await signedFakPrice({
+      avgFillPrice: 0.5,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.05,
+      bids: [{ price: 0.46, size: 1 }, { price: 0.01, size: 1000 }],
+      trigger: "pre_event",
+    });
+    expect(signed).toBeDefined();
+    expect(signed!).toBeCloseTo(0.45, 5);
+  });
+
+  it("worstBid above the floor: signs at worstBid (not the floor)", async () => {
+    // entry $0.50, stop 5%, slip 10% → floor = 0.425. worstBid 0.46 > floor.
+    // dumpPrice = max(0.46, 0.425) = 0.46. ceilToTick is no-op (already on tick).
+    const signed = await signedFakPrice({
+      avgFillPrice: 0.5,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.10,
+      bids: [{ price: 0.50, size: 1 }, { price: 0.46, size: 1 }],
+      trigger: "pre_event",
+    });
+    expect(signed).toBeDefined();
+    expect(signed!).toBeCloseTo(0.46, 5);
+  });
+
+  // ── C. Same floor across all trigger paths ──────────────────────
+  // The cardinal invariant: regardless of WHY Phase 2 fired, the same
+  // (entry, stop, slippage) tuple produces the same signed price for
+  // the same book. If any path bypasses the floor formula, this breaks.
+  for (const trigger of ["pre_event", "fallback", "market_removed", "panic"] as const) {
+    it(`trigger=${trigger}: same floor formula produces same signed price`, async () => {
+      // Use a panic-friendly book so even the panic case fires:
+      // walked avg over 10 tokens against (entry $0.50, stop 5%) floor
+      // = 0.475. Make walkedAvg drop below that.
+      // Book: [{$0.45, 10}] → walkedAvg = $0.45 < $0.475 → panic. dumpPrice
+      // = max(worstBid=$0.45, floor=$0.425) = $0.45. signed = $0.45.
+      const signed = await signedFakPrice({
+        avgFillPrice: 0.5,
+        stopLossThreshold: 0.05,
+        maxDumpSlippage: 0.10,
+        bids: [{ price: 0.45, size: 10 }],
+        trigger,
+      });
+      expect(signed).toBeDefined();
+      expect(signed!).toBeCloseTo(0.45, 5);
+      // And the structural invariant: signed ≥ floor (0.425).
+      expect(signed!).toBeGreaterThanOrEqual(0.425 - 1e-9);
+    });
+  }
+
+  // ── D. ceilToTick never lands below the floor ───────────────────
+  // Sweep a range of avgFillPrice values that produce floors at
+  // arbitrary fractions of a tick. Verify the signed price is always
+  // ≥ raw floor — ceilToTick must round UP, never down.
+  it("ceilToTick lifts off-grid floors UP — signed price always ≥ raw floor", async () => {
+    // 0.01 tick. Use entry values that produce floors at 1.7e-3, 5.3e-3,
+    // etc. away from a tick boundary.
+    const entries = [0.111, 0.337, 0.501, 0.629, 0.737, 0.853, 0.917];
+    for (const entry of entries) {
+      const stopLossThreshold = 0.05;
+      const maxDumpSlippage = 0.10;
+      const rawFloor = entry * (1 - stopLossThreshold - maxDumpSlippage);
+      const signed = await signedFakPrice({
+        avgFillPrice: entry,
+        stopLossThreshold,
+        maxDumpSlippage,
+        trigger: "pre_event",
+      });
+      expect(signed, `entry=${entry.toString()}`).toBeDefined();
+      // Always at-or-above the raw floor. Tolerance for FP noise is
+      // ~1e-9 because PRICE_SCALE=10000 in ceilToTick.
+      expect(signed!).toBeGreaterThanOrEqual(rawFloor - 1e-9);
+      // And within one tick of it (rounded up to the tick).
+      expect(signed!).toBeLessThanOrEqual(rawFloor + 0.01 + 1e-9);
+    }
+  });
+
+  // ── E. Slippage = 0 + stop = 0 → floor = entry ──────────────────
+  // The "no tolerance" config: any sell below entry is refused. Useful
+  // for operators who'd rather hold than realize any loss at all.
+  it("zero stopLoss + zero slippage: refuses any FAK below entry price", async () => {
+    // floor = entry = $0.50. bestBid 0.49 < 0.50 → refuse.
+    const signed = await signedFakPrice({
+      avgFillPrice: 0.5,
+      stopLossThreshold: 0,
+      maxDumpSlippage: 0,
+      bids: [{ price: 0.49, size: 100 }],
+      trigger: "pre_event",
+    });
+    expect(signed).toBeUndefined();
+  });
+
+  it("zero stopLoss + zero slippage: proceeds when bestBid = entry", async () => {
+    const signed = await signedFakPrice({
+      avgFillPrice: 0.5,
+      stopLossThreshold: 0,
+      maxDumpSlippage: 0,
+      bids: [{ price: 0.5, size: 100 }],
+      trigger: "pre_event",
+    });
+    expect(signed).toBeDefined();
+    expect(signed!).toBeCloseTo(0.5, 5);
+  });
+
+  // ── F. Tighter tick grid (0.001) ────────────────────────────────
+  it("0.001 tick grid: floor lands on a 0.001 tick boundary", async () => {
+    // entry $0.500, stop 5%, slip 10% → raw floor = 0.425.
+    // tick = 0.001 → ceilToTick(0.425, 0.001) = 0.425 (already on tick).
+    const signed = await signedFakPrice({
+      avgFillPrice: 0.5,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.10,
+      tickSize: 0.001,
+      trigger: "pre_event",
+    });
+    expect(signed).toBeDefined();
+    expect(signed!).toBeCloseTo(0.425, 5);
   });
 });

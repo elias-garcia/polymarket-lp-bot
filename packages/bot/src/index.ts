@@ -461,6 +461,8 @@ async function main(): Promise<void> {
       store,
       wsAdapter: userWs,
       auth: userWsAuth,
+      clobAdapter,
+      notifier,
       log: log.child("fill-handler"),
     }),
     createUnwindEngine({
