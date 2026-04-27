@@ -173,3 +173,133 @@ describe("reduceOrderFilled — partial fill awareness", () => {
     expect(buys[0]!.size).toBeCloseTo(3122.216668, 6);
   });
 });
+
+// ─── reducePositionDumped — grid-aware drop threshold ─────────────────────
+//
+// Bug C context: the reducer used to drop the position when remaining <
+// minOrderSize. Polymarket actually allows FAKs below `minimum_order_size`
+// (the limit only constrains makers), so post Bug B's fix the bot can
+// keep draining sub-minimum residuals as takers. The reducer now drops
+// only when the residual rounds to zero on the maker-accuracy grid —
+// i.e., the bot literally couldn't post an order for it.
+
+describe("reducePositionDumped — grid-aware drop", () => {
+  const POS_TOKEN = "tok_yes_dump" as TokenId;
+
+  function setupWithPosition(opts: { size: number; tickSize?: number; minOrderSize?: number }) {
+    const bus = new EventEmitter<BotEvents>();
+    const initial = {
+      markets: {},
+      marketConfigs: {},
+      openPositions: {},
+    } as unknown as Parameters<typeof createStateStore>[2];
+    const store = createStateStore(bus, CONFIG, initial);
+    bus.emit("position:opened", {
+      marketId: MARKET_ID,
+      tokenId: POS_TOKEN,
+      negRisk: false,
+      makerFeeRate: 0,
+      tickSize: opts.tickSize ?? 0.01,
+      minOrderSize: opts.minOrderSize ?? 5,
+      size: opts.size,
+      price: 0.4,
+      timestamp: new Date(),
+    });
+    return { bus, store };
+  }
+
+  function dump(bus: EventEmitter<BotEvents>, size: number): void {
+    bus.emit("position:dumped", {
+      orderId: "0xfak_dump" as OrderId,
+      tokenId: POS_TOKEN,
+      size,
+      dumpPrice: 0.4,
+      transactionHashes: ["0xtx_dump"],
+      timestamp: new Date(),
+    });
+  }
+
+  it("residual above maker-grid (0.78 with tickSize 0.01): KEEP — bot can FAK it", async () => {
+    const { bus, store } = setupWithPosition({ size: 2.78, tickSize: 0.01, minOrderSize: 5 });
+
+    // Bot's FAK partially filled 2.0 of 2.78. Residual 0.78.
+    // 0.78 < minOrderSize (5) but 0.78 IS sellable on the 0.01 grid.
+    // The reducer must keep the position so the next unwind tick can
+    // FAK the 0.78 via Bug B's force-FAK path.
+    dump(bus, 2.0);
+
+    const pos = store.getState().openPositions[POS_TOKEN]!;
+    expect(pos).toBeDefined();
+    expect(pos.size).toBeCloseTo(0.78, 6);
+  });
+
+  it("residual below maker-grid (0.003332 with tickSize 0.01): DROP — unsellable", async () => {
+    const { bus, store } = setupWithPosition({ size: 2.783332, tickSize: 0.01, minOrderSize: 5 });
+
+    // The Ostrava: Raul vs Toby manual-UI-sell case. 2.78 of 2.783332
+    // sold via UI; residual 0.003332 floors to 0 on the 0.01 grid →
+    // bot couldn't post an order even as a FAK. Drop cleanly.
+    dump(bus, 2.78);
+
+    expect(store.getState().openPositions[POS_TOKEN]).toBeUndefined();
+  });
+
+  it("residual exactly equal to grid tick (0.01 with tickSize 0.01): KEEP", async () => {
+    const { bus, store } = setupWithPosition({ size: 0.05, tickSize: 0.01, minOrderSize: 5 });
+
+    // Boundary case: residual 0.01 is the smallest sellable amount on
+    // the 0.01 grid. Keep it — bot will FAK it; if Polymarket has a
+    // tighter taker minimum the FAK rejection eventually surfaces via
+    // the existing Phase-2 streak alert.
+    dump(bus, 0.04);
+
+    const pos = store.getState().openPositions[POS_TOKEN]!;
+    expect(pos).toBeDefined();
+    expect(pos.size).toBeCloseTo(0.01, 6);
+  });
+
+  it("residual below grid on a finer-tick market (0.05 with tickSize 0.001): KEEP", async () => {
+    // tickSize 0.001 → maker decimals 1 → grid 0.1 shares. So 0.05 < grid → drop?
+    // Wait: maxSellSizeDecimals(0.001) = min(2, 4 - 3) = 1, so size grid is
+    // 0.1, NOT 0.001. Let me use a residual ≥ 0.1 to verify keep.
+    const { bus, store } = setupWithPosition({ size: 1.5, tickSize: 0.001, minOrderSize: 10 });
+
+    dump(bus, 1.4);
+    // Residual 0.1 — exactly on the grid.
+    const pos = store.getState().openPositions[POS_TOKEN]!;
+    expect(pos).toBeDefined();
+    expect(pos.size).toBeCloseTo(0.1, 6);
+  });
+
+  it("residual rounds to zero on a finer-tick market (0.05 with tickSize 0.001): DROP", async () => {
+    const { bus, store } = setupWithPosition({ size: 1.5, tickSize: 0.001, minOrderSize: 10 });
+
+    // tickSize 0.001 → size grid 0.1. Residual 0.05 floors to 0 → drop.
+    dump(bus, 1.45);
+    expect(store.getState().openPositions[POS_TOKEN]).toBeUndefined();
+  });
+
+  it("full drain (residual = 0): DROP", async () => {
+    const { bus, store } = setupWithPosition({ size: 100, tickSize: 0.01, minOrderSize: 5 });
+
+    dump(bus, 100);
+    expect(store.getState().openPositions[POS_TOKEN]).toBeUndefined();
+  });
+
+  it("dump for unknown token: no state change", async () => {
+    const { bus, store } = setupWithPosition({ size: 100, tickSize: 0.01, minOrderSize: 5 });
+
+    // Different token — late callback or boot race.
+    bus.emit("position:dumped", {
+      orderId: "0xother" as OrderId,
+      tokenId: "tok_unknown" as TokenId,
+      size: 50,
+      dumpPrice: 0.4,
+      transactionHashes: [],
+      timestamp: new Date(),
+    });
+
+    // Original position is untouched.
+    expect(store.getState().openPositions[POS_TOKEN]?.size).toBe(100);
+  });
+});

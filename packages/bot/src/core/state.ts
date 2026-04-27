@@ -6,13 +6,25 @@ import type { MarketId } from "../domain/market";
 import type { OrderId, ActiveOrder } from "../domain/order";
 import type { Config, LpMarketConfig } from "../domain/config";
 import type { OpenPosition } from "../domain/position";
+import { floorDumpSize } from "../pure/dump";
 
 /**
- * Per-position dust threshold is now carried on `OpenPosition.minOrderSize`
- * (captured at fill time from the CLOB market config). Once the remaining
- * size falls below that floor the entry is dropped from `openPositions` —
- * the exchange would reject any further FAK SELL on it, so retrying would
- * just spam the logs and Telegram alerts.
+ * Per-position drop threshold lives in the maker-accuracy grid, not in
+ * `minOrderSize`. Polymarket's `minimum_order_size` constrains MAKER
+ * orders only — taker (FAK) orders accept any size down to the
+ * exchange's amount-precision floor. So the unwind engine can keep
+ * draining a sub-`minOrderSize` residual via FAK; the reducer must
+ * keep that position tracked so the engine has something to act on.
+ *
+ * The actual unsellable threshold is "residual rounds to zero on the
+ * exchange's amount-precision grid" — which is exactly what
+ * `floorDumpSize(remaining, tickSize)` returns. When it floors to zero,
+ * no FAK can be posted and there's nothing more the bot can do.
+ *
+ * Earlier versions dropped on `< minOrderSize`; that was correct under
+ * the (wrong) assumption that FAKs require the maker minimum. After
+ * the bot was demonstrated to FAK sub-minimum positions in production
+ * via the Polymarket UI, the drop semantics moved to the grid floor.
  */
 
 // ─── Factory Functions ────────────────────────────────────────────
@@ -434,10 +446,18 @@ export const reducePositionDumped: Reducer<"position:dumped"> = (state, payload)
 
   const remaining = existing.size - payload.size;
 
-  // Drop the entry once the remainder can no longer meet the exchange's
-  // minOrderSize — any further FAK would be rejected. minOrderSize is the
-  // authoritative floor; sub-token residuals fall through this trivially.
-  if (remaining < existing.minOrderSize) {
+  // Drop the entry only when the residual rounds to zero on the
+  // exchange's amount-precision grid — i.e., the smallest order the
+  // bot could possibly post is zero. Sub-`minOrderSize` residuals that
+  // are still positive on the grid stay tracked; the unwind engine's
+  // force-FAK path (Bug B) drains them as takers, and Polymarket
+  // accepts FAKs below `minimum_order_size`.
+  //
+  // For the typical tickSize 0.01 (2-decimal size grid) this means a
+  // residual ≥ 0.01 stays tracked; sub-grid dust (e.g., 0.003 from a
+  // manual-UI 2-decimal-rounded sell) drops cleanly because the bot
+  // couldn't have posted an order for it anyway.
+  if (floorDumpSize(remaining, existing.tickSize) <= 0) {
     const { [payload.tokenId]: _drained, ...rest } = state.openPositions;
     return { ...state, openPositions: rest };
   }
