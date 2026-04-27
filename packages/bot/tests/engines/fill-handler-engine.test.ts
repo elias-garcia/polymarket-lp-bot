@@ -100,18 +100,30 @@ function makeLog() {
   return log as unknown as Parameters<typeof createFillHandlerEngine>[0]["log"];
 }
 
-function setupEngine() {
+type OpenOrderSeed = Readonly<{ id: string; market: string; tokenId: string; side: "BUY" | "SELL" }>;
+
+function setupEngine(opts: { rehydrate?: ReadonlyArray<OpenOrderSeed>; rehydrateError?: Error } = {}) {
   const bus = new EventEmitter<BotEvents>();
   const store = createStateStore(bus, CONFIG, buildInitialState());
   const log = makeLog();
   const ws = makeWsAdapter();
   const notifier = { notify: vi.fn(async () => {}) };
 
+  const getOpenOrders = vi.fn(async () => {
+    if (opts.rehydrateError !== undefined) throw opts.rehydrateError;
+    return (opts.rehydrate ?? []) as unknown as ReadonlyArray<{
+      id: string; market: string; tokenId: string; side: "BUY" | "SELL";
+      originalSize: number; sizeMatched: number; price: number; orderType: string; createdAt: number;
+    }>;
+  });
+  const clobAdapter = { getOpenOrders } as unknown as Parameters<typeof createFillHandlerEngine>[0]["clobAdapter"];
+
   const fillHandler = createFillHandlerEngine({
     bus,
     store,
     wsAdapter: ws as unknown as Parameters<typeof createFillHandlerEngine>[0]["wsAdapter"],
     auth: { credentials: { key: "k", secret: "s", passphrase: "p" }, markets: [YES_TOKEN_ID] } as unknown as Parameters<typeof createFillHandlerEngine>[0]["auth"],
+    clobAdapter,
     notifier: notifier as unknown as Parameters<typeof createFillHandlerEngine>[0]["notifier"],
     log,
   });
@@ -130,7 +142,7 @@ function setupEngine() {
     });
   }
 
-  return { bus, store, ws, fillHandler, notifier, placeOrder };
+  return { bus, store, ws, fillHandler, notifier, placeOrder, getOpenOrders };
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────

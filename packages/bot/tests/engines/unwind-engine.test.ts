@@ -1069,3 +1069,292 @@ describe("unwind-engine: lifecycle telegrams", () => {
     await engine.stop();
   });
 });
+
+// ─────────────────────────────────────────────────────────────────────
+// FAK safety floor — invariant tests
+//
+// The floor `avgFillPrice × (1 − stopLossThreshold − maxDumpSlippage)`
+// is the single line of defense against catastrophic Phase-2 sells.
+// Every Phase-2 trigger path (panic / pre-event / market-removed /
+// fallback) must clamp the FAK limit at-or-above this floor. This
+// suite verifies:
+//
+//   A. The formula is computed correctly across many parameter combos.
+//   B. Boundary behavior at the floor (=, +tick, −tick) is consistent.
+//   C. The SAME signed price comes out across all trigger paths for
+//      the same book + parameters — no path bypasses the floor.
+//   D. ceilToTick rounding always lands at-or-above the floor (never
+//      below) so the invariant survives the price-grid quantization.
+//
+// All tests sniff the price passed to `chainAdapter.signOrder` — the
+// last point in the bot before the order leaves the process. If this
+// suite passes, no path can sign a sell below the operator's tolerated
+// loss budget.
+// ─────────────────────────────────────────────────────────────────────
+
+describe("unwind-engine: FAK safety floor invariants", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  type FloorTriggerOpts = {
+    avgFillPrice: number;
+    stopLossThreshold: number;
+    maxDumpSlippage: number;
+    tickSize?: number;
+    /** Bid book to feed getOrderbook. Defaults to a high-bid + deep-stub shape. */
+    bids?: Array<{ price: number; size: number }>;
+    /** How to fire Phase 2: "pre_event" / "fallback" / "market_removed" / "panic". */
+    trigger: "pre_event" | "fallback" | "market_removed" | "panic";
+  };
+
+  /**
+   * Run a single tick that fires Phase 2 via the named trigger. Returns
+   * the price that was passed to `chainAdapter.signOrder`. If no FAK
+   * was signed (book refused upstream), returns `undefined`.
+   */
+  async function signedFakPrice(opts: FloorTriggerOpts): Promise<number | undefined> {
+    const tickSize = opts.tickSize ?? 0.01;
+    const position = makePosition({
+      avgFillPrice: opts.avgFillPrice,
+      tickSize,
+      size: 10,
+      // firstFilledAt deep in the past so fallback timeout can fire.
+      firstFilledAt: new Date(Date.now() - 48 * 60 * 60 * 1_000),
+    });
+
+    let eventStartTime: string | null;
+    let preEventFakBufferMs: number;
+    let fallbackAbsoluteTimeoutMs: number;
+    let escalateMarketRemoved = false;
+
+    switch (opts.trigger) {
+      case "pre_event":
+        eventStartTime = new Date(Date.now() + 60 * 60 * 1_000).toISOString();
+        preEventFakBufferMs = 8 * 60 * 60 * 1_000;
+        fallbackAbsoluteTimeoutMs = 365 * 24 * 60 * 60 * 1_000;
+        break;
+      case "fallback":
+        eventStartTime = null;
+        preEventFakBufferMs = 8 * 60 * 60 * 1_000;
+        fallbackAbsoluteTimeoutMs = 60 * 60 * 1_000;
+        break;
+      case "market_removed":
+        eventStartTime = new Date(Date.now() + 30 * 24 * 60 * 60 * 1_000).toISOString();
+        preEventFakBufferMs = 8 * 60 * 60 * 1_000;
+        fallbackAbsoluteTimeoutMs = 365 * 24 * 60 * 60 * 1_000;
+        escalateMarketRemoved = true;
+        break;
+      case "panic":
+        eventStartTime = new Date(Date.now() + 30 * 24 * 60 * 60 * 1_000).toISOString();
+        preEventFakBufferMs = 8 * 60 * 60 * 1_000;
+        fallbackAbsoluteTimeoutMs = 365 * 24 * 60 * 60 * 1_000;
+        break;
+    }
+
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(position, { eventStartTime });
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: opts.bids ?? [
+        { price: 1.0, size: 1 },
+        { price: 0.01, size: 1000 },
+      ],
+      asks: [{ price: 1.5, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn(async () => ({
+      orderId: "fak_floor",
+      status: "matched",
+      makingAmount: 1,
+      takingAmount: 0.5,
+      transactionsHashes: ["0xfloor"],
+    }));
+
+    let signedPrice: number | undefined;
+    const signOrder = vi.fn(async (req: { price: number }) => {
+      signedPrice = req.price;
+      return signedOrder();
+    });
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: opts.stopLossThreshold,
+      maxDumpSlippage: opts.maxDumpSlippage,
+      preEventFakBufferMs,
+      fallbackAbsoluteTimeoutMs,
+    });
+
+    await engine.start();
+    if (escalateMarketRemoved) {
+      bus.emit("market:removed", { marketId: MARKET_ID, reason: "reward_ended", timestamp: new Date() });
+    }
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+    await engine.stop();
+
+    return signedPrice;
+  }
+
+  // ── A. Floor formula correctness ────────────────────────────────
+  const floorCases = [
+    { avgFillPrice: 0.50, stopLossThreshold: 0.00, maxDumpSlippage: 0.00, expected: 0.50 },
+    { avgFillPrice: 0.50, stopLossThreshold: 0.05, maxDumpSlippage: 0.00, expected: 0.48 },
+    { avgFillPrice: 0.50, stopLossThreshold: 0.00, maxDumpSlippage: 0.05, expected: 0.48 },
+    { avgFillPrice: 0.50, stopLossThreshold: 0.05, maxDumpSlippage: 0.10, expected: 0.43 },
+    { avgFillPrice: 0.50, stopLossThreshold: 0.05, maxDumpSlippage: 0.40, expected: 0.28 },
+    { avgFillPrice: 0.74, stopLossThreshold: 0.05, maxDumpSlippage: 0.10, expected: 0.63 }, // Galatasaray
+    { avgFillPrice: 0.20, stopLossThreshold: 0.05, maxDumpSlippage: 0.10, expected: 0.17 },
+    { avgFillPrice: 0.95, stopLossThreshold: 0.05, maxDumpSlippage: 0.05, expected: 0.86 },
+  ] as const;
+
+  for (const c of floorCases) {
+    const slipPct = (c.maxDumpSlippage * 100).toFixed(0);
+    const stopPct = (c.stopLossThreshold * 100).toFixed(0);
+    it(`floor formula: entry $${c.avgFillPrice.toFixed(2)} × (1 − ${stopPct}% − ${slipPct}%) → signed $${c.expected.toFixed(2)}`, async () => {
+      const signed = await signedFakPrice({
+        avgFillPrice: c.avgFillPrice,
+        stopLossThreshold: c.stopLossThreshold,
+        maxDumpSlippage: c.maxDumpSlippage,
+        trigger: "pre_event",
+      });
+      expect(signed).toBeDefined();
+      expect(signed!).toBeCloseTo(c.expected, 5);
+      const rawFloor = c.avgFillPrice * (1 - c.stopLossThreshold - c.maxDumpSlippage);
+      expect(signed!).toBeGreaterThanOrEqual(rawFloor - 1e-9);
+    });
+  }
+
+  // ── B. Boundary behavior at the floor ───────────────────────────
+  it("bestBid exactly at the floor: proceeds, signs at floor", async () => {
+    const signed = await signedFakPrice({
+      avgFillPrice: 0.5,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.05,
+      bids: [{ price: 0.45, size: 1 }, { price: 0.01, size: 1000 }],
+      trigger: "pre_event",
+    });
+    expect(signed).toBeDefined();
+    expect(signed!).toBeCloseTo(0.45, 5);
+  });
+
+  it("bestBid one tick BELOW the floor: refused, no FAK signed", async () => {
+    const signed = await signedFakPrice({
+      avgFillPrice: 0.5,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.05,
+      bids: [{ price: 0.44, size: 1 }, { price: 0.01, size: 1000 }],
+      trigger: "pre_event",
+    });
+    expect(signed).toBeUndefined();
+  });
+
+  it("bestBid one tick ABOVE the floor: proceeds, signs at floor (worstBid below)", async () => {
+    const signed = await signedFakPrice({
+      avgFillPrice: 0.5,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.05,
+      bids: [{ price: 0.46, size: 1 }, { price: 0.01, size: 1000 }],
+      trigger: "pre_event",
+    });
+    expect(signed).toBeDefined();
+    expect(signed!).toBeCloseTo(0.45, 5);
+  });
+
+  it("worstBid above the floor: signs at worstBid (not the floor)", async () => {
+    const signed = await signedFakPrice({
+      avgFillPrice: 0.5,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.10,
+      bids: [{ price: 0.50, size: 1 }, { price: 0.46, size: 1 }],
+      trigger: "pre_event",
+    });
+    expect(signed).toBeDefined();
+    expect(signed!).toBeCloseTo(0.46, 5);
+  });
+
+  // ── C. Same floor across all trigger paths ──────────────────────
+  for (const trigger of ["pre_event", "fallback", "market_removed", "panic"] as const) {
+    it(`trigger=${trigger}: same floor formula produces same signed price`, async () => {
+      const signed = await signedFakPrice({
+        avgFillPrice: 0.5,
+        stopLossThreshold: 0.05,
+        maxDumpSlippage: 0.10,
+        bids: [{ price: 0.45, size: 10 }],
+        trigger,
+      });
+      expect(signed).toBeDefined();
+      expect(signed!).toBeCloseTo(0.45, 5);
+      expect(signed!).toBeGreaterThanOrEqual(0.425 - 1e-9);
+    });
+  }
+
+  // ── D. ceilToTick never lands below the floor ───────────────────
+  it("ceilToTick lifts off-grid floors UP — signed price always ≥ raw floor", async () => {
+    const entries = [0.111, 0.337, 0.501, 0.629, 0.737, 0.853, 0.917];
+    for (const entry of entries) {
+      const stopLossThreshold = 0.05;
+      const maxDumpSlippage = 0.10;
+      const rawFloor = entry * (1 - stopLossThreshold - maxDumpSlippage);
+      const signed = await signedFakPrice({
+        avgFillPrice: entry,
+        stopLossThreshold,
+        maxDumpSlippage,
+        trigger: "pre_event",
+      });
+      expect(signed, `entry=${entry.toString()}`).toBeDefined();
+      expect(signed!).toBeGreaterThanOrEqual(rawFloor - 1e-9);
+      expect(signed!).toBeLessThanOrEqual(rawFloor + 0.01 + 1e-9);
+    }
+  });
+
+  // ── E. Zero-tolerance config ────────────────────────────────────
+  it("zero stopLoss + zero slippage: refuses any FAK below entry price", async () => {
+    const signed = await signedFakPrice({
+      avgFillPrice: 0.5,
+      stopLossThreshold: 0,
+      maxDumpSlippage: 0,
+      bids: [{ price: 0.49, size: 100 }],
+      trigger: "pre_event",
+    });
+    expect(signed).toBeUndefined();
+  });
+
+  it("zero stopLoss + zero slippage: proceeds when bestBid = entry", async () => {
+    const signed = await signedFakPrice({
+      avgFillPrice: 0.5,
+      stopLossThreshold: 0,
+      maxDumpSlippage: 0,
+      bids: [{ price: 0.5, size: 100 }],
+      trigger: "pre_event",
+    });
+    expect(signed).toBeDefined();
+    expect(signed!).toBeCloseTo(0.5, 5);
+  });
+
+  // ── F. Tighter tick grid (0.001) ────────────────────────────────
+  it("0.001 tick grid: floor lands on a 0.001 tick boundary", async () => {
+    const signed = await signedFakPrice({
+      avgFillPrice: 0.5,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.10,
+      tickSize: 0.001,
+      trigger: "pre_event",
+    });
+    expect(signed).toBeDefined();
+    expect(signed!).toBeCloseTo(0.425, 5);
+  });
+});

@@ -10,7 +10,7 @@ import type { OrderId } from "../domain/order";
 import type { OpenPosition } from "../domain/position";
 import type { Engine } from "./index";
 import { selectDumpPrice, ceilToTick, floorDumpSize, type OrderbookLevel } from "../pure/dump";
-import { computePassivePrice, computePanicTrigger, walkBidsForSize } from "../pure/unwind-price";
+import { computePassivePrice, computePanicTrigger } from "../pure/unwind-price";
 import { marketLink } from "../pure/telegram-format";
 
 /**
@@ -168,6 +168,20 @@ export function createUnwindEngine({
    */
   const orderbookFetchFailureCount = new Map<TokenId, number>();
   const orderbookFetchAlertSent = new Set<TokenId>();
+
+  /**
+   * Phase-2 was reached but `selectDumpPrice` refused because the
+   * book's bestBid is below the safety floor. The position is held
+   * through the next tick — possibly through the event resolution if
+   * the book never recovers. Without a telegram the operator has no
+   * signal to intervene manually (e.g., relax slippage, sell via UI).
+   *
+   * Throttled: silent on the first few refusals, one compact alert
+   * after `ALERT_AFTER_FAILURES` consecutive ticks, reset when the FAK
+   * eventually proceeds or the position drains.
+   */
+  const fakHeldByFloorCount = new Map<TokenId, number>();
+  const fakHeldByFloorAlertSent = new Set<TokenId>();
 
   /**
    * Phase-2 (FAK) per-tokenId throttle state.
@@ -421,9 +435,12 @@ export function createUnwindEngine({
     fakAwaitingConfirmation.delete(tokenId);
 
     // If the position is fully drained (reducer dropped the openPositions
-    // entry below dust) any cached passive-ASK entry for this token is
-    // stale — the resting order on the CLOB book was fully consumed. Drop
-    // it so the next position opening on this tokenId starts clean.
+    // entry below dust) any cached per-tokenId state is stale and would
+    // bleed into the next position that opens on the same tokenId. Most
+    // visibly, leftover `phase2Streak.failedAlerted` / `triggerAlerted`
+    // would silence the next FAK lifecycle telegrams; leftover
+    // `nextAttemptAt` would block the next FAK behind the old backoff.
+    // Clear everything keyed by this tokenId.
     const stillOpenAfterDump = store.getState().openPositions[tokenId] !== undefined;
     if (!stillOpenAfterDump) {
       const stale = passiveAsks.get(tokenId);
@@ -431,6 +448,14 @@ export function createUnwindEngine({
         passiveAsks.delete(tokenId);
         orderIdToToken.delete(stale.orderId);
       }
+      phase1FailureCount.delete(tokenId);
+      phase1AlertSent.delete(tokenId);
+      orderbookFetchFailureCount.delete(tokenId);
+      orderbookFetchAlertSent.delete(tokenId);
+      fakHeldByFloorCount.delete(tokenId);
+      fakHeldByFloorAlertSent.delete(tokenId);
+      phase2Streak.delete(tokenId);
+      escalated.delete(tokenId);
     }
 
     const ledger = positionLedger.get(tokenId);
@@ -869,21 +894,26 @@ export function createUnwindEngine({
       }
 
       // ── Price selection ──────────────────────────────────────────
-      // The floor depends on why we got here:
-      //   • Stop-loss-triggered (panic only): fillPrice × (1 − stopLoss −
-      //     maxDumpSlippage). Below that, selectDumpPrice refuses and we
-      //     wait for the book to recover (next tick re-evaluates).
-      //   • Forced paths (timedOut / escalatedByEvent): floor = 0. We must
-      //     exit regardless of book quality — the market event is too close
-      //     or the market is gone. Accept any bid.
+      // INVARIANT: the realized average sell price must NEVER drop below
+      //   `avgFillPrice × (1 − stopLossThreshold − maxDumpSlippage)`
+      // regardless of why Phase 2 fired. The same hard floor applies to
+      // all three escalation paths:
       //
-      // When both trigger types fire simultaneously (panic + timedOut), the
-      // forced path wins — timedOut dominates because the event clock is an
-      // external deadline we can't negotiate with.
-      const isForced = triggers.timedOut || triggers.escalatedByEvent;
-      const floor = isForced
-        ? 0
-        : avgFillPrice * (1 - stopLossThreshold - maxDumpSlippage);
+      //   • Stop-loss reached (`computePanicTrigger` says walkedAvg
+      //     dropped below `entry × (1 − stopLossThreshold)`).
+      //   • Pre-event timer (`timedOut` because eventStart is within
+      //     `preEventFakBufferMs`).
+      //   • Market removed (`escalatedByEvent`).
+      //
+      // The FAK is signed at this floor. Bids below it never match — the
+      // exchange enforces "no fills below the limit price." If the
+      // bestBid itself is below the floor, `selectDumpPrice` returns
+      // `proceed:false` and we skip the tick: better to hold the
+      // position through the event resolution than to crystallize a
+      // loss bigger than the operator's tolerance. The catastrophic
+      // `SELL N tokens @ $0.01` Galatasaray-style sweep is structurally
+      // impossible because the floor never drops to 0.
+      const floor = avgFillPrice * (1 - stopLossThreshold - maxDumpSlippage);
       const decision = selectDumpPrice(bids, floor);
       if (!decision.proceed) {
         log.info(
@@ -901,62 +931,53 @@ export function createUnwindEngine({
             ? "Unwind Phase 2: skipping this tick — bid book empty"
             : "Unwind Phase 2: skipping this tick — bestBid below slippage floor",
         );
+        // Track the streak only for `slippage_exceeded` (the
+        // book-too-low case), not `empty_book` — an empty book on a
+        // small market is normal and not actionable. After three
+        // consecutive ticks below the floor, fire ONE compact telegram
+        // so the operator knows the position is being held.
+        if (decision.reason === "slippage_exceeded") {
+          const count = (fakHeldByFloorCount.get(tokenId) ?? 0) + 1;
+          fakHeldByFloorCount.set(tokenId, count);
+          if (count >= ALERT_AFTER_FAILURES && !fakHeldByFloorAlertSent.has(tokenId)) {
+            fakHeldByFloorAlertSent.add(tokenId);
+            const mc = store.getState().marketConfigs[marketId];
+            const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
+            const title = marketLink(mc?.title ?? marketId, mc?.eventSlug);
+            const bestBid = decision.bestPrice ?? 0;
+            const reasonLabel: string = triggers.escalatedByEvent
+              ? "market_removed"
+              : triggers.panic
+                ? "stop_loss"
+                : triggers.timeoutReason !== "none"
+                  ? triggers.timeoutReason
+                  : "phase_2";
+            void notifier.notify(
+              `⏸️ <b>FAK held</b> — book below safety floor (${reasonLabel})\n` +
+                `${title}\n` +
+                `${size.toFixed(2)} ${sideLabel} · entry $${avgFillPrice.toFixed(2)} · ` +
+                `bestBid $${bestBid.toFixed(2)} &lt; floor $${floor.toFixed(2)}\n` +
+                `Position will hold until book recovers or you intervene.`,
+            );
+          }
+        }
         return;
       }
+      // selectDumpPrice proceeded — reset the held-by-floor streak so
+      // the next time the book dips below the floor we get a fresh
+      // alert window.
+      fakHeldByFloorCount.delete(tokenId);
+      fakHeldByFloorAlertSent.delete(tokenId);
 
       const dumpPrice = ceilToTick(decision.dumpPrice, tickSize);
 
-      // ── Pre-execution safety gate ───────────────────────────────────
-      // `selectDumpPrice` only looks at bestBid + worstBid. On forced
-      // paths (`floor = 0`) and on shallow books, that's not enough — a
-      // FAK at limit `worstBid` can sweep through all the bids in
-      // between, including stubs at 1¢, and clear at a catastrophic
-      // weighted-average price (the Galatasaray-style 98%-loss bug).
-      //
-      // Walk the book top-down for `dumpSize`, ignoring bids below our
-      // FAK limit (they won't match anyway), and refuse to send the
-      // order if the simulated VW-avg execution falls below
-      // `avgFillPrice × (1 − stopLossThreshold − maxDumpSlippage)`. The
-      // check runs on every path (panic, pre-event, fallback,
-      // market-removed): we'd rather hold an unsold position than dump
-      // it at 10¢ when entry was 50¢.
-      //
-      // Each rejection counts as a Phase-2 streak failure so the
-      // existing throttle eventually fires the `🚨 FAK failed` operator
-      // alert if the book stays unfillable for 10 ticks.
-      const matchableBids = bids.filter((b) => b.price >= dumpPrice);
-      const sim = walkBidsForSize(matchableBids, dumpSize);
-      const safetyFloor = avgFillPrice * (1 - stopLossThreshold - maxDumpSlippage);
-      if (sim.matchedSize > 0 && sim.avgPrice < safetyFloor) {
-        log.warn(
-          {
-            tokenId,
-            marketId,
-            dumpPrice,
-            dumpSize,
-            simulatedAvg: sim.avgPrice,
-            simulatedMatched: sim.matchedSize,
-            simulatedAllFilled: sim.allFilled,
-            simulatedWorstPrice: sim.worstPrice,
-            avgFillPrice,
-            safetyFloor,
-            stopLossThreshold,
-            maxDumpSlippage,
-            triggers,
-          },
-          "Unwind Phase 2: REFUSING FAK — simulated VW-avg below stop-loss + slippage floor",
-        );
-        recordFakFailureAndMaybeAlert(
-          tokenId,
-          marketId,
-          "execution-price guard",
-          dumpSize,
-          `walked avg $${sim.avgPrice.toFixed(4)} < floor $${safetyFloor.toFixed(4)} ` +
-            `(entry $${avgFillPrice.toFixed(4)}, stopLoss ${(stopLossThreshold * 100).toFixed(2)}%, ` +
-            `slippage ${(maxDumpSlippage * 100).toFixed(2)}%)`,
-        );
-        return;
-      }
+      // The FAK limit (`dumpPrice`) is bounded below by `floor`. The
+      // exchange refuses to fill a SELL below its limit, so the realized
+      // average on this FAK is *guaranteed* ≥ floor by the order-book
+      // semantics — no further client-side simulation guard needed. The
+      // earlier "execution-price guard" that walked the book client-side
+      // for a VW-avg check became redundant once forced paths stopped
+      // using `floor = 0`; it has been removed.
 
       log.info(
         {
@@ -970,9 +991,6 @@ export function createUnwindEngine({
           floor,
           floorClamped: decision.floorClamped,
           avgFillPrice,
-          simulatedAvg: sim.avgPrice,
-          simulatedAllFilled: sim.allFilled,
-          safetyFloor,
           triggers,
         },
         "Unwind Phase 2: signing FAK SELL",
@@ -1206,6 +1224,8 @@ export function createUnwindEngine({
       phase1StartNotified.clear();
       orderbookFetchFailureCount.clear();
       orderbookFetchAlertSent.clear();
+      fakHeldByFloorCount.clear();
+      fakHeldByFloorAlertSent.clear();
       phase2Streak.clear();
       positionLedger.clear();
       log.info({}, "Unwind engine stopped");

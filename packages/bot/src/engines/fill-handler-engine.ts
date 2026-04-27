@@ -2,6 +2,7 @@ import type EventEmitter from "eventemitter3";
 import type { BotEvents, OrderPlacedEvent } from "../domain/events";
 import type { StateStore } from "../core/state";
 import type { WsClobUserAdapter, WsClobUserAuth, UserMessage } from "../adapters/ws-clob";
+import type { HttpClobAdapter } from "../adapters/http-clob";
 import type { NotifierAdapter } from "../adapters/notifier";
 import type { LogAdapter } from "../domain/log";
 import type { Engine } from "./index";
@@ -28,10 +29,20 @@ type TradeMessage = Extract<UserMessage, { event_type: "trade" }>;
  * as `ourUuid`. Subsequent external orders from the same wallet (manual
  * UI sells, etc.) are then identifiable by matching `msg.owner === ourUuid`.
  *
- * `placedOrders` here only carries `{side, tokenId}` — the maker_orders
- * entries don't include a `side` field, and the outcome-based inference
- * works for binary markets but not for negRisk complementary matches.
- * Recording our placed-side at placement time is the deterministic source.
+ * `placedOrders` here carries `{side, tokenId, marketId}` — the
+ * maker_orders entries don't include a `side` field, and on negRisk
+ * complementary matches `msg.market` and `msg.asset_id` are the
+ * *taker's* market/token, not ours. Recording our placed
+ * side+tokenId+marketId at placement time is the only deterministic
+ * source for those three fields when we are the maker.
+ *
+ * Restart rehydration: `placedOrders` is in-memory and empty after a
+ * bot restart. Without re-seeding it, fills on resting orders that
+ * survived the restart would fall through to case 3 (external taker)
+ * and record from `msg.side` — which on the two-sided LP is exactly
+ * the bug this whole rewrite addresses. We pull `getOpenOrders()` once
+ * at boot before the WS connects so the map is hot for any pre-restart
+ * orders that fill afterwards.
  *
  * Identification cases (in order):
  *
@@ -66,6 +77,11 @@ export type FillHandlerEngineDeps = {
   store: StateStore;
   wsAdapter: WsClobUserAdapter;
   auth: WsClobUserAuth;
+  /**
+   * Used at startup to rehydrate `placedOrders` from the exchange's
+   * open-order book. See module docstring for why this matters.
+   */
+  clobAdapter: HttpClobAdapter;
   notifier: NotifierAdapter;
   log: LogAdapter;
 };
@@ -75,19 +91,22 @@ export function createFillHandlerEngine({
   store,
   wsAdapter,
   auth,
+  clobAdapter,
   notifier,
   log,
 }: FillHandlerEngineDeps): Engine {
   /**
-   * orderId → {side, tokenId} for every order this bot has placed.
-   * Populated on `order:placed`. Used solely to attach our recorded side
-   * to a maker fill (the WS event doesn't carry a `side` field on each
-   * `maker_orders[i]` entry) and to recognise our taker orders.
+   * orderId → {side, tokenId, marketId} for every order this bot has
+   * placed. Populated on `order:placed` and via `getOpenOrders()` at
+   * boot. Used to attach our recorded side+token+market to a maker
+   * fill (the WS event doesn't carry a `side` on each `maker_orders[i]`
+   * entry, and on negRisk `msg.market`/`msg.asset_id` are the taker's,
+   * not ours) and to recognise our taker orders.
    *
    * Never pruned on cancel — fills can race in after the cancel WS event.
    * Cleared on `stop()`.
    */
-  type PlacedOrder = { side: Side; tokenId: TokenId };
+  type PlacedOrder = { side: Side; tokenId: TokenId; marketId: MarketId };
   const placedOrders = new Map<string, PlacedOrder>();
 
   /** Trade IDs already processed — protects against duplicate WS deliveries. */
@@ -101,7 +120,29 @@ export function createFillHandlerEngine({
   let ourUuid: string | undefined;
 
   function onOrderPlaced(event: OrderPlacedEvent): void {
-    placedOrders.set(event.orderId, { side: event.side, tokenId: event.tokenId });
+    placedOrders.set(event.orderId, {
+      side: event.side,
+      tokenId: event.tokenId,
+      marketId: event.marketId,
+    });
+  }
+
+  /**
+   * Resolve the marketId for a tokenId by scanning loaded marketConfigs.
+   * Used by case 4 (external maker), where we have a maker_orders entry
+   * owned by us but no `placedOrders` record (stale order from prior
+   * session), so we have to recover the marketId from the asset_id. On
+   * negRisk we cannot trust `msg.market` because it's the taker's
+   * market, not ours.
+   */
+  function findMarketByTokenId(token: TokenId): MarketId | undefined {
+    const configs = store.getState().marketConfigs;
+    for (const [marketId, cfg] of Object.entries(configs)) {
+      if (cfg.yesTokenId === token || cfg.noTokenId === token) {
+        return marketId as MarketId;
+      }
+    }
+    return undefined;
   }
 
   function vwAvg(entries: ReadonlyArray<{ price: number; matched_amount: number }>): {
@@ -146,12 +187,9 @@ export function createFillHandlerEngine({
         tradeOwner: msg.trade_owner,
         takerOrderId: msg.taker_order_id,
         makerOrderCount: msg.maker_orders?.length ?? 0,
-        rawJson: msg, // structured-log dump for offline diffing
       },
       "Fill handler: trade event received",
     );
-
-    notifyRawTradeEvent(msg);
 
     // MINED is the status we act on. Polygon's MINED is post-settlement in
     // practice, so the BUY-then-FAK race the old code worried about doesn't
@@ -165,6 +203,11 @@ export function createFillHandlerEngine({
     }
     processedTradeIds.add(msg.id);
 
+    // Forward the raw payload AFTER MINED+dedup so the operator sees one
+    // telegram per trade (not three across MATCHED → MINED → CONFIRMED,
+    // and not duplicates from WS replay).
+    notifyRawTradeEvent(msg);
+
     // ── Identification ─────────────────────────────────────────────
     // Case 1: bot's resting order was hit (we are a maker).
     const ourMakers = (msg.maker_orders ?? []).filter((m) =>
@@ -175,6 +218,14 @@ export function createFillHandlerEngine({
 
     let side: Side;
     let tokenId: TokenId;
+    /**
+     * Resolved per-case. Critical on negRisk: `msg.market` is the
+     * *taker's* marketId on complementary matches. When we identify
+     * ourselves via placedOrders we MUST use the marketId we recorded
+     * at place-time. Only the external-taker case (where we ARE the
+     * taker) trusts `msg.market`.
+     */
+    let marketId: MarketId;
     let size: number;
     let price: number;
     let orderId: string;
@@ -184,6 +235,7 @@ export function createFillHandlerEngine({
       const placed = placedOrders.get(ourMakers[0]!.order_id)!;
       side = placed.side;
       tokenId = placed.tokenId;
+      marketId = placed.marketId;
       const agg = vwAvg(ourMakers);
       size = agg.size;
       price = agg.price;
@@ -195,6 +247,7 @@ export function createFillHandlerEngine({
       const placed = placedOrders.get(msg.taker_order_id)!;
       side = placed.side;
       tokenId = placed.tokenId;
+      marketId = placed.marketId;
       // For takers, sum across ALL maker_orders — those are the levels
       // we hit. The vw-avg gives the true clearing price (the old code's
       // dump-detection accuracy depended on this exact computation).
@@ -208,9 +261,11 @@ export function createFillHandlerEngine({
     } else if (ourUuid !== undefined && msg.owner === ourUuid) {
       // Case 3 — we are the taker on an order we didn't place ourselves.
       // The Polymarket UI uses the same wallet/api-key, so a manual sell
-      // there shows up here.
+      // there shows up here. Trust msg.market because we ARE the taker;
+      // its perspective IS ours.
       side = msg.side;
       tokenId = msg.asset_id as TokenId;
+      marketId = msg.market as MarketId;
       const allMakers = msg.maker_orders ?? [];
       const agg = vwAvg(allMakers);
       size = agg.size > 0 ? agg.size : msg.size;
@@ -222,7 +277,10 @@ export function createFillHandlerEngine({
       (msg.maker_orders ?? []).some((m) => m.owner === ourUuid)
     ) {
       // Case 4 — external maker fill (rare; e.g. a resting order from a
-      // prior bot session whose orderId we no longer track in placedOrders).
+      // prior bot session whose orderId we no longer track in placedOrders
+      // because rehydration missed it). On negRisk msg.market is the
+      // taker's; we recover OUR market by looking up our maker entry's
+      // asset_id in the loaded marketConfigs.
       const ourEntries = (msg.maker_orders ?? []).filter((m) => m.owner === ourUuid);
       const sample = ourEntries[0]!;
       // Outcome rule: same outcome → invert msg.side; different outcome
@@ -234,6 +292,10 @@ export function createFillHandlerEngine({
             : "BUY"
           : msg.side;
       tokenId = sample.asset_id as TokenId;
+      // Best-effort marketId resolution. If we can't find the marketId
+      // for this tokenId in our loaded marketConfigs, fall back to
+      // msg.market (which may be the taker's market on negRisk).
+      marketId = findMarketByTokenId(tokenId) ?? (msg.market as MarketId);
       const agg = vwAvg(ourEntries);
       size = agg.size;
       price = agg.price;
@@ -270,7 +332,8 @@ export function createFillHandlerEngine({
         tokenId,
         size,
         price: price.toFixed(4),
-        marketId: msg.market,
+        marketId,
+        msgMarket: msg.market,
         txHash,
       },
       "Fill handler: trade attributed to bot — emitting domain events",
@@ -279,7 +342,7 @@ export function createFillHandlerEngine({
     // ── Always record the fill ─────────────────────────────────────
     bus.emit("order:filled", {
       orderId: orderId as OrderId,
-      marketId: msg.market as MarketId,
+      marketId,
       tokenId,
       side,
       price,
@@ -289,13 +352,16 @@ export function createFillHandlerEngine({
     });
 
     // ── Look up market metadata for position events ─────────────────
+    // Use the resolved `marketId` (from placedOrders or findMarketByTokenId),
+    // NOT `msg.market`. On negRisk complementary fills they diverge.
     const state = store.getState();
-    const marketConfig = state.marketConfigs[msg.market];
+    const marketConfig = state.marketConfigs[marketId];
     if (marketConfig === undefined) {
       log.warn(
         {
           tradeId: msg.id,
-          marketId: msg.market,
+          marketId,
+          msgMarket: msg.market,
           side,
           knownConfigs: Object.keys(state.marketConfigs).length,
         },
@@ -308,23 +374,23 @@ export function createFillHandlerEngine({
       // Opens or grows a position. The first BUY on a market trips it from
       // ACTIVE/ELIGIBLE to FILL_TRIPPED so the LP engine stops quoting
       // and the unwind engine takes over.
-      const market = state.markets[msg.market];
+      const market = state.markets[marketId];
       const currentPhase = market?.phase ?? "ELIGIBLE";
       if (currentPhase !== "FILL_TRIPPED") {
         bus.emit("market:phase-changed", {
-          marketId: msg.market as MarketId,
+          marketId,
           oldPhase: currentPhase,
           newPhase: "FILL_TRIPPED",
           reason: "fill_tripped",
           timestamp: ts,
         });
         bus.emit("market:fill-tripped", {
-          marketId: msg.market as MarketId,
+          marketId,
           timestamp: ts,
         });
       }
       bus.emit("position:opened", {
-        marketId: msg.market as MarketId,
+        marketId,
         tokenId,
         negRisk: marketConfig.negRisk,
         makerFeeRate: marketConfig.makerFeeRate,
@@ -354,7 +420,7 @@ export function createFillHandlerEngine({
       timestamp: ts,
     });
     bus.emit("lp:dump-completed", {
-      marketId: msg.market as MarketId,
+      marketId,
       tokenId,
       dumpPrice: price,
       size,
@@ -367,6 +433,37 @@ export function createFillHandlerEngine({
   return {
     async start(): Promise<void> {
       bus.on("order:placed", onOrderPlaced);
+
+      // Restart rehydration: any orders the bot placed before a previous
+      // shutdown that are still live on the exchange are unknown to our
+      // empty in-memory `placedOrders`. A fill on one of them after we
+      // come back online would route to case 3/4 (external) and either
+      // record from msg.side (case 3 — wrong on negRisk) or guess via
+      // outcome rule (case 4). Pull the open-order book once at boot
+      // and seed the map authoritatively. Failures are logged and
+      // tolerated — better to be online for newly-placed orders than
+      // to refuse to start on a transient HTTP blip.
+      try {
+        const openOrders = await clobAdapter.getOpenOrders();
+        for (const o of openOrders) {
+          placedOrders.set(o.id, {
+            side: o.side,
+            tokenId: o.tokenId,
+            marketId: o.market,
+          });
+        }
+        log.info(
+          { rehydrated: openOrders.length, placedOrdersSize: placedOrders.size },
+          "Fill handler: rehydrated placedOrders from exchange",
+        );
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        log.warn(
+          { err: errMsg },
+          "Fill handler: failed to rehydrate placedOrders from exchange — restart-window fill attribution may fall through to case 3/4 until affected orders cancel or fully fill",
+        );
+      }
+
       await wsAdapter.connect(auth, (message) => {
         if (message.event_type === "trade") {
           handleTrade(message);
