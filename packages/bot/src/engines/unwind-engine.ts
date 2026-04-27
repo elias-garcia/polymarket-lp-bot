@@ -548,13 +548,22 @@ export function createUnwindEngine({
 
     // Grid-align size to the CLOB maker-accuracy rules (see floorDumpSize).
     const dumpSize = floorDumpSize(size, tickSize);
-    if (dumpSize < minOrderSize) {
+    if (dumpSize <= 0) {
       log.info(
-        { tokenId, marketId, size, dumpSize, minOrderSize, tickSize },
-        "Unwind: floored dump size below minOrderSize — skipping",
+        { tokenId, marketId, size, dumpSize, tickSize },
+        "Unwind: floored dump size is zero — nothing to sell",
       );
       return;
     }
+    // `minimum_order_size` on Polymarket constrains MAKER orders only —
+    // taker (FAK) orders are not subject to it. So Phase 1 (passive ASK,
+    // a maker) cannot proceed when the position is below the minimum,
+    // but Phase 2 (FAK, a taker) can. Below-minimum positions therefore
+    // skip Phase 1 entirely and route straight to Phase 2 — the safety
+    // floor still applies, so we still refuse to dump at catastrophic
+    // prices, we just stop holding sub-minimum dust forever waiting for
+    // a Phase-1 path that's structurally unreachable.
+    const subMinimumForceFak = dumpSize < minOrderSize;
 
     // ── Fetch live orderbook ────────────────────────────────────────
     let bids: ReadonlyArray<OrderbookLevel>;
@@ -647,10 +656,16 @@ export function createUnwindEngine({
     }
     const escalatedByEvent = escalated.has(tokenId);
 
-    if (panic || timedOut || escalatedByEvent) {
+    if (panic || timedOut || escalatedByEvent || subMinimumForceFak) {
       // Drop the escalation flag now that we're acting on it — if the FAK
       // partially fills, the next tick re-checks triggers from scratch.
       escalated.delete(tokenId);
+      if (subMinimumForceFak) {
+        log.info(
+          { tokenId, marketId, dumpSize, minOrderSize },
+          "Unwind: position below maker-order minimum — forcing Phase 2 FAK",
+        );
+      }
       await runPhase2Fak(position, bids, dumpSize, {
         panic, timedOut, escalatedByEvent,
         timeoutReason,

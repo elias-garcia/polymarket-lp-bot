@@ -63,11 +63,21 @@ export type Reducer<E extends keyof BotEvents> = (
 /**
  * order:filled reducer (LP version).
  *
- * Removes the filled order from activeOrders and updates fill metrics.
- * The LP bot is BUY-only: a fill means either a resting BUY matched
- * (acquired YES inventory) or — rare — a cross-spread taker match on
- * negRisk. Either way the market is immediately fill-tripped and dumped
- * via FAK, so state doesn't track token balances.
+ * Decrements `activeOrders[orderId].size` by `filledSize` and updates
+ * fill metrics. Only removes the entry when the residual drops to/below
+ * dust — partial fills leave the order tracked at its reduced size so
+ * downstream consumers (cancel-on-FILL_TRIPPED, periodic repost,
+ * dashboard) see an accurate picture of what's actually live on the
+ * exchange.
+ *
+ * Bug context: an earlier version called `removeOrder` unconditionally
+ * on every fill, on the (wrong) assumption that every fill was a full
+ * match and the market would trip immediately. Partial fills broke
+ * this — the residual stayed live on the exchange but local state
+ * forgot about it, so `cancelAllLpForMarket` on FILL_TRIPPED found
+ * `activeOrders[..]` empty and silently no-op'd. The reducer is the
+ * single source of truth here; if it lies, every downstream safety
+ * check that reads from it is defeated.
  */
 export const reduceOrderFilled: Reducer<"order:filled"> = (state, payload, _config) => {
   const market = getMarket(state, payload.marketId);
@@ -95,9 +105,31 @@ export const reduceOrderFilled: Reducer<"order:filled"> = (state, payload, _conf
     totalFilledSize: market.fillMetrics.totalFilledSize + payload.filledSize,
   };
 
+  // Partial-fill aware: subtract filledSize from the existing order's
+  // remaining size. If the residual is below dust the order is fully
+  // consumed — drop it. Otherwise keep it tracked at the reduced size.
+  // The 1e-9 epsilon absorbs IEEE-754 noise that accumulates when an
+  // order is matched in many small partial fills.
+  const existing = market.activeOrders[payload.orderId];
+  const newActiveOrders =
+    existing === undefined
+      ? // Order isn't in our local map — happens for external-taker
+        // fills (case 3 in fill-handler) where we never placed an order
+        // ourselves. Nothing to update here; activeOrders unchanged.
+        market.activeOrders
+      : existing.size - payload.filledSize > 1e-9
+        ? {
+            ...market.activeOrders,
+            [payload.orderId]: {
+              ...existing,
+              size: existing.size - payload.filledSize,
+            },
+          }
+        : removeOrder(market.activeOrders, payload.orderId);
+
   const updatedMarket: MarketState = {
     ...market,
-    activeOrders: removeOrder(market.activeOrders, payload.orderId),
+    activeOrders: newActiveOrders,
     fillMetrics: updatedFillMetrics,
   };
 
