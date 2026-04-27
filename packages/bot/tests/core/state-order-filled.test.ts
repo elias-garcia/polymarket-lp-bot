@@ -303,3 +303,119 @@ describe("reducePositionDumped — grid-aware drop", () => {
     expect(store.getState().openPositions[POS_TOKEN]?.size).toBe(100);
   });
 });
+
+// ─── reduceMarketPhaseChanged — FILL_TRIPPED is terminal ─────────────────
+//
+// Once a market has been filled, it never transitions out for the lifetime
+// of the bot. This is enforced in three places:
+//   1. The in-memory reducer (this test suite).
+//   2. The DB writers — `updateMarketConfigStatus` + `upsertMarketConfig`
+//      (covered separately when those tests are wired).
+//   3. The reconciler at boot keeps FILL_TRIPPED rows across restarts
+//      (already covered by the existing rehydration tests).
+//
+// The fill-handler emits market:phase-changed on first fill; afterwards
+// any other engine that emits one (event-schedule-engine recalc, scanner
+// removal, etc.) MUST be ignored if the market is already tripped.
+
+describe("reduceMarketPhaseChanged — FILL_TRIPPED is terminal", () => {
+  const M = "0xterminal" as MarketId;
+
+  function setupMarket(initialPhase: "ELIGIBLE" | "ACTIVE" | "FILL_TRIPPED" | "DISABLED") {
+    const bus = new EventEmitter<BotEvents>();
+    const initial = {
+      markets: {},
+      marketConfigs: {},
+      openPositions: {},
+    } as unknown as Parameters<typeof createStateStore>[2];
+    const store = createStateStore(bus, CONFIG, initial);
+    // Seed the market with the desired starting phase. Use ELIGIBLE → X
+    // chains for setup since a brand-new market starts at ELIGIBLE.
+    if (initialPhase !== "ELIGIBLE") {
+      bus.emit("market:phase-changed", {
+        marketId: M,
+        oldPhase: "ELIGIBLE",
+        newPhase: initialPhase,
+        reason: initialPhase === "FILL_TRIPPED" ? "fill_tripped" : "test_setup",
+        timestamp: new Date(),
+      });
+    } else {
+      // Touch the market so it exists in state.markets.
+      bus.emit("market:phase-changed", {
+        marketId: M,
+        oldPhase: "ELIGIBLE",
+        newPhase: "ELIGIBLE",
+        reason: "test_setup",
+        timestamp: new Date(),
+      });
+    }
+    return { bus, store };
+  }
+
+  function transitionTo(bus: EventEmitter<BotEvents>, newPhase: "ELIGIBLE" | "ACTIVE" | "FILL_TRIPPED" | "DISABLED"): void {
+    bus.emit("market:phase-changed", {
+      marketId: M,
+      oldPhase: "FILL_TRIPPED",
+      newPhase,
+      reason: "test",
+      timestamp: new Date(),
+    });
+  }
+
+  it("non-FILL_TRIPPED transitions still work normally", () => {
+    const { bus, store } = setupMarket("ELIGIBLE");
+    bus.emit("market:phase-changed", {
+      marketId: M, oldPhase: "ELIGIBLE", newPhase: "ACTIVE",
+      reason: "midpoint_received", timestamp: new Date(),
+    });
+    expect(store.getState().markets[M]!.phase).toBe("ACTIVE");
+
+    bus.emit("market:phase-changed", {
+      marketId: M, oldPhase: "ACTIVE", newPhase: "DISABLED",
+      reason: "below_threshold", timestamp: new Date(),
+    });
+    expect(store.getState().markets[M]!.phase).toBe("DISABLED");
+  });
+
+  it("ACTIVE → FILL_TRIPPED transition is allowed (the fill-handler path)", () => {
+    const { bus, store } = setupMarket("ACTIVE");
+    bus.emit("market:phase-changed", {
+      marketId: M, oldPhase: "ACTIVE", newPhase: "FILL_TRIPPED",
+      reason: "fill_tripped", timestamp: new Date(),
+    });
+    expect(store.getState().markets[M]!.phase).toBe("FILL_TRIPPED");
+  });
+
+  it("FILL_TRIPPED → ELIGIBLE: REFUSED — phase stays FILL_TRIPPED", () => {
+    const { bus, store } = setupMarket("FILL_TRIPPED");
+    transitionTo(bus, "ELIGIBLE");
+    expect(store.getState().markets[M]!.phase).toBe("FILL_TRIPPED");
+  });
+
+  it("FILL_TRIPPED → ACTIVE: REFUSED", () => {
+    const { bus, store } = setupMarket("FILL_TRIPPED");
+    transitionTo(bus, "ACTIVE");
+    expect(store.getState().markets[M]!.phase).toBe("FILL_TRIPPED");
+  });
+
+  it("FILL_TRIPPED → DISABLED: REFUSED — locked-out markets stay tracked, not disabled", () => {
+    const { bus, store } = setupMarket("FILL_TRIPPED");
+    transitionTo(bus, "DISABLED");
+    expect(store.getState().markets[M]!.phase).toBe("FILL_TRIPPED");
+  });
+
+  it("FILL_TRIPPED → FILL_TRIPPED: idempotent re-affirmation (rehydration path)", () => {
+    const { bus, store } = setupMarket("FILL_TRIPPED");
+    transitionTo(bus, "FILL_TRIPPED");
+    expect(store.getState().markets[M]!.phase).toBe("FILL_TRIPPED");
+  });
+
+  it("repeated rejected transitions don't accumulate state corruption", () => {
+    const { bus, store } = setupMarket("FILL_TRIPPED");
+    // Spam every non-tripped transition. None should land.
+    for (const phase of ["ELIGIBLE", "ACTIVE", "DISABLED"] as const) {
+      for (let i = 0; i < 5; i++) transitionTo(bus, phase);
+    }
+    expect(store.getState().markets[M]!.phase).toBe("FILL_TRIPPED");
+  });
+});

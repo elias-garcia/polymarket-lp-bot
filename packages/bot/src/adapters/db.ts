@@ -381,20 +381,44 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         updatedAt: new Date(),
       };
 
+      // FILL_TRIPPED is terminal across the bot's lifetime, including
+      // restarts. Don't let the scanner clobber a previously-tripped row
+      // back to ELIGIBLE / ACTIVE on its next periodic sweep — that would
+      // re-quote a market the operator has decided to lock out forever.
+      // The WHERE clause on the update path skips rows already tripped.
+      // Inserts (genuine new markets) are unaffected.
       await db
         .insert(schema.marketConfigs)
         .values(values)
         .onConflictDoUpdate({
           target: schema.marketConfigs.marketId,
           set: values,
+          where: ne(schema.marketConfigs.status, "FILL_TRIPPED"),
         });
     },
 
     async updateMarketConfigStatus(marketId: string, status: MarketPhase): Promise<void> {
+      // FILL_TRIPPED is terminal — never overwrite it with anything else.
+      // The reducer enforces this in-memory; this is the database
+      // companion. Promotion INTO FILL_TRIPPED is always allowed; same-
+      // status idempotent re-writes are also fine. Anything that would
+      // transition OUT is dropped.
+      if (status === "FILL_TRIPPED") {
+        await db
+          .update(schema.marketConfigs)
+          .set({ status, updatedAt: new Date() })
+          .where(eq(schema.marketConfigs.marketId, marketId));
+        return;
+      }
       await db
         .update(schema.marketConfigs)
         .set({ status, updatedAt: new Date() })
-        .where(eq(schema.marketConfigs.marketId, marketId));
+        .where(
+          and(
+            eq(schema.marketConfigs.marketId, marketId),
+            ne(schema.marketConfigs.status, "FILL_TRIPPED"),
+          ),
+        );
     },
 
     async disableAllMarkets(): Promise<void> {

@@ -209,13 +209,31 @@ export const reduceOrderCancelled: Reducer<"order:cancelled"> = (state, payload)
 /**
  * market:phase-changed reducer.
  *
- * Updates the market phase (ELIGIBLE → ACTIVE → DISABLED).
+ * Updates the market phase (ELIGIBLE → ACTIVE → DISABLED) — with one
+ * structural exception: **FILL_TRIPPED is a terminal state**. Once a
+ * market has been filled (event emitted by the fill-handler), it stays
+ * locked out for the lifetime of the bot AND across restarts (the DB
+ * persistence is enforced separately by `updateMarketConfigStatus` and
+ * `upsertMarketConfig`). The bot never re-quotes a market that has
+ * been filled — this prevents fill-then-refill churn loops, accepts
+ * dust as cost-of-business, and keeps cross-restart behavior
+ * consistent with operator expectations.
+ *
+ * The only allowed self-transition for FILL_TRIPPED is FILL_TRIPPED →
+ * FILL_TRIPPED (idempotent re-affirmation, e.g., during rehydration).
+ * Any attempt to transition OUT is silently dropped: returning the
+ * unchanged state is safer than throwing because phase events fan out
+ * from many sources (fill-handler, event-schedule, market:removed) and
+ * a thrown reducer would crash the whole bus dispatch.
  */
 export const reduceMarketPhaseChanged: Reducer<"market:phase-changed"> = (
   state,
   payload,
 ) => {
   const market = getMarket(state, payload.marketId);
+  if (market.phase === "FILL_TRIPPED" && payload.newPhase !== "FILL_TRIPPED") {
+    return state;
+  }
   return setMarket(state, payload.marketId, {
     ...market,
     phase: payload.newPhase,
