@@ -8,6 +8,13 @@
       "when": 1777334092885,
       "tag": "0000_fearless_mephistopheles",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1777336095773,
+      "tag": "0005_broad_amazoness",
+      "breakpoints": true
     }
   ]
 }

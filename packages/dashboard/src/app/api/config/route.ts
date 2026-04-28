@@ -124,6 +124,11 @@ export async function POST(request: Request): Promise<Response> {
         // Nullable: null → hardcoded default; 0 → feature disabled; >0 → repost interval.
         periodicRepostIntervalMs: body.periodicRepostIntervalMs != null
           ? Number(body.periodicRepostIntervalMs) : null,
+        // Nullable: null/empty → hardcoded default (8h); 0 → gate disabled;
+        // >0 → force-FAK when within N hours of event start.
+        preEventFakThresholdHours:
+          body.preEventFakThresholdHours != null && body.preEventFakThresholdHours !== ""
+            ? String(body.preEventFakThresholdHours) : null,
       })
       .returning({ id: schema.botConfig.id });
 

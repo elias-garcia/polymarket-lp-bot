@@ -1,0 +1,1 @@
+ALTER TABLE "bot_config" ADD COLUMN "pre_event_fak_threshold_hours" numeric;

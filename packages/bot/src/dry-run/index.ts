@@ -185,9 +185,9 @@ async function main(): Promise<void> {
       intervalMs: config.unwind.intervalMs,
       stopLossThreshold: config.unwind.stopLossThreshold,
       maxDumpSlippage: config.unwind.maxDumpSlippage,
-      // See src/index.ts — derived from the scanner's skip-quoting window.
+      // See src/index.ts — independent of the scanner's skip-quoting window.
       preEventFakBufferMs:
-        config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,
+        config.unwind.preEventFakThresholdHours * 60 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: config.unwind.fallbackAbsoluteTimeoutMs,
     }),
     createSnapshotEngine({ bus, store, db, log: log.child("snapshot") }),
