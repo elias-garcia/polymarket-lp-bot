@@ -19,7 +19,8 @@ CREATE TABLE "bot_config" (
 	"hysteresis_margin_pct" numeric,
 	"tick_interval_ms" integer NOT NULL,
 	"unwind_interval_ms" integer NOT NULL,
-	"passive_unwind_timeout_ms" integer
+	"passive_unwind_timeout_ms" integer,
+	"pre_event_fak_threshold_hours" numeric
 );
 --> statement-breakpoint
 CREATE TABLE "bot_control" (

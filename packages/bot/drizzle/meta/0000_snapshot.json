@@ -1,5 +1,5 @@
 {
-  "id": "138c26f6-7646-499a-90fb-e42ff4d764d9",
+  "id": "a3b73aba-5cff-4895-8cd6-8c2c6e378e37",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -131,6 +131,12 @@
         "passive_unwind_timeout_ms": {
           "name": "passive_unwind_timeout_ms",
           "type": "integer",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "pre_event_fak_threshold_hours": {
+          "name": "pre_event_fak_threshold_hours",
+          "type": "numeric",
           "primaryKey": false,
           "notNull": false
         }
