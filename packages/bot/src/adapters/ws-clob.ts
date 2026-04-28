@@ -166,8 +166,16 @@ const userTradeSchema = z
      * CONFIRMED — achieved finality (terminal success — only status we act on).
      * RETRYING — transaction failed, operator resubmitting.
      * FAILED   — permanently failed (terminal failure).
+     *
+     * Kept permissive (z.string()) rather than z.enum across the v2 migration:
+     * the fill-handler acts only on `status === "MINED"`, so an unknown v2
+     * value simply no-ops while still flowing through the raw-trade-event
+     * telegram + INFO log. A strict enum would drop unknown values at Zod
+     * with only a warn log, making a status-rename in v2 silently kill
+     * fill detection. After Phase 4 live verification this can be tightened
+     * back to a literal union.
      */
-    status: z.enum(["MATCHED", "MINED", "CONFIRMED", "RETRYING", "FAILED"]),
+    status: z.string(),
     timestamp: z.string(),
     transaction_hash: z.string().optional(),
     maker_orders: z.array(makerOrderSchema).optional(),

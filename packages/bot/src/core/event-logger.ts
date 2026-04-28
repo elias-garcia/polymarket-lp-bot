@@ -74,9 +74,6 @@ export function createEventLogger({
     "tick:risk": (e: BotEvents["tick:risk"][0]) => {
       db.insertTickRiskEvent(e).catch(err("tick:risk"));
     },
-    "reward:earnings-fetched": (e: BotEvents["reward:earnings-fetched"][0]) => {
-      db.insertRewardEarningsFetchedEvent(e).catch(err("reward:earnings-fetched"));
-    },
   } as const;
 
   bus.on("midpoint:updated", handlers["midpoint:updated"]);
@@ -93,7 +90,6 @@ export function createEventLogger({
   bus.on("reward:scan-run", handlers["reward:scan-run"]);
   bus.on("tick:spread", handlers["tick:spread"]);
   bus.on("tick:risk", handlers["tick:risk"]);
-  bus.on("reward:earnings-fetched", handlers["reward:earnings-fetched"]);
 
   return {
     destroy(): void {
@@ -111,7 +107,6 @@ export function createEventLogger({
       bus.off("reward:scan-run", handlers["reward:scan-run"]);
       bus.off("tick:spread", handlers["tick:spread"]);
       bus.off("tick:risk", handlers["tick:risk"]);
-      bus.off("reward:earnings-fetched", handlers["reward:earnings-fetched"]);
     },
   };
 }

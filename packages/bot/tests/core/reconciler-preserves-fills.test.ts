@@ -94,7 +94,6 @@ const EVENT_TABLE_METHODS_THAT_MUST_NOT_RUN = [
   "insertScannerRunEvent",
   "insertTickSpreadEvent",
   "insertTickRiskEvent",
-  "insertRewardEarningsFetchedEvent",
 ];
 
 // If any future hook ever introduces a destructive helper on the DB adapter,

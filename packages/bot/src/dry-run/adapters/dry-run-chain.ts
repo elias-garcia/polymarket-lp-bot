@@ -50,19 +50,22 @@ export function createDryRunChainAdapter({
 
    
   async function signOrder(params: SignOrderParams): Promise<SignedOrder> {
+    // v2 — 11 signed fields + wire-only `expiration`. taker / nonce /
+    // feeRateBps are gone entirely. Synthetic for dry-run (never hits
+    // the wire).
     return {
       salt: 0,
       maker: real.address,
       signer: real.address,
-      taker: "0x0000000000000000000000000000000000000000",
       tokenId: params.tokenId,
       makerAmount: "0",
       takerAmount: "0",
-      expiration: "0",
-      nonce: "0",
-      feeRateBps: "0",
       side: params.side,
       signatureType: 0,
+      timestamp: Date.now().toString(),
+      metadata: "0x0000000000000000000000000000000000000000000000000000000000000000",
+      builder: "0x0000000000000000000000000000000000000000000000000000000000000000",
+      expiration: "0",
       signature: "0x0",
     };
   }
@@ -100,8 +103,13 @@ export function createDryRunChainAdapter({
      
     getNativeBalance: async () => 1.0,
     // Paper trading: approvals are no-ops — no real transactions are sent.
-     
+
     ensureUsdcApproved: async (_requiredUsdc: number) => ({ ctfApproved: false, negRiskApproved: false }),
+    // Paper trading: the virtual balance starts at totalCapital so the
+    // wrap step is always a no-op. Report finalPusdBalance from the
+    // current virtual balance so the startup log shows a coherent number.
+
+    ensurePusdBalance: async (_requiredUsdc: number) => ({ wrappedAmount: 0, finalPusdBalance: virtualBalance }),
     adjustBalance,
     adjustTokenBalance,
     get virtualUsdcBalance() {

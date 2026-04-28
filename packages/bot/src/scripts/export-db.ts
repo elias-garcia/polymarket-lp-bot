@@ -67,8 +67,6 @@ const tables = [
   // ── Reward scanner ────────────────────────────────────────────
   { name: "scanner_run_events", orderBy: "id" },
   { name: "scanner_candidates", orderBy: "id" },
-  { name: "reward_earnings", orderBy: "id" },
-  { name: "reward_earnings_fetched_events", orderBy: "id" },
 
   // ── LP quoting & position management ─────────────────────────
   { name: "lp_spread_events", orderBy: "id" },
@@ -161,7 +159,6 @@ async function main(): Promise<void> {
   console.log(`  Positions dumped:     ${String(get("position_dumped_events"))}`);
   console.log(`  Scanner runs:         ${String(get("scanner_run_events"))}`);
   console.log(`  Phase transitions:    ${String(get("market_phase_log"))}`);
-  console.log(`  Reward fetches:       ${String(get("reward_earnings_fetched_events"))}`);
   console.log(`  Schedule starts:      ${String(get("schedule_event_started_events"))}`);
   console.log(`  Pre-game exits:       ${String(get("schedule_pre_game_exit_events"))}`);
 

@@ -380,7 +380,6 @@ export function createDryRunClobAdapter({
     getRecentTrades: () => Promise.resolve([]),
     // Delegate to real CLOB — dry-run doesn't need to stub these
     getMarket: (conditionId) => real.getMarket(conditionId),
-    fetchUserEarnings: (date: string) => real.fetchUserEarnings(date),
     get pendingOrders() {
       return pending as ReadonlyMap<OrderId, SimulatedOrder>;
     },

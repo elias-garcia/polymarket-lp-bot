@@ -20,7 +20,6 @@ import {
   createSnapshotEngine,
   createRewardScannerEngine,
   createEventScheduleEngine,
-  createRewardTrackerEngine,
   createUnwindEngine,
 } from "../engines";
 import type { Engine } from "../engines";
@@ -212,15 +211,6 @@ async function main(): Promise<void> {
       chainAdapter: dryRunChain,
       getBook: (marketId) => dryRunDataFeedEngine.getBook(marketId),
       log: log.child("order-manager"),
-    }),
-    createRewardTrackerEngine({
-      bus,
-      store,
-      config,
-      rewardsAdapter,
-      clobAdapter: dryRunClob,
-      db,
-      log: log.child("reward-tracker"),
     }),
     createTickEngine({ bus, store, config, db, log: log.child("tick") }),
   ];

@@ -224,17 +224,6 @@ export type ScannerRunEvent = Readonly<{
   timestamp: Date;
 }>;
 
-export type RewardEarningsFetchedEvent = Readonly<{
-  marketId: MarketId;
-  /** USDC earned since last fetch. */
-  earnedUsdc: number;
-  /** Cumulative USDC earned in this epoch. */
-  totalEarnedEpoch: number;
-  /** Reward efficiency = earnedUsdc / capitalDeployed. */
-  efficiency: number;
-  timestamp: Date;
-}>;
-
 // ─── Market Lifecycle Events (adapted from MM bot) ────────────────────
 
 export type MarketPhaseChangedEvent = Readonly<{
@@ -340,7 +329,6 @@ export type BotEvents = {
   // Reward scanner
   "reward:markets-updated": [event: RewardMarketsUpdatedEvent];
   "reward:scan-run": [event: ScannerRunEvent];
-  "reward:earnings-fetched": [event: RewardEarningsFetchedEvent];
   // Market lifecycle
   "market:phase-changed": [event: MarketPhaseChangedEvent];
   "market:removed": [event: MarketRemovedEvent];

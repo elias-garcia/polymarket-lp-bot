@@ -157,27 +157,7 @@ export type HttpClobAdapter = {
    */
   getMarket(conditionId: string): Promise<{ ok: true; market: ClobMarket } | { ok: false; error: string }>;
 
-  /**
-   * Fetch the authenticated user's per-wallet, per-market LP reward earnings
-   * for the given UTC date (YYYY-MM-DD). Uses GET /rewards/user/markets.
-   *
-   * Returns the user's actual pro-rata share of each market's reward pool —
-   * i.e. the same numbers shown on the Polymarket website.
-   * Returns an empty array if the call fails.
-   */
-  fetchUserEarnings(date: string): Promise<ReadonlyArray<UserMarketEarning>>;
 };
-
-/** Per-wallet, per-market reward earnings for one UTC day. */
-export type UserMarketEarning = Readonly<{
-  conditionId: string;
-  /** The user's share of this market's reward pool (0–100%). */
-  earningPercentage: number;
-  /** Actual USDC earned by this wallet in this market on this date. */
-  earningsUsdc: number;
-  /** The market's configured rate (USDC/day) — same as the rewards API. */
-  ratePerDay: number;
-}>;
 
 // ─── CLOB Market (GET /markets/:conditionId) ─────────────────────
 
@@ -327,6 +307,43 @@ const cancelResponseSchema = z
       ),
   });
 
+/**
+ * Classify a per-order cancel-rejection reason as "the order is already
+ * gone, treat the cancel as successful" vs "real failure, surface to ops."
+ *
+ * The bot's cancel state machine treats "already gone" as cancelled (so
+ * it cleans up state and emits `order:cancelled` instead of leaving the
+ * orderId in `activeOrders` generating a warning every tick). False
+ * positives here are SAFE — the order really is gone on the exchange
+ * either way; the only consequence of misclassifying a "real failure"
+ * as "already gone" is a missed warning. False negatives (real
+ * already-gone orders classified as failures) generate noise but no
+ * incorrect actions.
+ *
+ * Reasons we know from v1 logs: "already canceled", "matched", "can't
+ * be found". For v2 (April 28 2026 cutover) Polymarket may rephrase —
+ * we proactively match a wider set of synonyms ("already cancelled" UK
+ * spelling, "filled", "not found", "does not exist") that any
+ * reasonable rewording is likely to use. If a string we don't catch
+ * appears, the trueFailures branch logs the literal `not_canceled`
+ * payload at WARN so we can extend this list once.
+ */
+function classifyCancelReason(reason: string | null | undefined): "alreadyGone" | "failure" {
+  const r = (reason ?? "").toLowerCase();
+  if (
+    r.includes("already canceled") ||
+    r.includes("already cancelled") || // UK / alternate spelling
+    r.includes("matched") ||
+    r.includes("filled") ||             // "order filled" / "fully filled" / "already filled"
+    r.includes("can't be found") ||
+    r.includes("not found") ||          // "order not found" / "id not found"
+    r.includes("does not exist")        // "order does not exist"
+  ) {
+    return "alreadyGone";
+  }
+  return "failure";
+}
+
 const credentialsSchema = z
   .object({ apiKey: z.string(), secret: z.string(), passphrase: z.string() })
   .transform(
@@ -362,57 +379,6 @@ const openOrderSchema = z
 const openOrdersPageSchema = z.object({
   data: z.array(openOrderSchema),
   next_cursor: z.string(),
-});
-
-// ─── /rewards/user/markets — per-wallet, per-market earnings ────
-
-/**
- * Schema for one item in GET /rewards/user/markets.
- *
- * The API returns per-market user earnings for a given date.
- * `earning_percentage` is the user's share of the reward pool (0-100).
- * `earnings` is an array of per-asset earning amounts (USDC / POLY).
- *
- * We sum the USDC earnings across assets using the asset_rate to convert
- * non-USDC assets (POLY etc) into USDC equivalent.
- * In practice Polymarket currently pays in USDC only, so the sum is just
- * the single earnings entry.
- */
-const userRewardsMarketSchema = z
-  .object({
-    condition_id: z.string(),
-    earning_percentage: z.number(),
-    earnings: z
-      .array(
-        z.object({
-          earnings: z.number(),
-          asset_rate: z.number(),
-        }),
-      )
-      .optional(),
-    rewards_config: z
-      .array(z.object({ rate_per_day: z.number() }))
-      .optional(),
-  })
-  .transform((raw): UserMarketEarning => {
-    // Sum earnings × asset_rate across all reward assets to get USDC value.
-    const earningsUsdc =
-      raw.earnings?.reduce((sum, e) => sum + e.earnings * e.asset_rate, 0) ?? 0;
-    const ratePerDay =
-      raw.rewards_config?.reduce((sum, c) => sum + c.rate_per_day, 0) ?? 0;
-    return {
-      conditionId: raw.condition_id,
-      earningPercentage: raw.earning_percentage,
-      earningsUsdc,
-      ratePerDay,
-    };
-  });
-
-const userRewardsMarketsPageSchema = z.object({
-  limit: z.number(),
-  count: z.number(),
-  next_cursor: z.string(),
-  data: z.array(z.unknown()),
 });
 
 const tradeSchema = z
@@ -505,12 +471,6 @@ export type HttpClobAdapterDeps = {
   l1Headers: Record<string, string>;
   /** Wallet signature type: 0=EOA, 1=Magic proxy, 2=Gnosis Safe proxy. Included as POLY_SIGNATURE_TYPE in L2 headers. */
   signatureType: number;
-  /**
-   * In proxy/Safe mode, the proxy address is the maker on all orders and the
-   * address rewards are credited to. Used for per-wallet reward queries.
-   * If omitted, falls back to the EOA address from l1Headers.
-   */
-  proxyAddress?: string | undefined;
   log: LogAdapter;
 };
 
@@ -526,7 +486,6 @@ export async function createHttpClobAdapter({
   apiConfig,
   l1Headers,
   signatureType,
-  proxyAddress,
   log,
 }: HttpClobAdapterDeps): Promise<HttpClobAdapter> {
   const { clobUrl: apiUrl, placeBatchLimit, cancelBatchLimit } = apiConfig;
@@ -536,10 +495,6 @@ export async function createHttpClobAdapter({
   const rawAddress = l1Headers["POLY_ADDRESS"];
   if (!rawAddress) throw new Error("l1Headers missing POLY_ADDRESS — cannot build L2 headers");
   const walletAddress: string = rawAddress;
-
-  // Rewards are credited to the proxy/Safe address (the maker on all orders).
-  // Use it for per-wallet reward queries; fall back to EOA if not in proxy mode.
-  const rewardsAddress: string = proxyAddress ?? walletAddress;
 
   // Try to derive existing API key first; if the wallet is new, create one.
   let credentials: L2Credentials;
@@ -751,8 +706,7 @@ export async function createHttpClobAdapter({
         const alreadyGone: string[] = [];
         const trueFailures: string[] = [];
         for (const [orderId, reason] of Object.entries(res.not_canceled)) {
-          const r = (reason ?? "").toLowerCase();
-          if (r.includes("already canceled") || r.includes("matched") || r.includes("can't be found")) {
+          if (classifyCancelReason(reason) === "alreadyGone") {
             alreadyGone.push(orderId);
           } else {
             trueFailures.push(orderId);
@@ -812,8 +766,7 @@ export async function createHttpClobAdapter({
       const alreadyGone: string[] = [];
       const trueFailures: string[] = [];
       for (const [orderId, reason] of Object.entries(res.not_canceled)) {
-        const r = (reason ?? "").toLowerCase();
-        if (r.includes("already canceled") || r.includes("matched") || r.includes("can't be found")) {
+        if (classifyCancelReason(reason) === "alreadyGone") {
           alreadyGone.push(orderId);
         } else {
           trueFailures.push(orderId);
@@ -958,60 +911,6 @@ export async function createHttpClobAdapter({
     return request(apiUrl, "GET", path, headers("GET", path), z.array(tradeSchema), log);
   }
 
-  // ── per-wallet earnings ─────────────────────────────────────
-
-  async function fetchUserEarnings(date: string): Promise<ReadonlyArray<UserMarketEarning>> {
-    // GET /rewards/user/markets?date=YYYY-MM-DD
-    // Requires L2 auth headers — signed against the base path without query string.
-    const SIGNED_PATH = "/rewards/user/markets";
-    const END_CURSOR = "LTE=";
-    const allEarnings: UserMarketEarning[] = [];
-    let cursor: string | undefined;
-
-    try {
-      do {
-        const params = new URLSearchParams({ date, page_size: "500" });
-        if (cursor !== undefined) params.set("next_cursor", cursor);
-        const fetchPath = `${SIGNED_PATH}?${params.toString()}`;
-
-        // Build headers with the rewards address (proxy in Safe mode, EOA otherwise).
-        // Rewards are credited to the proxy address — using the EOA would return
-        // empty results even if the request succeeds.
-        const rewardsHeaders = buildL2Headers(rewardsAddress, credentials, signatureType, "GET", SIGNED_PATH);
-        const res = await fetch(`${apiUrl}${fetchPath}`, {
-          headers: { "Content-Type": "application/json", ...rewardsHeaders },
-        });
-        if (!res.ok) {
-          const body = await res.text().catch(() => "(unreadable)");
-          log.warn(
-            { status: res.status, date, body },
-            "fetchUserEarnings: non-OK response from /rewards/user/markets",
-          );
-          return allEarnings;
-        }
-
-        const page = userRewardsMarketsPageSchema.safeParse(await res.json());
-        if (!page.success) {
-          log.warn({ date, issues: page.error.issues }, "fetchUserEarnings: schema mismatch");
-          return allEarnings;
-        }
-
-        for (const item of page.data.data) {
-          const parsed = userRewardsMarketSchema.safeParse(item);
-          if (parsed.success) {
-            allEarnings.push(parsed.data);
-          }
-        }
-
-        cursor = page.data.next_cursor === END_CURSOR ? undefined : page.data.next_cursor;
-      } while (cursor !== undefined);
-    } catch (err: unknown) {
-      log.error({ err, date }, "fetchUserEarnings: request failed");
-    }
-
-    return allEarnings;
-  }
-
   // ── market metadata ─────────────────────────────────────────
 
   /**
@@ -1086,6 +985,5 @@ export async function createHttpClobAdapter({
     getOpenOrders,
     getRecentTrades,
     getMarket,
-    fetchUserEarnings,
   };
 }

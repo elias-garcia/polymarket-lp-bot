@@ -1,5 +1,5 @@
 {
-  "id": "9b0cac2a-aaf3-401f-8be6-1660ce3f95c8",
+  "id": "138c26f6-7646-499a-90fb-e42ff4d764d9",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -206,8 +206,8 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.fill_events": {
-      "name": "fill_events",
+    "public.order_executions": {
+      "name": "order_executions",
       "schema": "",
       "columns": {
         "id": {
@@ -217,7 +217,7 @@
           "notNull": true,
           "identity": {
             "type": "always",
-            "name": "fill_events_id_seq",
+            "name": "order_executions_id_seq",
             "schema": "public",
             "increment": "1",
             "startWith": "1",
@@ -278,8 +278,8 @@
         }
       },
       "indexes": {
-        "idx_fill_events_market": {
-          "name": "idx_fill_events_market",
+        "idx_order_executions_market": {
+          "name": "idx_order_executions_market",
           "columns": [
             {
               "expression": "market_id",
@@ -293,8 +293,8 @@
           "method": "btree",
           "with": {}
         },
-        "idx_fill_events_order": {
-          "name": "idx_fill_events_order",
+        "idx_order_executions_order": {
+          "name": "idx_order_executions_order",
           "columns": [
             {
               "expression": "order_id",
@@ -308,8 +308,8 @@
           "method": "btree",
           "with": {}
         },
-        "idx_fill_events_timestamp": {
-          "name": "idx_fill_events_timestamp",
+        "idx_order_executions_timestamp": {
+          "name": "idx_order_executions_timestamp",
           "columns": [
             {
               "expression": "timestamp",
@@ -596,6 +596,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "event_slug": {
+          "name": "event_slug",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "neg_risk": {
           "name": "neg_risk",
           "type": "boolean",
@@ -616,8 +622,8 @@
           "notNull": true,
           "default": 0
         },
-        "bid_vol_24h": {
-          "name": "bid_vol_24h",
+        "bid_vol_12h": {
+          "name": "bid_vol_12h",
           "type": "numeric",
           "primaryKey": false,
           "notNull": true,
@@ -1382,228 +1388,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.reward_earnings": {
-      "name": "reward_earnings",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "integer",
-          "primaryKey": true,
-          "notNull": true,
-          "identity": {
-            "type": "always",
-            "name": "reward_earnings_id_seq",
-            "schema": "public",
-            "increment": "1",
-            "startWith": "1",
-            "minValue": "1",
-            "maxValue": "2147483647",
-            "cache": "1",
-            "cycle": false
-          }
-        },
-        "market_id": {
-          "name": "market_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "date": {
-          "name": "date",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "rewards_usdc": {
-          "name": "rewards_usdc",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
-        },
-        "rate_per_day": {
-          "name": "rate_per_day",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
-        },
-        "capital_deployed": {
-          "name": "capital_deployed",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
-        },
-        "efficiency": {
-          "name": "efficiency",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
-        },
-        "earning_percentage": {
-          "name": "earning_percentage",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
-        },
-        "fetched_at": {
-          "name": "fetched_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "idx_reward_earnings_market_date": {
-          "name": "idx_reward_earnings_market_date",
-          "columns": [
-            {
-              "expression": "market_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "date",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "idx_reward_earnings_date": {
-          "name": "idx_reward_earnings_date",
-          "columns": [
-            {
-              "expression": "date",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {
-        "uq_reward_earnings_market_date": {
-          "name": "uq_reward_earnings_market_date",
-          "nullsNotDistinct": false,
-          "columns": [
-            "market_id",
-            "date"
-          ]
-        }
-      },
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
-    "public.reward_earnings_fetched_events": {
-      "name": "reward_earnings_fetched_events",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "integer",
-          "primaryKey": true,
-          "notNull": true,
-          "identity": {
-            "type": "always",
-            "name": "reward_earnings_fetched_events_id_seq",
-            "schema": "public",
-            "increment": "1",
-            "startWith": "1",
-            "minValue": "1",
-            "maxValue": "2147483647",
-            "cache": "1",
-            "cycle": false
-          }
-        },
-        "market_id": {
-          "name": "market_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "earned_usdc": {
-          "name": "earned_usdc",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "total_earned_epoch": {
-          "name": "total_earned_epoch",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "efficiency": {
-          "name": "efficiency",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "timestamp": {
-          "name": "timestamp",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "idx_reward_earnings_fetched_market": {
-          "name": "idx_reward_earnings_fetched_market",
-          "columns": [
-            {
-              "expression": "market_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "idx_reward_earnings_fetched_timestamp": {
-          "name": "idx_reward_earnings_fetched_timestamp",
-          "columns": [
-            {
-              "expression": "timestamp",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {},
-      "isRLSEnabled": false
-    },
     "public.scanner_candidates": {
       "name": "scanner_candidates",
       "schema": "",
@@ -1704,89 +1488,77 @@
           "notNull": true,
           "default": "'0'"
         },
-        "bid_vol_24h": {
-          "name": "bid_vol_24h",
+        "bid_vol_12h": {
+          "name": "bid_vol_12h",
           "type": "numeric",
           "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
+          "notNull": false
         },
         "depth_bid_usdc": {
           "name": "depth_bid_usdc",
           "type": "numeric",
           "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
+          "notNull": false
         },
         "depth_ask_usdc": {
           "name": "depth_ask_usdc",
           "type": "numeric",
           "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
+          "notNull": false
         },
         "queue_ahead_usdc": {
           "name": "queue_ahead_usdc",
           "type": "numeric",
           "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
+          "notNull": false
         },
         "fill_risk": {
           "name": "fill_risk",
           "type": "numeric",
           "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
+          "notNull": false
         },
         "market_share_factor": {
           "name": "market_share_factor",
           "type": "numeric",
           "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
+          "notNull": false
         },
         "expected_daily_reward": {
           "name": "expected_daily_reward",
           "type": "numeric",
           "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
+          "notNull": false
         },
         "expected_fills_per_day": {
           "name": "expected_fills_per_day",
           "type": "numeric",
           "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
+          "notNull": false
         },
         "dump_cost_per_day": {
           "name": "dump_cost_per_day",
           "type": "numeric",
           "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
+          "notNull": false
         },
         "fee_cost_per_day": {
           "name": "fee_cost_per_day",
           "type": "numeric",
           "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
+          "notNull": false
         },
         "composite_score": {
           "name": "composite_score",
           "type": "numeric",
           "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
+          "notNull": false
         },
         "shield_usdc": {
           "name": "shield_usdc",
           "type": "numeric",
           "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
+          "notNull": false
         }
       },
       "indexes": {

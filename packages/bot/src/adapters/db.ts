@@ -21,7 +21,6 @@ import type {
   ScannerRunEvent,
   TickSpreadEvent,
   TickRiskEvent,
-  RewardEarningsFetchedEvent,
 } from "../domain/events";
 
 export type Database = ReturnType<typeof drizzle<typeof schema>>;
@@ -187,22 +186,6 @@ export type DbAdapter = {
   insertScannerRunEvent(event: ScannerRunEvent): Promise<void>;
   insertTickSpreadEvent(event: TickSpreadEvent): Promise<void>;
   insertTickRiskEvent(event: TickRiskEvent): Promise<void>;
-  insertRewardEarningsFetchedEvent(event: RewardEarningsFetchedEvent): Promise<void>;
-  /**
-   * Upsert a daily reward earnings record for a market.
-   * Keyed on (marketId, date) — safe to call multiple times on the same day
-   * (e.g. after a restart); subsequent calls update in place.
-   */
-  upsertRewardEarnings(row: {
-    marketId: string;
-    date: string;
-    rewardsUsdc: number;
-    ratePerDay: number;
-    capitalDeployed: number;
-    efficiency: number;
-    /** Wallet's share of the reward pool in percent (0–100). 0 when not yet settled. */
-    earningPercentage?: number;
-  }): Promise<void>;
   /**
    * Insert one batch of scanner candidates.
    * All rows share the same scannedAt timestamp (the batch grouping key).
@@ -704,43 +687,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         tickCount: e.tickCount,
         timestamp: e.timestamp,
       });
-    },
-
-    async insertRewardEarningsFetchedEvent(e: RewardEarningsFetchedEvent): Promise<void> {
-      await db.insert(schema.rewardEarningsFetchedEvents).values({
-        marketId: e.marketId,
-        earnedUsdc: String(e.earnedUsdc),
-        totalEarnedEpoch: String(e.totalEarnedEpoch),
-        efficiency: String(e.efficiency),
-        timestamp: e.timestamp,
-      });
-    },
-
-    async upsertRewardEarnings(row: {
-      marketId: string;
-      date: string;
-      rewardsUsdc: number;
-      ratePerDay: number;
-      capitalDeployed: number;
-      efficiency: number;
-      earningPercentage?: number;
-    }): Promise<void> {
-      const values = {
-        marketId: row.marketId,
-        date: row.date,
-        rewardsUsdc: String(row.rewardsUsdc),
-        ratePerDay: String(row.ratePerDay),
-        capitalDeployed: String(row.capitalDeployed),
-        efficiency: String(row.efficiency),
-        earningPercentage: String(row.earningPercentage ?? 0),
-      };
-      await db
-        .insert(schema.rewardEarnings)
-        .values(values)
-        .onConflictDoUpdate({
-          target: [schema.rewardEarnings.marketId, schema.rewardEarnings.date],
-          set: { ...values, fetchedAt: new Date() },
-        });
     },
 
     async insertScannerCandidates(

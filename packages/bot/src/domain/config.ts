@@ -23,11 +23,27 @@ export type ContractAddresses = {
   ctfExchange: Address;
   negRiskCtfExchange: Address;
   negRiskAdapter: Address;
+  /**
+   * v2 Collateral Onramp — wraps USDC.e into pUSD (1:1, enforced
+   * on-chain) via `wrap(address asset, address to, uint256 amount)`.
+   * The bot calls this at startup from `ensurePusdBalance()` to top up
+   * the wallet's pUSD when it falls below `orderSizing.totalCapital`,
+   * so API-only operators no longer need to wrap manually before
+   * pointing the bot at v2.
+   */
+  collateralOnramp: Address;
 };
 
 export type ChainConfig = {
   chainId: number;
   collateral: CollateralConfig;
+  /**
+   * USDC.e — the legacy v1 collateral, still held by operators who haven't
+   * yet wrapped to pUSD. The bot reads this balance at startup and, if the
+   * pUSD balance is below `orderSizing.totalCapital`, auto-wraps the
+   * deficit via the CollateralOnramp.
+   */
+  usdce: CollateralConfig;
   contracts: ContractAddresses;
   /**
    * Block-explorer base URL for transaction hashes, with trailing slash.

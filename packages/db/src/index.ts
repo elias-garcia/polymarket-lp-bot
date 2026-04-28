@@ -7,7 +7,6 @@ import {
   boolean,
   serial,
   index,
-  unique,
 } from "drizzle-orm/pg-core";
 
 // ═══════════════════════════════════════════════════════════════════
@@ -168,43 +167,6 @@ export const marketPhaseLog = pgTable(
     timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index("idx_market_phase_log_market").on(table.marketId)],
-);
-
-// ─── LP: reward earnings ──────────────────────────────────────────
-// Persisted by the reward tracker engine at 00:30 UTC daily.
-// One row per market per day — upserted on each fetch.
-
-export const rewardEarnings = pgTable(
-  "reward_earnings",
-  {
-    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
-    marketId: text("market_id").notNull(),
-    /** ISO date string e.g. "2025-06-01" */
-    date: text("date").notNull(),
-    /** Total rewards earned that day in USDC (from /rewards/markets/earnings). */
-    rewardsUsdc: numeric("rewards_usdc").notNull().default("0"),
-    /** ratePerDay at time of fetch — used to compute efficiency trend. */
-    ratePerDay: numeric("rate_per_day").notNull().default("0"),
-    /** Capital deployed in this market at time of fetch. */
-    capitalDeployed: numeric("capital_deployed").notNull().default("0"),
-    /**
-     * Efficiency score = rewardsUsdc / capitalDeployed.
-     * Higher is better — used to rank markets for capital allocation.
-     */
-    efficiency: numeric("efficiency").notNull().default("0"),
-    /**
-     * Our wallet's share of the total reward pool for this market (0–100).
-     * Populated from the per-wallet /rewards/user/markets endpoint.
-     * Only available after epoch settlement (00:30 UTC); 0 during the day.
-     */
-    earningPercentage: numeric("earning_percentage").notNull().default("0"),
-    fetchedAt: timestamp("fetched_at", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    unique("uq_reward_earnings_market_date").on(table.marketId, table.date),
-    index("idx_reward_earnings_market_date").on(table.marketId, table.date),
-    index("idx_reward_earnings_date").on(table.date),
-  ],
 );
 
 // ─── market_configs ───────────────────────────────────────────────
@@ -419,29 +381,6 @@ export const scannerRunEvents = pgTable(
     timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index("idx_scanner_run_events_timestamp").on(table.timestamp)],
-);
-
-// ─── reward:earnings-fetched ──────────────────────────────────────
-// Written once per day per market by the reward tracker engine.
-// Records actual USDC earned vs capital deployed for efficiency tracking.
-// NOTE: The rewardEarnings table (above) is the historical log; this event
-// table records every fetch event with its computed efficiency score.
-
-export const rewardEarningsFetchedEvents = pgTable(
-  "reward_earnings_fetched_events",
-  {
-    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
-    marketId: text("market_id").notNull(),
-    earnedUsdc: numeric("earned_usdc").notNull(),
-    totalEarnedEpoch: numeric("total_earned_epoch").notNull(),
-    /** efficiency = earnedUsdc / capitalDeployed. Higher = better ROI. */
-    efficiency: numeric("efficiency").notNull(),
-    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    index("idx_reward_earnings_fetched_market").on(table.marketId),
-    index("idx_reward_earnings_fetched_timestamp").on(table.timestamp),
-  ],
 );
 
 // ─── schedule:pre-game-exit ───────────────────────────────────────

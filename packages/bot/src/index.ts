@@ -25,7 +25,6 @@ import {
   createSnapshotEngine,
   createRewardScannerEngine,
   createEventScheduleEngine,
-  createRewardTrackerEngine,
 } from "./engines";
 
 import type { Engine } from "./engines";
@@ -46,7 +45,7 @@ import type { BotState } from "./domain/state";
  * Key differences from MM bot:
  *  - No A-S spread engine (replaced by lp-spread-engine)
  *  - No merge engine (we want to stay flat; merges are optional)
- *  - New: reward-scanner-engine, event-schedule-engine, reward-tracker-engine
+ *  - New: reward-scanner-engine, event-schedule-engine
  *  - Market configs are populated dynamically by the reward scanner,
  *    not hardcoded at startup.
  */
@@ -238,7 +237,6 @@ async function main(): Promise<void> {
     apiConfig: config.api,
     l1Headers,
     signatureType: chainAdapter.signatureType,
-    proxyAddress: env.PROXY_WALLET_ADDRESS,
     log: log.child("clob"),
   });
   clobAdapterRef = clobAdapter;
@@ -315,6 +313,33 @@ async function main(): Promise<void> {
     log.info(
       { eoaAddress: chainAdapter.address },
       "Signing mode: EOA — set PROXY_WALLET_ADDRESS in .env to enable web UI visibility",
+    );
+  }
+
+  // ── pUSD balance / auto-wrap ──
+  // v2 settles in pUSD. If the wallet's pUSD balance is below the configured
+  // trading capital, top it up by wrapping USDC.e via the CollateralOnramp.
+  // Runs BEFORE ensureUsdcApproved so the v2 Exchange approvals are sized
+  // against the post-wrap balance. In proxy mode this just verifies the
+  // balance and throws with operator instructions if short — the bot can't
+  // sign on behalf of a Gnosis Safe.
+  const wrapResult = await chainAdapter.ensurePusdBalance(config.orderSizing.totalCapital);
+  if (wrapResult.wrappedAmount > 0) {
+    log.info(
+      {
+        wrappedUsdce: wrapResult.wrappedAmount.toFixed(2),
+        finalPusdBalance: wrapResult.finalPusdBalance.toFixed(2),
+        targetCapital: config.orderSizing.totalCapital,
+      },
+      "Auto-wrapped USDC.e → pUSD to cover trading capital",
+    );
+  } else {
+    log.info(
+      {
+        pusdBalance: wrapResult.finalPusdBalance.toFixed(2),
+        targetCapital: config.orderSizing.totalCapital,
+      },
+      "pUSD balance covers trading capital — no wrap needed",
     );
   }
 
@@ -434,7 +459,7 @@ async function main(): Promise<void> {
   // Order matters:
   //   data-feed → fill-handler → snapshot →
   //   reward-scanner → event-schedule → lp-spread → order-manager →
-  //   reward-tracker → tick (last)
+  //   tick (last)
   //
   // reward-scanner is before event-schedule so markets are populated
   // before the scheduler checks their event times.
@@ -517,15 +542,6 @@ async function main(): Promise<void> {
       chainAdapter,
       getBook: (marketId) => dataFeedEngine.getBook(marketId),
       log: log.child("order-manager"),
-    }),
-    createRewardTrackerEngine({
-      bus,
-      store,
-      config,
-      rewardsAdapter,
-      clobAdapter,
-      db,
-      log: log.child("reward-tracker"),
     }),
     createTickEngine({
       bus,

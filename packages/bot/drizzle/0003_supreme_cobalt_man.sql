@@ -1,1 +1,0 @@
-ALTER TABLE "market_configs" ADD COLUMN "event_slug" text;
