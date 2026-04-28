@@ -1033,12 +1033,13 @@ export function createUnwindEngine({
       // Extra context line only surfaces when the trigger carries info
       // beyond the reason — walked-avg-vs-floor on stop-loss, floor clamp
       // on a shallow book. Drop it entirely on the timeout paths so the
-      // message stays two lines for the most common case.
+      // message stays two lines for the most common case. No leading
+      // emoji here — the header already carries the reason icon.
       const extra = triggers.panic && triggers.walkedAvg !== undefined
-        ? `walked avg $${triggers.walkedAvg.toFixed(2)} &lt; floor $${triggers.panicFloor.toFixed(2)}` +
+        ? `Walked avg $${triggers.walkedAvg.toFixed(2)} &lt; floor $${triggers.panicFloor.toFixed(2)}` +
           (triggers.walkFilled ? "" : " · book shallow")
         : decision.floorClamped
-          ? `⚠ sweep clamped at $${floor.toFixed(2)} (slippage floor)`
+          ? `Capped at slippage floor $${floor.toFixed(2)}`
           : "";
       // Streak gate: fire `🛑 FAK triggered` exactly once per streak.
       // Subsequent attempts within the same streak stay silent — the
