@@ -9,7 +9,7 @@ import {
   lpSpreadEvents,
   botConfig,
 } from "@polymarket/db";
-import { and, desc, eq, not, gte, sql } from "drizzle-orm";
+import { desc, eq, not, gte, sql } from "drizzle-orm";
 
 // Default passive-unwind timeout used when bot_config has no row / null value.
 // Matches the bot's hardcoded fallback in packages/bot/src/domain/config.ts.
@@ -26,6 +26,30 @@ const POSITION_DUST = 0.01;
 
 // How many recent dump rows to attach to each unwinding card.
 const RECENT_DUMPS_PER_MARKET = 5;
+
+/**
+ * Defensive timestamp coercion used by every JSON serialisation site in
+ * this route. Drizzle's typed `select()` API returns timestamp columns
+ * as `Date`, but raw `db.execute<{...}>(sql\`...\`)` does NOT — the
+ * Postgres driver hands back ISO-format strings, and the `<{...}>`
+ * type parameter is purely a TypeScript hint, not a runtime cast. Most
+ * raw queries here have a `timestamp: Date` annotation that lies; this
+ * helper survives both shapes (and `null`, just in case).
+ *
+ * Manifested as `a.timestamp.toISOString is not a function` taking the
+ * /api/cockpit response down to 500 the moment a fresh dump landed in
+ * the DB. The first row of `recentDumpRows` was a string; before the
+ * dump the loop never iterated and the bug was invisible.
+ */
+function toIsoString(v: unknown): string {
+  if (v instanceof Date) return v.toISOString();
+  if (typeof v === "string") {
+    const d = new Date(v);
+    return isNaN(d.getTime()) ? v : d.toISOString();
+  }
+  if (typeof v === "number") return new Date(v).toISOString();
+  return String(v);
+}
 import { NextResponse } from "next/server";
 import {
   computeCashflowPnl,
@@ -753,7 +777,12 @@ export async function GET(): Promise<Response> {
         size: string;
         spread_cost: string;
         transaction_hashes: string[] | null;
-        timestamp: Date;
+        // Raw `db.execute` does NOT cast timestamp columns to Date — the pg
+        // driver returns them as strings. The `Date` annotation that lived
+        // here previously was a lie that crashed the route on the first
+        // dump (`a.timestamp.toISOString is not a function`). Use the
+        // module-scoped `toIsoString` helper to coerce defensively.
+        timestamp: Date | string;
       }>(sql`
         SELECT market_id, dump_price, size, spread_cost, transaction_hashes, timestamp
         FROM (
@@ -769,7 +798,7 @@ export async function GET(): Promise<Response> {
       // itself is based on firstFilledAt (from openedAggRows) to match the
       // bot's own escalation timer. 30-day window keeps the query cheap
       // while still covering long-lived passive ASKs.
-      db.execute<{ order_id: string; timestamp: Date }>(sql`
+      db.execute<{ order_id: string; timestamp: Date | string }>(sql`
         SELECT DISTINCT ON (order_id) order_id, timestamp
         FROM order_placed_events
         WHERE side = 'SELL'
@@ -881,17 +910,18 @@ export async function GET(): Promise<Response> {
       Array<{ time: string; spreadRatio: number; bidPrice: number; askPrice: number }>
     >();
     for (const sp of recentSpreads) {
+      const ts = toIsoString(sp.timestamp);
       latestSpreadMap.set(sp.marketId, {
         bidPrice: Number(sp.bidPrice),
         askPrice: Number(sp.askPrice),
         totalSpread: Number(sp.totalSpread),
         spreadRatio: Number(sp.spreadRatio),
         trigger: sp.trigger,
-        timestamp: sp.timestamp.toISOString(),
+        timestamp: ts,
       });
       const hist = spreadHistoryMap.get(sp.marketId) ?? [];
       hist.push({
-        time: sp.timestamp.toISOString(),
+        time: ts,
         spreadRatio: Number(sp.spreadRatio),
         bidPrice: Number(sp.bidPrice),
         askPrice: Number(sp.askPrice),
@@ -1055,15 +1085,9 @@ export async function GET(): Promise<Response> {
     // been observed as plain strings in production — the crash
     // `a.first_filled_at.toISOString is not a function` fires on the
     // first position_opened row in an otherwise-healthy DB, taking the
-    // whole /api/cockpit response down to 500. Normalise defensively.
-    const toIsoString = (v: unknown): string => {
-      if (v instanceof Date) return v.toISOString();
-      if (typeof v === "string") {
-        const d = new Date(v);
-        return isNaN(d.getTime()) ? v : d.toISOString();
-      }
-      return String(v);
-    };
+    // whole /api/cockpit response down to 500. We use the module-scoped
+    // `toIsoString` helper everywhere; the inner duplicate that lived
+    // here was hoisted out so all sites share one defensive code path.
     for (const r of openedAggRows) {
       const totalOpened = Number(r.total_opened);
       const totalDumped = dumpedByToken.get(r.token_id) ?? 0;
@@ -1099,7 +1123,7 @@ export async function GET(): Promise<Response> {
         size: Number(r.size),
         spreadCost: Number(r.spread_cost),
         transactionHashes: r.transaction_hashes ?? [],
-        timestamp: r.timestamp.toISOString(),
+        timestamp: toIsoString(r.timestamp),
       });
       recentDumpsByMarket.set(r.market_id, list);
     }

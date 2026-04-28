@@ -21,7 +21,6 @@ import type {
   ScannerRunEvent,
   TickSpreadEvent,
   TickRiskEvent,
-  RewardEarningsFetchedEvent,
 } from "../domain/events";
 
 export type Database = ReturnType<typeof drizzle<typeof schema>>;
@@ -74,7 +73,6 @@ export type BotConfigRow = {
   allowedTagSlugs: string | null;
   skipMarketsStartingWithinHours: string | null;
   absentScanTolerance: number | null;
-  maxMakerFeeBps: number | null;
   hysteresisMarginPct: string | null;
   tickIntervalMs: number;
   unwindIntervalMs: number;
@@ -83,6 +81,13 @@ export type BotConfigRow = {
    * null → use hardcoded default; 0 → feature disabled; >0 → repost every N ms.
    */
   periodicRepostIntervalMs: number | null;
+  /**
+   * Pre-event FAK threshold in hours for the unwind engine.
+   * null → use hardcoded default (`unwind.preEventFakThresholdHours` from src/config.ts).
+   * <= 0 → disable the pre-event FAK gate entirely (Phase 2 fires only on
+   * stop-loss / market-removed / shutdown).
+   */
+  preEventFakThresholdHours: string | null;
 };
 
 /** Values required to insert a new bot-config row. */
@@ -187,22 +192,6 @@ export type DbAdapter = {
   insertScannerRunEvent(event: ScannerRunEvent): Promise<void>;
   insertTickSpreadEvent(event: TickSpreadEvent): Promise<void>;
   insertTickRiskEvent(event: TickRiskEvent): Promise<void>;
-  insertRewardEarningsFetchedEvent(event: RewardEarningsFetchedEvent): Promise<void>;
-  /**
-   * Upsert a daily reward earnings record for a market.
-   * Keyed on (marketId, date) — safe to call multiple times on the same day
-   * (e.g. after a restart); subsequent calls update in place.
-   */
-  upsertRewardEarnings(row: {
-    marketId: string;
-    date: string;
-    rewardsUsdc: number;
-    ratePerDay: number;
-    capitalDeployed: number;
-    efficiency: number;
-    /** Wallet's share of the reward pool in percent (0–100). 0 when not yet settled. */
-    earningPercentage?: number;
-  }): Promise<void>;
   /**
    * Insert one batch of scanner candidates.
    * All rows share the same scannedAt timestamp (the batch grouping key).
@@ -381,20 +370,44 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         updatedAt: new Date(),
       };
 
+      // FILL_TRIPPED is terminal across the bot's lifetime, including
+      // restarts. Don't let the scanner clobber a previously-tripped row
+      // back to ELIGIBLE / ACTIVE on its next periodic sweep — that would
+      // re-quote a market the operator has decided to lock out forever.
+      // The WHERE clause on the update path skips rows already tripped.
+      // Inserts (genuine new markets) are unaffected.
       await db
         .insert(schema.marketConfigs)
         .values(values)
         .onConflictDoUpdate({
           target: schema.marketConfigs.marketId,
           set: values,
+          where: ne(schema.marketConfigs.status, "FILL_TRIPPED"),
         });
     },
 
     async updateMarketConfigStatus(marketId: string, status: MarketPhase): Promise<void> {
+      // FILL_TRIPPED is terminal — never overwrite it with anything else.
+      // The reducer enforces this in-memory; this is the database
+      // companion. Promotion INTO FILL_TRIPPED is always allowed; same-
+      // status idempotent re-writes are also fine. Anything that would
+      // transition OUT is dropped.
+      if (status === "FILL_TRIPPED") {
+        await db
+          .update(schema.marketConfigs)
+          .set({ status, updatedAt: new Date() })
+          .where(eq(schema.marketConfigs.marketId, marketId));
+        return;
+      }
       await db
         .update(schema.marketConfigs)
         .set({ status, updatedAt: new Date() })
-        .where(eq(schema.marketConfigs.marketId, marketId));
+        .where(
+          and(
+            eq(schema.marketConfigs.marketId, marketId),
+            ne(schema.marketConfigs.status, "FILL_TRIPPED"),
+          ),
+        );
     },
 
     async disableAllMarkets(): Promise<void> {
@@ -682,43 +695,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
       });
     },
 
-    async insertRewardEarningsFetchedEvent(e: RewardEarningsFetchedEvent): Promise<void> {
-      await db.insert(schema.rewardEarningsFetchedEvents).values({
-        marketId: e.marketId,
-        earnedUsdc: String(e.earnedUsdc),
-        totalEarnedEpoch: String(e.totalEarnedEpoch),
-        efficiency: String(e.efficiency),
-        timestamp: e.timestamp,
-      });
-    },
-
-    async upsertRewardEarnings(row: {
-      marketId: string;
-      date: string;
-      rewardsUsdc: number;
-      ratePerDay: number;
-      capitalDeployed: number;
-      efficiency: number;
-      earningPercentage?: number;
-    }): Promise<void> {
-      const values = {
-        marketId: row.marketId,
-        date: row.date,
-        rewardsUsdc: String(row.rewardsUsdc),
-        ratePerDay: String(row.ratePerDay),
-        capitalDeployed: String(row.capitalDeployed),
-        efficiency: String(row.efficiency),
-        earningPercentage: String(row.earningPercentage ?? 0),
-      };
-      await db
-        .insert(schema.rewardEarnings)
-        .values(values)
-        .onConflictDoUpdate({
-          target: [schema.rewardEarnings.marketId, schema.rewardEarnings.date],
-          set: { ...values, fetchedAt: new Date() },
-        });
-    },
-
     async insertScannerCandidates(
       candidates: Array<{
         rank: number;
@@ -813,11 +789,11 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         allowedTagSlugs: r.allowedTagSlugs ?? null,
         skipMarketsStartingWithinHours: r.skipMarketsStartingWithinHours ?? null,
         absentScanTolerance: r.absentScanTolerance ?? null,
-        maxMakerFeeBps: r.maxMakerFeeBps ?? null,
         hysteresisMarginPct: r.hysteresisMarginPct ?? null,
         tickIntervalMs: r.tickIntervalMs,
         unwindIntervalMs: r.unwindIntervalMs,
         periodicRepostIntervalMs: r.periodicRepostIntervalMs ?? null,
+        preEventFakThresholdHours: r.preEventFakThresholdHours ?? null,
       };
     },
 
@@ -839,11 +815,11 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           allowedTagSlugs: cfg.allowedTagSlugs ?? null,
           skipMarketsStartingWithinHours: cfg.skipMarketsStartingWithinHours ?? null,
           absentScanTolerance: cfg.absentScanTolerance ?? null,
-          maxMakerFeeBps: cfg.maxMakerFeeBps ?? null,
           hysteresisMarginPct: cfg.hysteresisMarginPct ?? null,
           tickIntervalMs: cfg.tickIntervalMs,
           unwindIntervalMs: cfg.unwindIntervalMs,
           periodicRepostIntervalMs: cfg.periodicRepostIntervalMs ?? null,
+          preEventFakThresholdHours: cfg.preEventFakThresholdHours ?? null,
         })
         .returning({ id: schema.botConfig.id });
       return rows[0]!.id;

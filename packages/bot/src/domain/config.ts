@@ -23,11 +23,27 @@ export type ContractAddresses = {
   ctfExchange: Address;
   negRiskCtfExchange: Address;
   negRiskAdapter: Address;
+  /**
+   * v2 Collateral Onramp — wraps USDC.e into pUSD (1:1, enforced
+   * on-chain) via `wrap(address asset, address to, uint256 amount)`.
+   * The bot calls this at startup from `ensurePusdBalance()` to top up
+   * the wallet's pUSD when it falls below `orderSizing.totalCapital`,
+   * so API-only operators no longer need to wrap manually before
+   * pointing the bot at v2.
+   */
+  collateralOnramp: Address;
 };
 
 export type ChainConfig = {
   chainId: number;
   collateral: CollateralConfig;
+  /**
+   * USDC.e — the legacy v1 collateral, still held by operators who haven't
+   * yet wrapped to pUSD. The bot reads this balance at startup and, if the
+   * pUSD balance is below `orderSizing.totalCapital`, auto-wraps the
+   * deficit via the CollateralOnramp.
+   */
+  usdce: CollateralConfig;
   contracts: ContractAddresses;
   /**
    * Block-explorer base URL for transaction hashes, with trailing slash.
@@ -172,14 +188,6 @@ export type RewardScannerConfig = {
    * Set to 1 to remove immediately.
    */
   absentScanTolerance: number;
-  /**
-   * Maximum maker fee in basis points to accept for a market.
-   * Markets with a higher maker_base_fee from the CLOB are skipped — even a
-   * single adverse fill at 1000 bps (10%) wipes out many hours of LP rewards.
-   * Most genuine reward markets carry 0 bps. Suggested: 50 (0.5%).
-   * Use a high value (e.g. 10_000 = 100%) to accept markets at any fee rate.
-   */
-  maxMakerFeeBps: number;
   /**
    * Hysteresis — a challenger must beat the incumbent by at least this
    * percent of the incumbent's composite score to evict it. Kills the
@@ -454,17 +462,29 @@ export type UnwindConfig = {
    */
   maxDumpSlippage: number;
   /**
+   * Pre-event FAK threshold (hours). When `now ≥ eventStart − threshold`
+   * for an open position, the unwind engine abandons the passive ASK leg
+   * and sweeps the bid book with a FAK. Independent of the scanner's
+   * `skipMarketsStartingWithinHours` knob (which controls when to *stop
+   * entering* new markets) so each can be tuned separately:
+   *
+   *   - Higher value (closer to the scanner's threshold) → more
+   *     conservative; force-exit positions earlier as the event approaches.
+   *   - Lower value → more aggressive; with `stopLossThreshold` already
+   *     guarding against adverse price moves, you can hold positions
+   *     closer to the event and still capture passive-ASK upside.
+   *
+   * Set ≤ 0 to disable the pre-event gate entirely (Phase 2 fires only
+   * on stop-loss / market-removed / shutdown). Suggested: 8 (matches the
+   * scanner's default — no behavioural change vs the old single-knob
+   * setup, but you can tune from the dashboard).
+   */
+  preEventFakThresholdHours: number;
+  /**
    * Fallback absolute elapsed timeout (ms) for positions on markets that have
    * no scheduled event time (`eventStartTime === null`). Should be a
    * conservative upper bound on how long the bot ever wants to passively
    * hold a position. Suggested: 86_400_000 (24 hours).
-   *
-   * The primary Phase-1 → Phase-2 timeout is event-relative and reuses
-   * `rewardScanner.skipMarketsStartingWithinHours` (the "stop quoting"
-   * window): both gates describe the same "volatility onset" concept, so
-   * sharing the knob avoids drift between them. That value is plumbed
-   * through to the unwind engine at startup; there's no separate unwind
-   * config field for it.
    */
   fallbackAbsoluteTimeoutMs: number;
 };

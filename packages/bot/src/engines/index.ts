@@ -20,7 +20,6 @@ export type Engine = {
 export { createLpSpreadEngine } from "./lp-spread-engine";
 export { createRewardScannerEngine } from "./reward-scanner-engine";
 export { createEventScheduleEngine } from "./event-schedule-engine";
-export { createRewardTrackerEngine } from "./reward-tracker-engine";
 
 // LP-adapted versions of MM bot engines
 export { createOrderManagerEngine } from "./order-manager-engine";

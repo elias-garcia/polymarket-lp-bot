@@ -7,7 +7,6 @@ import {
   boolean,
   serial,
   index,
-  unique,
 } from "drizzle-orm/pg-core";
 
 // ═══════════════════════════════════════════════════════════════════
@@ -168,43 +167,6 @@ export const marketPhaseLog = pgTable(
     timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [index("idx_market_phase_log_market").on(table.marketId)],
-);
-
-// ─── LP: reward earnings ──────────────────────────────────────────
-// Persisted by the reward tracker engine at 00:30 UTC daily.
-// One row per market per day — upserted on each fetch.
-
-export const rewardEarnings = pgTable(
-  "reward_earnings",
-  {
-    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
-    marketId: text("market_id").notNull(),
-    /** ISO date string e.g. "2025-06-01" */
-    date: text("date").notNull(),
-    /** Total rewards earned that day in USDC (from /rewards/markets/earnings). */
-    rewardsUsdc: numeric("rewards_usdc").notNull().default("0"),
-    /** ratePerDay at time of fetch — used to compute efficiency trend. */
-    ratePerDay: numeric("rate_per_day").notNull().default("0"),
-    /** Capital deployed in this market at time of fetch. */
-    capitalDeployed: numeric("capital_deployed").notNull().default("0"),
-    /**
-     * Efficiency score = rewardsUsdc / capitalDeployed.
-     * Higher is better — used to rank markets for capital allocation.
-     */
-    efficiency: numeric("efficiency").notNull().default("0"),
-    /**
-     * Our wallet's share of the total reward pool for this market (0–100).
-     * Populated from the per-wallet /rewards/user/markets endpoint.
-     * Only available after epoch settlement (00:30 UTC); 0 during the day.
-     */
-    earningPercentage: numeric("earning_percentage").notNull().default("0"),
-    fetchedAt: timestamp("fetched_at", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    unique("uq_reward_earnings_market_date").on(table.marketId, table.date),
-    index("idx_reward_earnings_market_date").on(table.marketId, table.date),
-    index("idx_reward_earnings_date").on(table.date),
-  ],
 );
 
 // ─── market_configs ───────────────────────────────────────────────
@@ -421,29 +383,6 @@ export const scannerRunEvents = pgTable(
   (table) => [index("idx_scanner_run_events_timestamp").on(table.timestamp)],
 );
 
-// ─── reward:earnings-fetched ──────────────────────────────────────
-// Written once per day per market by the reward tracker engine.
-// Records actual USDC earned vs capital deployed for efficiency tracking.
-// NOTE: The rewardEarnings table (above) is the historical log; this event
-// table records every fetch event with its computed efficiency score.
-
-export const rewardEarningsFetchedEvents = pgTable(
-  "reward_earnings_fetched_events",
-  {
-    id: integer("id").primaryKey().generatedAlwaysAsIdentity(),
-    marketId: text("market_id").notNull(),
-    earnedUsdc: numeric("earned_usdc").notNull(),
-    totalEarnedEpoch: numeric("total_earned_epoch").notNull(),
-    /** efficiency = earnedUsdc / capitalDeployed. Higher = better ROI. */
-    efficiency: numeric("efficiency").notNull(),
-    timestamp: timestamp("timestamp", { withTimezone: true }).notNull().defaultNow(),
-  },
-  (table) => [
-    index("idx_reward_earnings_fetched_market").on(table.marketId),
-    index("idx_reward_earnings_fetched_timestamp").on(table.timestamp),
-  ],
-);
-
 // ─── schedule:pre-game-exit ───────────────────────────────────────
 // Written when the event schedule engine fires the pre-game exit signal.
 // Critical for debugging exit timing — confirms the bot pulled orders
@@ -507,7 +446,7 @@ export const scannerCandidates = pgTable(
      *   activated | already_active | updated | slots_full
      *   skipped_capital_too_low | skipped_starts_too_soon
      *   skipped_no_event_schedule | skipped_shield_unsatisfiable
-     *   skipped_midpoint_out_of_range | skipped_high_maker_fee
+     *   skipped_midpoint_out_of_range
      *   skipped_thin_dump_book | skipped_clob_failed | skipped_token_ids
      *   skipped_incomplete_volume_data
      */
@@ -642,6 +581,14 @@ export const botConfig = pgTable("bot_config", {
    * quoting" and "force unwind" use the same volatility-onset window.
    */
   _deprecatedPassiveUnwindTimeoutMs: integer("passive_unwind_timeout_ms"),
+  /**
+   * Pre-event FAK threshold in hours. When the unwind engine is holding a
+   * position and `now ≥ eventStart − threshold`, it abandons the passive
+   * ASK leg and FAKs the bid book. Independent of
+   * `skipMarketsStartingWithinHours` — that one gates new entries; this
+   * one gates exits. Null → fall back to the hardcoded default (8).
+   */
+  preEventFakThresholdHours: numeric("pre_event_fak_threshold_hours"),
 });
 
 // ─── Bot control (supervisor singleton) ──────────────────────────────────

@@ -9,6 +9,7 @@ import { createHttpClobAdapter } from "../adapters/http-clob";
 import { createChainAdapter } from "../adapters/chain";
 import { createDbAdapter } from "../adapters/db";
 import { createHttpRewardsAdapter } from "../adapters/http-rewards";
+import { createHttpGammaAdapter } from "../adapters/http-gamma";
 import { createEventLogger } from "../core/event-logger";
 import { createEventNotifier } from "../core/event-notifier";
 import { createNotifierFromEnv } from "../adapters/notifier";
@@ -20,7 +21,6 @@ import {
   createSnapshotEngine,
   createRewardScannerEngine,
   createEventScheduleEngine,
-  createRewardTrackerEngine,
   createUnwindEngine,
 } from "../engines";
 import type { Engine } from "../engines";
@@ -124,16 +124,19 @@ async function main(): Promise<void> {
   void notifier.notify("🚀 <b>Polymarket LP bot</b> started (paper)");
 
   // 7. Rewards adapter (real — needed to discover markets)
+  const gammaAdapter = createHttpGammaAdapter({
+    gammaUrl: config.api.gammaUrl,
+  });
   const rewardsAdapter = createHttpRewardsAdapter({
     apiConfig: config.api,
     clobAdapter: dryRunClob,
+    gammaAdapter,
     minRatePerDay: config.rewardScanner.minRatePerDay,
     allowedTagSlugs: config.rewardScanner.allowedTagSlugs,
     skipMarketsStartingWithinMs: config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,
     bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
     depthShieldMultiplier: config.lp.depthShieldMultiplier,
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
-    maxMakerFeeBps: config.rewardScanner.maxMakerFeeBps,
     stopLossThreshold: config.unwind.stopLossThreshold,
     askSideCapitalRatio: config.lp.askSideCapitalRatio,
     log: log.child("rewards"),
@@ -187,9 +190,9 @@ async function main(): Promise<void> {
       intervalMs: config.unwind.intervalMs,
       stopLossThreshold: config.unwind.stopLossThreshold,
       maxDumpSlippage: config.unwind.maxDumpSlippage,
-      // See src/index.ts — derived from the scanner's skip-quoting window.
+      // See src/index.ts — independent of the scanner's skip-quoting window.
       preEventFakBufferMs:
-        config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,
+        config.unwind.preEventFakThresholdHours * 60 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: config.unwind.fallbackAbsoluteTimeoutMs,
     }),
     createSnapshotEngine({ bus, store, db, log: log.child("snapshot") }),
@@ -213,15 +216,6 @@ async function main(): Promise<void> {
       chainAdapter: dryRunChain,
       getBook: (marketId) => dryRunDataFeedEngine.getBook(marketId),
       log: log.child("order-manager"),
-    }),
-    createRewardTrackerEngine({
-      bus,
-      store,
-      config,
-      rewardsAdapter,
-      clobAdapter: dryRunClob,
-      db,
-      log: log.child("reward-tracker"),
     }),
     createTickEngine({ bus, store, config, db, log: log.child("tick") }),
   ];

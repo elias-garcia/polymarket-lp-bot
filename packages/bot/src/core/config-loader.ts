@@ -63,11 +63,15 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
     unwind: {
       intervalMs: row.unwindIntervalMs,
       stopLossThreshold: n(row.stopLossThreshold),
+      // Pre-event FAK threshold (hours). Independent of the scanner's
+      // skip-quoting window so operators can hold positions closer to
+      // event start when stopLossThreshold already covers the downside.
+      // Null in DB → fall back to the hardcoded default.
+      preEventFakThresholdHours: row.preEventFakThresholdHours !== null
+                                  ? n(row.preEventFakThresholdHours)
+                                  : defaults.unwind.preEventFakThresholdHours,
       // Not persisted in the DB — always use hardcoded defaults. Surface
       // them via the dashboard when/if they need tuning without a redeploy.
-      // Note: the pre-event FAK buffer is NOT a separate knob; it's derived
-      // from rewardScanner.skipMarketsStartingWithinHours at startup so both
-      // the "stop quoting" and "force unwind" gates stay in lockstep.
       maxDumpSlippage: defaults.unwind.maxDumpSlippage,
       fallbackAbsoluteTimeoutMs: defaults.unwind.fallbackAbsoluteTimeoutMs,
     },
@@ -90,7 +94,6 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
                                       ? n(row.skipMarketsStartingWithinHours)
                                       : defaults.rewardScanner.skipMarketsStartingWithinHours,
       absentScanTolerance:          row.absentScanTolerance          ?? defaults.rewardScanner.absentScanTolerance,
-      maxMakerFeeBps:               row.maxMakerFeeBps               ?? defaults.rewardScanner.maxMakerFeeBps,
       hysteresisMarginPct:          row.hysteresisMarginPct !== null
                                       ? n(row.hysteresisMarginPct)
                                       : defaults.rewardScanner.hysteresisMarginPct,
@@ -129,10 +132,10 @@ export function configToDbInsert(config: Config): BotConfigInsert {
     allowedTagSlugs:               JSON.stringify(config.rewardScanner.allowedTagSlugs),
     skipMarketsStartingWithinHours: s(config.rewardScanner.skipMarketsStartingWithinHours),
     absentScanTolerance:            config.rewardScanner.absentScanTolerance,
-    maxMakerFeeBps:                 config.rewardScanner.maxMakerFeeBps,
     hysteresisMarginPct:            s(config.rewardScanner.hysteresisMarginPct),
-    tickIntervalMs:           config.tickIntervalMs,
-    unwindIntervalMs:         config.unwind.intervalMs,
-    periodicRepostIntervalMs: config.lp.periodicRepost.intervalMs,
+    tickIntervalMs:             config.tickIntervalMs,
+    unwindIntervalMs:           config.unwind.intervalMs,
+    periodicRepostIntervalMs:   config.lp.periodicRepost.intervalMs,
+    preEventFakThresholdHours:  s(config.unwind.preEventFakThresholdHours),
   };
 }

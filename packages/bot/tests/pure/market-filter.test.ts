@@ -6,7 +6,6 @@ import {
   checkCapitalSufficiency,
   isEventScheduled,
   isEventNotStartingTooSoon,
-  isMakerFeeAcceptable,
   canEvictByScore,
 } from "../../src/pure/market-filter";
 
@@ -156,25 +155,6 @@ describe("isEventNotStartingTooSoon", () => {
     // 1 ms in the past → too soon
     const past = new Date(now - 1).toISOString();
     expect(isEventNotStartingTooSoon(past, 0, now)).toBe(false);
-  });
-});
-
-// ── isMakerFeeAcceptable ──────────────────────────────────────────────────────
-
-describe("isMakerFeeAcceptable", () => {
-  it("returns true when maxBps is very large (effectively no cap)", () => {
-    expect(isMakerFeeAcceptable(1000, 10_000)).toBe(true);
-    expect(isMakerFeeAcceptable(0, 10_000)).toBe(true);
-  });
-
-  it("returns true when fee is at or below the cap", () => {
-    expect(isMakerFeeAcceptable(0, 50)).toBe(true);
-    expect(isMakerFeeAcceptable(50, 50)).toBe(true);
-  });
-
-  it("returns false when fee exceeds the cap", () => {
-    expect(isMakerFeeAcceptable(51, 50)).toBe(false);
-    expect(isMakerFeeAcceptable(1000, 50)).toBe(false);
   });
 });
 

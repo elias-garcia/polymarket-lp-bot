@@ -577,6 +577,377 @@ describe("unwind-engine decision logic", () => {
     await engine.stop();
   });
 
+  it("forced exit: FAK limit clamps to safety floor (worst bid below floor never reaches the wire)", async () => {
+    // The strict invariant of the new design: regardless of why Phase 2
+    // fired (panic / pre-event / market-removed), the FAK is always
+    // signed at a limit ≥ avgFillPrice × (1 − stopLoss − slippage). The
+    // exchange refuses to fill below the limit, so the worst-case
+    // realized average is bounded.
+    //
+    // Position: 10 tokens at $0.50. stopLoss 0.05, slippage 0.10 →
+    // safetyFloor $0.425. Book has bestBid $0.50 (passes upstream
+    // refusal) followed by a deep $0.20 level. Without the floor clamp
+    // the FAK limit would be `worstBid` = $0.20; with it the limit is
+    // $0.425. Asserts the actual price the FAK was signed at.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(makePosition({ avgFillPrice: 0.5, size: 10 }));
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [
+        { price: 0.5, size: 1 },
+        { price: 0.2, size: 100 },
+      ],
+      asks: [{ price: 0.55, size: 500 }],
+      timestamp: new Date(),
+    }));
+
+    let signedPrice: number | undefined;
+    const signOrder = vi.fn(async (req: { price: number }) => {
+      signedPrice = req.price;
+      return signedOrder();
+    });
+    const postOrder = vi.fn(async () => ({
+      orderId: "fak_clamped",
+      status: "matched",
+      makingAmount: 1,
+      takingAmount: 0.5,
+      transactionsHashes: ["0xclamp"],
+    }));
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.1,
+      preEventFakBufferMs: 0, // forced exit on every tick
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(signOrder).toHaveBeenCalledTimes(1);
+    expect(signedPrice).toBeDefined();
+    // Limit clamps to safety floor ($0.425), then ceilToTick rounds it
+    // UP to the next $0.01 tick → $0.43. Critically, NOT $0.20 (the
+    // worst bid) and NOT below the floor.
+    expect(signedPrice!).toBeCloseTo(0.43, 5);
+    expect(signedPrice!).toBeGreaterThanOrEqual(0.425);
+
+    await engine.stop();
+  });
+
+  it("FAK success emits order:placed so fill-handler can route the resulting fill", async () => {
+    // The fill-handler's placedOrders map needs every bot-posted order
+    // — including FAK takers — so the WS trade event for a Phase-2
+    // sweep gets attributed to us correctly.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(makePosition({ avgFillPrice: 0.5 }));
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [{ price: 0.48, size: 500 }],
+      asks: [{ price: 0.52, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn(async () => ({
+      orderId: "fak_emitted",
+      status: "matched",
+      makingAmount: 10,
+      takingAmount: 4.8,
+      transactionsHashes: ["0xfak"],
+    }));
+    const signOrder = vi.fn(async () => signedOrder());
+    const notify = vi.fn(async () => {});
+
+    const placed = vi.fn();
+    bus.on("order:placed", placed);
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.5,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(placed).toHaveBeenCalledOnce();
+    const evt = placed.mock.calls[0]![0] as { orderId: string; side: string; tokenId: string };
+    expect(evt.orderId).toBe("fak_emitted");
+    expect(evt.side).toBe("SELL");
+    expect(evt.tokenId).toBe(TOKEN_ID);
+
+    await engine.stop();
+  });
+
+  it("sub-minimum position: skips Phase 1, forces Phase 2 FAK, applies safety floor", async () => {
+    // Polymarket's `minimum_order_size` constrains MAKER orders only.
+    // A 2.78-share position can't be sold via a passive ASK (Phase 1
+    // would post a maker SELL of 2.78 < minOrderSize → exchange rejects)
+    // but CAN be sold via a FAK (taker, no minimum). The unwind engine
+    // detects this and routes straight to Phase 2.
+    //
+    // No event timer fires here (eventStartTime is null, fallback is 1 year),
+    // no panic (book above stop-loss). The ONLY reason Phase 2 runs is
+    // `dumpSize < minOrderSize`.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makePosition({
+        avgFillPrice: 0.4,
+        size: 2.783332,        // sub-minimum
+        minOrderSize: 5,        // CLOB default for this market
+        firstFilledAt: new Date(),
+      }),
+      { eventStartTime: null },
+    );
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [{ price: 0.39, size: 1000 }],   // healthy bestBid above floor
+      asks: [{ price: 0.42, size: 500 }],
+      timestamp: new Date(),
+    }));
+    let signedSize: number | undefined;
+    const signOrder = vi.fn(async (req: { size: number }) => {
+      signedSize = req.size;
+      return signedOrder();
+    });
+    const postOrder = vi.fn(async () => ({
+      orderId: "fak_subminimum",
+      status: "matched",
+      makingAmount: 2.78,
+      takingAmount: 2.78 * 0.39,
+      transactionsHashes: ["0xsubmin"],
+    }));
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.10,
+      // Phase 1 is enabled (preEventFakBufferMs > 0), event is null, fallback is 1 year.
+      // None of the "normal" Phase-2 triggers fire.
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 365 * 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // FAK was signed at the sub-minimum size (the exchange accepts this
+    // for takers).
+    expect(signOrder).toHaveBeenCalledTimes(1);
+    expect(postOrder).toHaveBeenCalledTimes(1);
+    expect(signedSize).toBeCloseTo(2.78, 2);
+
+    await engine.stop();
+  });
+
+  it("sub-minimum position + book below floor: held by floor (still safe, not silently stuck)", async () => {
+    // Same setup as above but with a hostile book (bestBid below safety
+    // floor). The force-FAK path STILL applies the safety-floor invariant.
+    // selectDumpPrice refuses, fakHeldByFloor streak counts up, and the
+    // operator gets the `⏸️ FAK held` alert after 3 ticks. No catastrophic
+    // sub-minimum dump.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makePosition({
+        avgFillPrice: 0.4,
+        size: 2.783332,
+        minOrderSize: 5,
+        firstFilledAt: new Date(),
+      }),
+      { eventStartTime: null },
+    );
+    const log = makeLog();
+
+    // Floor = 0.4 × 0.85 = 0.34. bestBid 0.30 < 0.34 → refuse.
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [{ price: 0.30, size: 1000 }],
+      asks: [{ price: 0.42, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const signOrder = vi.fn(async () => signedOrder());
+    const postOrder = vi.fn();
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.10,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 365 * 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+
+    // Tick 1, 2, 3 — silent until threshold.
+    for (let i = 0; i < 3; i++) {
+      await vi.advanceTimersByTimeAsync(50);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+
+    // No FAK was signed (held by floor).
+    expect(signOrder).not.toHaveBeenCalled();
+    expect(postOrder).not.toHaveBeenCalled();
+    // Operator alert fires once after 3 refusals.
+    const errors = errorNotifyCalls(notify);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!).toMatch(/FAK held/);
+
+    await engine.stop();
+  });
+
+  it("above-minimum position: still uses Phase 1 (passive ASK), no force-FAK", async () => {
+    // Make sure the force-FAK path doesn't kick in for normal-sized
+    // positions. A 50-share position with minOrderSize 5 should post a
+    // passive ASK on the first tick — the existing Phase-1 flow.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makePosition({
+        avgFillPrice: 0.4,
+        size: 50,
+        minOrderSize: 5,
+        firstFilledAt: new Date(),
+      }),
+      { eventStartTime: null },
+    );
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [{ price: 0.39, size: 1000 }],
+      asks: [{ price: 0.42, size: 500 }],
+      timestamp: new Date(),
+    }));
+    let signedOrderType: string | undefined;
+    const signOrder = vi.fn(async () => signedOrder());
+    const postOrder = vi.fn(async (req: { orderType: string }) => {
+      signedOrderType = req.orderType;
+      return {
+        orderId: "passive_ok",
+        status: "live",
+        makingAmount: 0,
+        takingAmount: 0,
+        transactionsHashes: [],
+      };
+    });
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.10,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 365 * 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(postOrder).toHaveBeenCalledTimes(1);
+    expect(signedOrderType).toBe("GTC");
+
+    await engine.stop();
+  });
+
+  it("zero-size position (after grid floor): silently skipped — nothing to sell", async () => {
+    // If the size rounds to zero on the maker-accuracy grid (e.g.,
+    // tickSize 0.01 → 2-decimal size grid, position 0.001 floors to 0)
+    // the unwind has nothing to sell. Skip without trying to post.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makePosition({
+        avgFillPrice: 0.4,
+        size: 0.001,
+        tickSize: 0.01,
+        minOrderSize: 5,
+      }),
+    );
+    const log = makeLog();
+
+    const getOrderbook = vi.fn();
+    const postOrder = vi.fn();
+    const signOrder = vi.fn();
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.10,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+
+    // Nothing was attempted — getOrderbook never called because we
+    // returned early on dumpSize === 0.
+    expect(getOrderbook).not.toHaveBeenCalled();
+    expect(signOrder).not.toHaveBeenCalled();
+    expect(postOrder).not.toHaveBeenCalled();
+
+    await engine.stop();
+  });
+
   it("inFlightUnwinds gate: a second tick during a slow POST does not double-submit", async () => {
     const bus = new EventEmitter<BotEvents>();
     const store = makeStore(makePosition());

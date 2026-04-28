@@ -6,13 +6,25 @@ import type { MarketId } from "../domain/market";
 import type { OrderId, ActiveOrder } from "../domain/order";
 import type { Config, LpMarketConfig } from "../domain/config";
 import type { OpenPosition } from "../domain/position";
+import { floorDumpSize } from "../pure/dump";
 
 /**
- * Per-position dust threshold is now carried on `OpenPosition.minOrderSize`
- * (captured at fill time from the CLOB market config). Once the remaining
- * size falls below that floor the entry is dropped from `openPositions` —
- * the exchange would reject any further FAK SELL on it, so retrying would
- * just spam the logs and Telegram alerts.
+ * Per-position drop threshold lives in the maker-accuracy grid, not in
+ * `minOrderSize`. Polymarket's `minimum_order_size` constrains MAKER
+ * orders only — taker (FAK) orders accept any size down to the
+ * exchange's amount-precision floor. So the unwind engine can keep
+ * draining a sub-`minOrderSize` residual via FAK; the reducer must
+ * keep that position tracked so the engine has something to act on.
+ *
+ * The actual unsellable threshold is "residual rounds to zero on the
+ * exchange's amount-precision grid" — which is exactly what
+ * `floorDumpSize(remaining, tickSize)` returns. When it floors to zero,
+ * no FAK can be posted and there's nothing more the bot can do.
+ *
+ * Earlier versions dropped on `< minOrderSize`; that was correct under
+ * the (wrong) assumption that FAKs require the maker minimum. After
+ * the bot was demonstrated to FAK sub-minimum positions in production
+ * via the Polymarket UI, the drop semantics moved to the grid floor.
  */
 
 // ─── Factory Functions ────────────────────────────────────────────
@@ -63,11 +75,21 @@ export type Reducer<E extends keyof BotEvents> = (
 /**
  * order:filled reducer (LP version).
  *
- * Removes the filled order from activeOrders and updates fill metrics.
- * The LP bot is BUY-only: a fill means either a resting BUY matched
- * (acquired YES inventory) or — rare — a cross-spread taker match on
- * negRisk. Either way the market is immediately fill-tripped and dumped
- * via FAK, so state doesn't track token balances.
+ * Decrements `activeOrders[orderId].size` by `filledSize` and updates
+ * fill metrics. Only removes the entry when the residual drops to/below
+ * dust — partial fills leave the order tracked at its reduced size so
+ * downstream consumers (cancel-on-FILL_TRIPPED, periodic repost,
+ * dashboard) see an accurate picture of what's actually live on the
+ * exchange.
+ *
+ * Bug context: an earlier version called `removeOrder` unconditionally
+ * on every fill, on the (wrong) assumption that every fill was a full
+ * match and the market would trip immediately. Partial fills broke
+ * this — the residual stayed live on the exchange but local state
+ * forgot about it, so `cancelAllLpForMarket` on FILL_TRIPPED found
+ * `activeOrders[..]` empty and silently no-op'd. The reducer is the
+ * single source of truth here; if it lies, every downstream safety
+ * check that reads from it is defeated.
  */
 export const reduceOrderFilled: Reducer<"order:filled"> = (state, payload, _config) => {
   const market = getMarket(state, payload.marketId);
@@ -95,9 +117,31 @@ export const reduceOrderFilled: Reducer<"order:filled"> = (state, payload, _conf
     totalFilledSize: market.fillMetrics.totalFilledSize + payload.filledSize,
   };
 
+  // Partial-fill aware: subtract filledSize from the existing order's
+  // remaining size. If the residual is below dust the order is fully
+  // consumed — drop it. Otherwise keep it tracked at the reduced size.
+  // The 1e-9 epsilon absorbs IEEE-754 noise that accumulates when an
+  // order is matched in many small partial fills.
+  const existing = market.activeOrders[payload.orderId];
+  const newActiveOrders =
+    existing === undefined
+      ? // Order isn't in our local map — happens for external-taker
+        // fills (case 3 in fill-handler) where we never placed an order
+        // ourselves. Nothing to update here; activeOrders unchanged.
+        market.activeOrders
+      : existing.size - payload.filledSize > 1e-9
+        ? {
+            ...market.activeOrders,
+            [payload.orderId]: {
+              ...existing,
+              size: existing.size - payload.filledSize,
+            },
+          }
+        : removeOrder(market.activeOrders, payload.orderId);
+
   const updatedMarket: MarketState = {
     ...market,
-    activeOrders: removeOrder(market.activeOrders, payload.orderId),
+    activeOrders: newActiveOrders,
     fillMetrics: updatedFillMetrics,
   };
 
@@ -165,13 +209,31 @@ export const reduceOrderCancelled: Reducer<"order:cancelled"> = (state, payload)
 /**
  * market:phase-changed reducer.
  *
- * Updates the market phase (ELIGIBLE → ACTIVE → DISABLED).
+ * Updates the market phase (ELIGIBLE → ACTIVE → DISABLED) — with one
+ * structural exception: **FILL_TRIPPED is a terminal state**. Once a
+ * market has been filled (event emitted by the fill-handler), it stays
+ * locked out for the lifetime of the bot AND across restarts (the DB
+ * persistence is enforced separately by `updateMarketConfigStatus` and
+ * `upsertMarketConfig`). The bot never re-quotes a market that has
+ * been filled — this prevents fill-then-refill churn loops, accepts
+ * dust as cost-of-business, and keeps cross-restart behavior
+ * consistent with operator expectations.
+ *
+ * The only allowed self-transition for FILL_TRIPPED is FILL_TRIPPED →
+ * FILL_TRIPPED (idempotent re-affirmation, e.g., during rehydration).
+ * Any attempt to transition OUT is silently dropped: returning the
+ * unchanged state is safer than throwing because phase events fan out
+ * from many sources (fill-handler, event-schedule, market:removed) and
+ * a thrown reducer would crash the whole bus dispatch.
  */
 export const reduceMarketPhaseChanged: Reducer<"market:phase-changed"> = (
   state,
   payload,
 ) => {
   const market = getMarket(state, payload.marketId);
+  if (market.phase === "FILL_TRIPPED" && payload.newPhase !== "FILL_TRIPPED") {
+    return state;
+  }
   return setMarket(state, payload.marketId, {
     ...market,
     phase: payload.newPhase,
@@ -402,10 +464,18 @@ export const reducePositionDumped: Reducer<"position:dumped"> = (state, payload)
 
   const remaining = existing.size - payload.size;
 
-  // Drop the entry once the remainder can no longer meet the exchange's
-  // minOrderSize — any further FAK would be rejected. minOrderSize is the
-  // authoritative floor; sub-token residuals fall through this trivially.
-  if (remaining < existing.minOrderSize) {
+  // Drop the entry only when the residual rounds to zero on the
+  // exchange's amount-precision grid — i.e., the smallest order the
+  // bot could possibly post is zero. Sub-`minOrderSize` residuals that
+  // are still positive on the grid stay tracked; the unwind engine's
+  // force-FAK path (Bug B) drains them as takers, and Polymarket
+  // accepts FAKs below `minimum_order_size`.
+  //
+  // For the typical tickSize 0.01 (2-decimal size grid) this means a
+  // residual ≥ 0.01 stays tracked; sub-grid dust (e.g., 0.003 from a
+  // manual-UI 2-decimal-rounded sell) drops cleanly because the bot
+  // couldn't have posted an order for it anyway.
+  if (floorDumpSize(remaining, existing.tickSize) <= 0) {
     const { [payload.tokenId]: _drained, ...rest } = state.openPositions;
     return { ...state, openPositions: rest };
   }

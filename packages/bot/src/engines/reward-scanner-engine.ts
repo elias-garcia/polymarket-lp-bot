@@ -241,8 +241,6 @@ export function createRewardScannerEngine({
         outcomeDetail = "insufficient in-zone bid depth";
       } else if (sk.reason === "zone_too_narrow") {
         outcomeDetail = "bid-ask spread exceeds 2× rewards max-spread";
-      } else if (sk.reason === "high_maker_fee" && sk.makerFeeRate !== undefined) {
-        outcomeDetail = `${sk.makerFeeRate} bps (${(sk.makerFeeRate / 100).toFixed(1)}%)`;
       } else if (sk.reason === "clob_failed" && sk.clobError !== undefined) {
         outcomeDetail = sk.clobError;
       } else if (sk.reason === "thin_dump_book") {

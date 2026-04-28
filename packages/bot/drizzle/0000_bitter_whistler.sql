@@ -19,7 +19,8 @@ CREATE TABLE "bot_config" (
 	"hysteresis_margin_pct" numeric,
 	"tick_interval_ms" integer NOT NULL,
 	"unwind_interval_ms" integer NOT NULL,
-	"passive_unwind_timeout_ms" integer
+	"passive_unwind_timeout_ms" integer,
+	"pre_event_fak_threshold_hours" numeric
 );
 --> statement-breakpoint
 CREATE TABLE "bot_control" (
@@ -33,8 +34,8 @@ CREATE TABLE "bot_control" (
 	"updated_at" timestamp with time zone NOT NULL
 );
 --> statement-breakpoint
-CREATE TABLE "fill_events" (
-	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "fill_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
+CREATE TABLE "order_executions" (
+	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "order_executions_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
 	"order_id" text NOT NULL,
 	"market_id" text NOT NULL,
 	"token_id" text NOT NULL,
@@ -79,10 +80,11 @@ CREATE TABLE "market_configs" (
 	"reward_score" numeric DEFAULT '0' NOT NULL,
 	"max_position" integer NOT NULL,
 	"event_start_time" text,
+	"event_slug" text,
 	"neg_risk" boolean DEFAULT false NOT NULL,
 	"neg_risk_market_id" text,
 	"maker_fee_rate" integer DEFAULT 0 NOT NULL,
-	"bid_vol_24h" numeric DEFAULT '0' NOT NULL,
+	"bid_vol_12h" numeric DEFAULT '0' NOT NULL,
 	"market_share_factor" numeric DEFAULT '0' NOT NULL,
 	"composite_score" numeric DEFAULT '0' NOT NULL,
 	"status" text DEFAULT 'eligible' NOT NULL,
@@ -165,28 +167,6 @@ CREATE TABLE "position_opened_events" (
 	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
 );
 --> statement-breakpoint
-CREATE TABLE "reward_earnings" (
-	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "reward_earnings_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
-	"market_id" text NOT NULL,
-	"date" text NOT NULL,
-	"rewards_usdc" numeric DEFAULT '0' NOT NULL,
-	"rate_per_day" numeric DEFAULT '0' NOT NULL,
-	"capital_deployed" numeric DEFAULT '0' NOT NULL,
-	"efficiency" numeric DEFAULT '0' NOT NULL,
-	"earning_percentage" numeric DEFAULT '0' NOT NULL,
-	"fetched_at" timestamp with time zone DEFAULT now() NOT NULL,
-	CONSTRAINT "uq_reward_earnings_market_date" UNIQUE("market_id","date")
-);
---> statement-breakpoint
-CREATE TABLE "reward_earnings_fetched_events" (
-	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "reward_earnings_fetched_events_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
-	"market_id" text NOT NULL,
-	"earned_usdc" numeric NOT NULL,
-	"total_earned_epoch" numeric NOT NULL,
-	"efficiency" numeric NOT NULL,
-	"timestamp" timestamp with time zone DEFAULT now() NOT NULL
-);
---> statement-breakpoint
 CREATE TABLE "scanner_candidates" (
 	"id" integer PRIMARY KEY GENERATED ALWAYS AS IDENTITY (sequence name "scanner_candidates_id_seq" INCREMENT BY 1 MINVALUE 1 MAXVALUE 2147483647 START WITH 1 CACHE 1),
 	"scanned_at" timestamp with time zone NOT NULL,
@@ -202,18 +182,18 @@ CREATE TABLE "scanner_candidates" (
 	"event_start_time" text,
 	"min_order_size" integer,
 	"volume_24h" numeric DEFAULT '0' NOT NULL,
-	"bid_vol_24h" numeric DEFAULT '0' NOT NULL,
-	"depth_bid_usdc" numeric DEFAULT '0' NOT NULL,
-	"depth_ask_usdc" numeric DEFAULT '0' NOT NULL,
-	"queue_ahead_usdc" numeric DEFAULT '0' NOT NULL,
-	"fill_risk" numeric DEFAULT '0' NOT NULL,
-	"market_share_factor" numeric DEFAULT '0' NOT NULL,
-	"expected_daily_reward" numeric DEFAULT '0' NOT NULL,
-	"expected_fills_per_day" numeric DEFAULT '0' NOT NULL,
-	"dump_cost_per_day" numeric DEFAULT '0' NOT NULL,
-	"fee_cost_per_day" numeric DEFAULT '0' NOT NULL,
-	"composite_score" numeric DEFAULT '0' NOT NULL,
-	"shield_usdc" numeric DEFAULT '0' NOT NULL
+	"bid_vol_12h" numeric,
+	"depth_bid_usdc" numeric,
+	"depth_ask_usdc" numeric,
+	"queue_ahead_usdc" numeric,
+	"fill_risk" numeric,
+	"market_share_factor" numeric,
+	"expected_daily_reward" numeric,
+	"expected_fills_per_day" numeric,
+	"dump_cost_per_day" numeric,
+	"fee_cost_per_day" numeric,
+	"composite_score" numeric,
+	"shield_usdc" numeric
 );
 --> statement-breakpoint
 CREATE TABLE "scanner_run_events" (
@@ -272,9 +252,9 @@ CREATE TABLE "wallet_credentials" (
 	"updated_at" timestamp with time zone NOT NULL
 );
 --> statement-breakpoint
-CREATE INDEX "idx_fill_events_market" ON "fill_events" USING btree ("market_id");--> statement-breakpoint
-CREATE INDEX "idx_fill_events_order" ON "fill_events" USING btree ("order_id");--> statement-breakpoint
-CREATE INDEX "idx_fill_events_timestamp" ON "fill_events" USING btree ("timestamp");--> statement-breakpoint
+CREATE INDEX "idx_order_executions_market" ON "order_executions" USING btree ("market_id");--> statement-breakpoint
+CREATE INDEX "idx_order_executions_order" ON "order_executions" USING btree ("order_id");--> statement-breakpoint
+CREATE INDEX "idx_order_executions_timestamp" ON "order_executions" USING btree ("timestamp");--> statement-breakpoint
 CREATE INDEX "idx_lp_dump_completed_market" ON "lp_dump_completed_events" USING btree ("market_id");--> statement-breakpoint
 CREATE INDEX "idx_lp_dump_completed_timestamp" ON "lp_dump_completed_events" USING btree ("timestamp");--> statement-breakpoint
 CREATE INDEX "idx_lp_spread_events_market" ON "lp_spread_events" USING btree ("market_id");--> statement-breakpoint
@@ -292,10 +272,6 @@ CREATE INDEX "idx_position_dumped_timestamp" ON "position_dumped_events" USING b
 CREATE INDEX "idx_position_opened_token" ON "position_opened_events" USING btree ("token_id");--> statement-breakpoint
 CREATE INDEX "idx_position_opened_market" ON "position_opened_events" USING btree ("market_id");--> statement-breakpoint
 CREATE INDEX "idx_position_opened_timestamp" ON "position_opened_events" USING btree ("timestamp");--> statement-breakpoint
-CREATE INDEX "idx_reward_earnings_market_date" ON "reward_earnings" USING btree ("market_id","date");--> statement-breakpoint
-CREATE INDEX "idx_reward_earnings_date" ON "reward_earnings" USING btree ("date");--> statement-breakpoint
-CREATE INDEX "idx_reward_earnings_fetched_market" ON "reward_earnings_fetched_events" USING btree ("market_id");--> statement-breakpoint
-CREATE INDEX "idx_reward_earnings_fetched_timestamp" ON "reward_earnings_fetched_events" USING btree ("timestamp");--> statement-breakpoint
 CREATE INDEX "idx_scanner_candidates_scanned_at" ON "scanner_candidates" USING btree ("scanned_at");--> statement-breakpoint
 CREATE INDEX "idx_scanner_candidates_market" ON "scanner_candidates" USING btree ("market_id");--> statement-breakpoint
 CREATE INDEX "idx_scanner_run_events_timestamp" ON "scanner_run_events" USING btree ("timestamp");--> statement-breakpoint

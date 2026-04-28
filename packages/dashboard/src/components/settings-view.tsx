@@ -34,11 +34,11 @@ type ConfigRow = {
   allowedTagSlugs: string | null;
   skipMarketsStartingWithinHours: string | null;
   absentScanTolerance: number | null;
-  maxMakerFeeBps: number | null;
   hysteresisMarginPct: string | null;
   tickIntervalMs: number | null;
   unwindIntervalMs: number | null;
   periodicRepostIntervalMs: number | null;
+  preEventFakThresholdHours: string | null;
 };
 
 type ControlRow = {
@@ -70,11 +70,11 @@ const EMPTY: ConfigRow = {
   allowedTagSlugs: null,
   skipMarketsStartingWithinHours: null,
   absentScanTolerance: null,
-  maxMakerFeeBps: null,
   hysteresisMarginPct: null,
   tickIntervalMs: null,
   unwindIntervalMs: null,
   periodicRepostIntervalMs: null,
+  preEventFakThresholdHours: null,
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -338,11 +338,6 @@ export function SettingsView(): React.JSX.Element {
       if (v === null || v === undefined || v === "" || val < min || val > max)
         errs[key] = `${label} must be between ${min} and ${max}`;
     };
-    const excl = (key: string, v: string | null | number | undefined, min: number, max: number, label: string) => {
-      const val = n(v);
-      if (v === null || v === undefined || v === "" || val <= min || val >= max)
-        errs[key] = `${label} must be between ${min} and ${max} (exclusive)`;
-    };
 
     pos("depthShieldMultiplier",       form.depthShieldMultiplier,       "Depth shield multiplier");
     pos("depthShieldMinUsdc",          form.depthShieldMinUsdc,          "Depth shield min");
@@ -354,10 +349,20 @@ export function SettingsView(): React.JSX.Element {
     gte("maxActiveMarkets",            form.maxActiveMarkets,  1,        "Max active markets");
     gte("skipMarketsStartingWithinHours", form.skipMarketsStartingWithinHours, 0, "Skip markets starting within");
     gte("absentScanTolerance",         form.absentScanTolerance, 1,      "Absent scan tolerance");
-    range("maxMakerFeeBps",            form.maxMakerFeeBps,   0, 10000,  "Max maker fee");
     range("hysteresisMarginPct",       form.hysteresisMarginPct, 0, 100, "Hysteresis margin");
     pos("tickIntervalMs",              form.tickIntervalMs,              "Tick interval");
     pos("unwindIntervalMs",            form.unwindIntervalMs,            "Unwind interval");
+
+    // Pre-event FAK threshold: empty/null = use default, 0 = gate disabled,
+    // otherwise must be a non-negative number ≤ 48 (anything beyond a couple
+    // of days is meaningless because positions are time-bounded by
+    // fallbackAbsoluteTimeoutMs anyway).
+    if (form.preEventFakThresholdHours !== null && form.preEventFakThresholdHours !== "") {
+      const v = Number(form.preEventFakThresholdHours);
+      if (Number.isNaN(v) || v < 0 || v > 48) {
+        errs["preEventFakThresholdHours"] = "Pre-event FAK threshold must be between 0 and 48 hours";
+      }
+    }
 
     // Periodic repost: null/empty = use default, 0 = disabled, otherwise must be >=1000ms.
     if (form.periodicRepostIntervalMs !== null && form.periodicRepostIntervalMs !== undefined) {
@@ -626,14 +631,6 @@ export function SettingsView(): React.JSX.Element {
               value={form.absentScanTolerance ?? ""} onChange={numField("absentScanTolerance")} placeholder="—" />
           </Field>
           <Field
-            label="Max maker fee (bps)"
-            hint="Maximum maker fee a market can charge before it is skipped. Reward markets usually have 0 bps."
-            error={errors["maxMakerFeeBps"]}
-          >
-            <input className={inputCls} type="number" step="1" min="0" max="10000"
-              value={form.maxMakerFeeBps ?? ""} onChange={numField("maxMakerFeeBps")} placeholder="—" />
-          </Field>
-          <Field
             label="Hysteresis margin (%)"
             hint="Buffer around the activation threshold to reduce add/remove churn. A market must exceed minRatePerDay by this margin to enter, and fall below by this margin to be removed."
             error={errors["hysteresisMarginPct"]}
@@ -683,6 +680,14 @@ export function SettingsView(): React.JSX.Element {
           >
             <input className={inputCls} type="number" step="any" min="0.001" max="1" required
               value={form.stopLossThreshold} onChange={str("stopLossThreshold")} placeholder="0.05" />
+          </Field>
+          <Field
+            label="Pre-event FAK threshold (hours)"
+            hint="When an open position's market starts within this many hours, the unwind engine abandons the passive ASK and FAKs the bid book. Independent of the scanner's skip-quoting window — set this lower than that one to hold positions closer to event start (relying on the stop-loss above for downside protection). 0 disables this gate entirely (Phase 2 then fires only on stop-loss / market-removed / shutdown)."
+            error={errors["preEventFakThresholdHours"]}
+          >
+            <input className={inputCls} type="number" step="any" min="0" max="48"
+              value={form.preEventFakThresholdHours ?? ""} onChange={str("preEventFakThresholdHours")} placeholder="8" />
           </Field>
         </Section>
 

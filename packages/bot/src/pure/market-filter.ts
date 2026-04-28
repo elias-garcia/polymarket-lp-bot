@@ -105,19 +105,6 @@ export function isEventNotStartingTooSoon(
   return startMs - now >= thresholdMs;
 }
 
-/**
- * Returns true when the market's maker fee rate is at or below `maxBps`.
- *
- * `makerFeeRate` is in basis points (e.g. 0 for 0 bps, 1000 for 10 %).
- * Use a high `maxBps` (e.g. 10_000 = 100%) to accept markets at any fee rate.
- */
-export function isMakerFeeAcceptable(
-  makerFeeRate: number,
-  maxBps: number,
-): boolean {
-  return makerFeeRate <= maxBps;
-}
-
 // ── Hysteresis predicates (scan-time anti-churn guards) ──────────────────────
 // Used by the scanner engine to avoid rotating actives on noisy score changes.
 // Each predicate is a tiny pure decision; the engine composes them around its

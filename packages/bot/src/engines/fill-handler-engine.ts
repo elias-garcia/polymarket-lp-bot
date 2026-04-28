@@ -257,8 +257,12 @@ export function createFillHandlerEngine({
       price = agg.size > 0 ? agg.price : msg.price;
       orderId = msg.taker_order_id;
       role = "taker";
-      ourUuid = ourUuid ?? msg.owner;
-    } else if (ourUuid !== undefined && msg.owner === ourUuid) {
+      // Bootstrap ourUuid: prod payloads carry the taker UUID in either
+      // `owner` or `trade_owner`. Per the WS docs both name the taker; we
+      // accept whichever is populated so the lazy cache works on real
+      // payloads.
+      ourUuid = ourUuid ?? msg.owner ?? msg.trade_owner;
+    } else if (ourUuid !== undefined && (msg.owner === ourUuid || msg.trade_owner === ourUuid)) {
       // Case 3 — we are the taker on an order we didn't place ourselves.
       // The Polymarket UI uses the same wallet/api-key, so a manual sell
       // there shows up here. Trust msg.market because we ARE the taker;

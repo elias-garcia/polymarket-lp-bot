@@ -44,18 +44,21 @@ export const config: Config = {
     // — maker rebates net them out on our LP flow.
     // Also used by the scanner for expected-cost ranking and by the cockpit
     // card to display the FAK P&L scenario.
-    stopLossThreshold: 0.1,
+    stopLossThreshold: 0.075,
 
     // Execution slippage tolerance past the stop-loss trigger. When a
     // stop-loss-triggered FAK would clear below fillPrice × (1 − stopLoss −
     // maxDumpSlippage), the dump refuses this tick and waits. Forced-exit
     // paths (pre-event, market-removed, fallback) bypass this check.
-    maxDumpSlippage: 0.05,
+    maxDumpSlippage: 0.01,
 
-    // Pre-event FAK trigger is derived from rewardScanner.skipMarkets-
-    // StartingWithinHours at startup — both the "stop quoting" scanner gate
-    // and the unwind force-FAK gate measure the same volatility-onset window.
-    //
+    // Independent pre-event FAK threshold for open positions. Defaults to
+    // the same value as `rewardScanner.skipMarketsStartingWithinHours` so
+    // legacy single-knob behaviour is preserved on first boot, but the
+    // dashboard can tune this lower (e.g. 2–4) when stopLossThreshold is
+    // doing the heavy lifting on adverse-move protection.
+    preEventFakThresholdHours: 4,
+
     // Fallback cap for markets with no eventStartTime (should basically
     // never fire — LP reward markets all carry event times).
     fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
@@ -97,15 +100,15 @@ export const config: Config = {
     // Prevents transient API blips from cancelling orders unnecessarily.
     absentScanTolerance: 3,
 
-    // All genuine LP reward markets carry 0 bps maker fees.
-    // Any non-zero value is an anomaly — skip it to avoid paying fees on fills.
-    maxMakerFeeBps: 1000,
-
     // Challenger must beat incumbent by 15% of score to evict it.
     hysteresisMarginPct: 50,
   },
 
   // ─── API ─────────────────────────────────────────────────────────
+  // Production hosts. As of the April 28 2026 cutover these serve v2;
+  // the staging hosts (`clob-v2.polymarket.com`, `ws-subscriptions-clob-v2…`)
+  // were used only during the pre-cutover smoke test and are no longer
+  // referenced. Gamma + data-api are unaffected by the v2 upgrade.
   api: {
     clobUrl: "https://clob.polymarket.com",
     wsUrl: "wss://ws-subscriptions-clob.polymarket.com/ws",
@@ -119,14 +122,46 @@ export const config: Config = {
   chain: {
     chainId: 137,
     collateral: {
-      address: "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",
+      // pUSD (Polymarket USD) — the v2 collateral token, replacing
+      // USDC.e at the April 28 2026 cutover. pUSD is a standard ERC-20
+      // on Polygon, 1:1 backed by USDC, with wrapping/unwrapping
+      // enforced on-chain by the CollateralOnramp/Offramp contracts.
+      //
+      // `getUsdcBalance()` reads the bot's pUSD balance and
+      // `ensureUsdcApproved()` grants pUSD-spending allowance to the
+      // v2 Exchange contracts. The auto-wrap step (`ensurePusdBalance`)
+      // tops up pUSD from USDC.e at startup when the wallet is short of
+      // `orderSizing.totalCapital` — operator no longer needs to wrap
+      // manually.
+      address: "0xc011a7e12a19f7b1f670d46f03b03f3342e82dfb",
+      decimals: 6,
+    },
+    usdce: {
+      // USDC.e on Polygon — the legacy v1 collateral. Held by operators
+      // who haven't yet wrapped to pUSD. Read at startup so the bot can
+      // auto-wrap the deficit (USDC.e → pUSD) if the pUSD balance is
+      // below `orderSizing.totalCapital`.
+      address: "0x2791bca1f2de4661ed88a30c99a7a9449aa84174",
       decimals: 6,
     },
     contracts: {
-      ctf: "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045",
-      ctfExchange: "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E",
-      negRiskCtfExchange: "0xC5d563A36AE78145C45a50134d48A1215220f80a",
-      negRiskAdapter: "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296",
+      // CTF (Conditional Tokens) — unchanged across the v1 → v2
+      // migration; outcome ERC-1155 tokens still mint here.
+      ctf: "0x4d97dcd97ec945f40cf65f87097ace5ea0476045",
+      // v2 Exchange addresses, effective for the April 28 2026 cutover.
+      // EIP-712 signed orders use these as `verifyingContract`; bumping
+      // the domain version to "2" without updating these would still
+      // produce signatures the v2 contract rejects.
+      // v1 addresses (for reference): ctfExchange 0x4bFb41d5...8982E,
+      // negRiskCtfExchange 0xC5d563A3...0f80a — only valid pre-cutover.
+      ctfExchange: "0xe111180000d2663c0091e4f400237545b87b996b",
+      negRiskCtfExchange: "0xe2222d279d744050d28e00520010520000310f59",
+      negRiskAdapter: "0xd91e80cf2e7be2e162c6513ced06f1dd0da35296",
+      // CollateralOnramp — wraps USDC.e → pUSD via
+      // `wrap(address asset, address to, uint256 amount)`.
+      // Called from `ensurePusdBalance()` at startup whenever the
+      // wallet's pUSD balance falls below `orderSizing.totalCapital`.
+      collateralOnramp: "0x93070a847efef7f70739046a929d47a521f5b8ee",
     },
     explorerTxBaseUrl: "https://polygonscan.com/tx/",
   },

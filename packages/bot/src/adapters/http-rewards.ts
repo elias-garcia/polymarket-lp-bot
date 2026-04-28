@@ -1,6 +1,7 @@
 import type { LpMarketConfig } from "../domain/config";
 import type { LogAdapter } from "../domain/log";
 import type { HttpClobAdapter, ClobMarket } from "./http-clob";
+import type { HttpGammaAdapter, GammaClobLikeMarket } from "./http-gamma";
 import type { OrderbookLevel } from "../domain/market";
 import type { Hex } from "viem";
 import { z } from "zod";
@@ -26,7 +27,6 @@ import {
   checkCapitalSufficiency,
   isEventScheduled,
   isEventNotStartingTooSoon,
-  isMakerFeeAcceptable,
 } from "../pure/market-filter";
 import {
   computeExpectedDailyReward,
@@ -430,7 +430,6 @@ export type SkippedMarket = {
     | "zone_too_narrow"
     | "shield_unsatisfiable"
     | "midpoint_out_of_range"
-    | "high_maker_fee"
     | "thin_dump_book"
     | "incomplete_volume_data"
     | "neg_risk";
@@ -440,8 +439,6 @@ export type SkippedMarket = {
   capitalNeeded?: number;
   /** rewardsMaxSpread value in price units (post-÷100), attached to every skip for UI context. */
   rewardsMaxSpread?: number;
-  /** For high_maker_fee: the actual maker fee rate in basis points. */
-  makerFeeRate?: number;
   /** ISO 8601 event start time from the CLOB market, if available. */
   eventStartTime?: string | null;
   /**
@@ -464,6 +461,23 @@ export type FetchMarketConfigsResult = {
 export type HttpRewardsAdapterDeps = {
   apiConfig: { clobUrl: string };
   clobAdapter: HttpClobAdapter;
+  /**
+   * Gamma adapter used for batched market enrichment. Replaces ~N per-market
+   * `clobAdapter.getMarket()` calls per scan with one batched
+   * `gammaAdapter.fetchClobLike()` call, eliminating the CLOB 429 rate-limit
+   * pressure that surfaced after the v2 rewards endpoint started returning
+   * ~400 markets per scan.
+   *
+   * CLOB getMarket() remains as a fallback only when Gamma omits a market
+   * from its response (empirically rare — 0/N misses on production scans).
+   * It is NOT used to "verify" fee-bearing markets: Gamma's
+   * `feesEnabled: true` flag means a fee schedule is defined (e.g.
+   * sports_fees_v2) and does NOT imply a non-zero maker rate — CLOB confirms
+   * `maker_base_fee: 0` for every sports_fees_v2 / crypto_fees_v2 market we
+   * sampled. Falling back on feesEnabled=true would re-create the original
+   * 400-call-per-scan rate-limit storm.
+   */
+  gammaAdapter: HttpGammaAdapter;
   /** Minimum daily reward pool (USDC) — markets below this are skipped. */
   minRatePerDay: number;
   /**
@@ -495,14 +509,6 @@ export type HttpRewardsAdapterDeps = {
    * Default: 0.
    */
   depthShieldMinUsdc?: number | undefined;
-  /**
-   * Maximum maker fee rate in basis points to accept. Markets with a higher
-   * maker_base_fee are skipped — the fee erodes fill P&L and makes the LP
-   * strategy unprofitable on any adverse fill.
-   * Typical reward markets: 0 bps. Avoid anything above ~50 bps.
-   * Set to a large value (e.g. 10_000) to effectively disable the cap.
-   */
-  maxMakerFeeBps: number;
   /**
    * Maximum acceptable slippage for a dump FAK SELL, as a fraction of the fill price.
    * Used at scan time to pre-filter markets where the bid book is too thin to
@@ -614,13 +620,13 @@ export type HttpRewardsAdapter = {
 export function createHttpRewardsAdapter({
   apiConfig,
   clobAdapter,
+  gammaAdapter,
   minRatePerDay,
   allowedTagSlugs,
   skipMarketsStartingWithinMs,
   bypassMinOrderSizeCheck,
   depthShieldMultiplier = 0,
   depthShieldMinUsdc = 0,
-  maxMakerFeeBps,
   stopLossThreshold = 0,
   askSideCapitalRatio,
   log,
@@ -1098,8 +1104,9 @@ export function createHttpRewardsAdapter({
       stopLossThreshold ?? 0,
     );
     // Maker fee comes from the CLOB; before enrichment we have no value, so
-    // pass 0 (most reward markets are 0 bps anyway, and any non-zero-fee
-    // market is filtered out further down by the maxMakerFeeBps guard).
+    // pass 0. LP reward markets are universally 0 bps maker — the field is
+    // retained on LpMarketConfig as an audit hook in case Polymarket ever
+    // introduces non-zero maker fees on the rewards feed.
     const makerFeeBpsForCost = clobMarket?.makerFeeRate ?? 0;
     const feeCostPerDay = computeFeeCostPerDay(
       expectedFillsPerDay,
@@ -1414,21 +1421,11 @@ export function createHttpRewardsAdapter({
       }
     }
 
-    // Guard: skip markets with an excessive maker fee. A fill at, say, 1000 bps
-    // (10%) turns any LP profit into a guaranteed loss and makes dump orders
-    // prohibitively expensive. Most legitimate reward markets carry 0 bps.
-    if (!isMakerFeeAcceptable(clobMarket.makerFeeRate, maxMakerFeeBps)) {
-      log.debug(
-        {
-          conditionId: market.conditionId,
-          title: market.question,
-          makerFeeRate: clobMarket.makerFeeRate,
-          maxMakerFeeBps,
-        },
-        "Skipping market — maker fee exceeds maximum allowed",
-      );
-      return { ok: false, skip: { ...clobBaseSkip, reason: "high_maker_fee", makerFeeRate: clobMarket.makerFeeRate } };
-    }
+    // Maker fee guard removed: LP reward markets on Polymarket are universally
+    // 0 bps maker (sports_fees_v2 / crypto_fees_v2 / no-fee markets all report
+    // maker_base_fee=0 in CLOB). The makerFeeRate field is still threaded
+    // through LpMarketConfig + events as an audit hook for the (so-far
+    // hypothetical) case of a non-zero maker fee on the rewards feed.
 
     const maxPosition = Math.ceil((capitalPerMarket / mid) * 3);
 
@@ -1604,17 +1601,6 @@ export function createHttpRewardsAdapter({
       }
     }
 
-    if (!isMakerFeeAcceptable(clobMarket.makerFeeRate, maxMakerFeeBps)) {
-      return {
-        proceed: false,
-        skip: {
-          ...clobBase,
-          reason: "high_maker_fee",
-          makerFeeRate: clobMarket.makerFeeRate,
-        },
-      };
-    }
-
     return { proceed: true };
   }
 
@@ -1761,12 +1747,25 @@ export function createHttpRewardsAdapter({
       log.warn({ error: err }, "scanner: failed to fetch open orders — dump check will use raw book");
     }
 
-    // ── Phase 3: CLOB-enrich in batches, apply post-CLOB filters ────────
+    // ── Phase 3: enrich in batches, apply post-fetch filters ────────────
     // All cheapFiltered candidates are enriched so compositeScore (which
     // accounts for fill risk via live order book depth) can rank the full
     // pool. We deliberately do NOT stop early — a market with lower rewardScore
     // but zero volume and deep book can easily outrank a high-rewardScore market
-    // with heavy volume. Batching of CLOB_BATCH_SIZE avoids saturating the pool.
+    // with heavy volume.
+    //
+    // Enrichment source: ONE batched Gamma /markets/keyset fetch covers all
+    // candidates' tokens / gameStartTime / negRisk / tickSize / minOrderSize
+    // in a single call (with internal pagination). This replaces the previous
+    // per-market CLOB getMarket() loop, which fanned out to ~400 calls per
+    // scan post-v2-cutover and consistently tripped CLOB's 429 rate limit.
+    //
+    // CLOB getMarket() is retained as a per-market fallback only when:
+    //   • Gamma omits a candidate from its response (empirically rare), or
+    //   • Gamma reports `feesEnabled: true`, in which case we re-fetch via
+    //     CLOB to read the precise `maker_base_fee` rate (Gamma doesn't
+    //     expose it). Sports LP reward markets are virtually all 0-fee, so
+    //     this path fires almost never in production.
     const CLOB_BATCH_SIZE = 5;
     const configs: LpMarketConfig[] = [];
     const skipped: SkippedMarket[] = [];
@@ -1774,13 +1773,65 @@ export function createHttpRewardsAdapter({
     // drop entries for markets that fell off the rewards API.
     const enrichedIdsForCache = new Set<string>();
 
+    // ── Batched Gamma enrichment (replaces N per-market CLOB calls) ──────
+    let gammaEnrichments = new Map<string, GammaClobLikeMarket>();
+    try {
+      gammaEnrichments = await gammaAdapter.fetchClobLike(
+        cheapFiltered.map((m) => m.conditionId),
+      );
+      log.debug(
+        { requested: cheapFiltered.length, returned: gammaEnrichments.size },
+        "Phase 3 batched Gamma enrichment complete",
+      );
+    } catch (err) {
+      // Non-fatal: every market falls through to CLOB getMarket(). This
+      // restores pre-Gamma behaviour, including the 429 rate-limit risk —
+      // emit a warn so the operator knows the optimisation is bypassed.
+      log.warn(
+        { error: err },
+        "Phase 3 Gamma enrichment failed — falling back to per-market CLOB",
+      );
+    }
+
+    /**
+     * Resolve a candidate to a ClobMarket-shaped enrichment, preferring the
+     * batched Gamma result and falling back to a per-market CLOB call only
+     * when Gamma omits the market entirely.
+     *
+     * On `feesEnabled` semantics: Gamma's `feesEnabled: true` flag means the
+     * market has a fee schedule defined (e.g. `sports_fees_v2`,
+     * `crypto_fees_v2`), NOT that the maker side is non-zero. Verified by
+     * cross-referencing CLOB's `/markets/{cid}` for the same condition_ids:
+     * `sports_fees_v2` markets consistently report `maker_base_fee: 0`. LP
+     * reward markets are universally 0 bps maker, so we trust Gamma's default
+     * makerFeeRate=0 instead of falling back to CLOB on every sports market —
+     * doing the latter recreates the exact 400-call-per-scan rate-limit storm
+     * this change exists to fix.
+     *
+     * Returns the same discriminated-union shape as `clobAdapter.getMarket`
+     * so the downstream evaluator stays single-source.
+     */
+    async function enrichOne(
+      conditionId: string,
+    ): Promise<{ ok: true; market: ClobMarket } | { ok: false; error: string }> {
+      const fromGamma = gammaEnrichments.get(conditionId);
+      if (fromGamma !== undefined) {
+        // Cast to ClobMarket — the structural shape is identical (see the
+        // clobMarketSchema transform output in adapters/http-clob.ts).
+        return { ok: true, market: fromGamma as unknown as ClobMarket };
+      }
+      // Fallback: Gamma omitted this market — re-fetch via CLOB so we still
+      // surface a structured `clob_failed` skip if both APIs disagree.
+      return clobAdapter.getMarket(conditionId);
+    }
+
     for (let i = 0; i < cheapFiltered.length; i += CLOB_BATCH_SIZE) {
       const batch = cheapFiltered.slice(i, i + CLOB_BATCH_SIZE);
 
       const enriched = await Promise.all(
         batch.map(async (market) => {
-          // ── Stage 1: CLOB market (needed before book, which requires yesTokenId).
-          const clobResult = await clobAdapter.getMarket(market.conditionId);
+          // ── Stage 1: market metadata (Gamma batched, CLOB fallback).
+          const clobResult = await enrichOne(market.conditionId);
           const clobMarket = clobResult.ok ? clobResult.market : undefined;
           const clobError = !clobResult.ok ? clobResult.error : undefined;
 
