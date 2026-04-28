@@ -45,7 +45,7 @@ export const config: Config = {
     // stop-loss-triggered FAK would clear below fillPrice × (1 − stopLoss −
     // maxDumpSlippage), the dump refuses this tick and waits. Forced-exit
     // paths (pre-event, market-removed, fallback) bypass this check.
-    maxDumpSlippage: 0.05,
+    maxDumpSlippage: 0.01,
 
     // Independent pre-event FAK threshold for open positions. Defaults to
     // the same value as `rewardScanner.skipMarketsStartingWithinHours` so
