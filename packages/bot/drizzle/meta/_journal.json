@@ -36,6 +36,13 @@
       "when": 1777237034016,
       "tag": "0004_awesome_weapon_omega",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1777336095773,
+      "tag": "0005_broad_amazoness",
+      "breakpoints": true
     }
   ]
 }

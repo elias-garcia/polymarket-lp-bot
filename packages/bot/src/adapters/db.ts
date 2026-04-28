@@ -83,6 +83,13 @@ export type BotConfigRow = {
    * null → use hardcoded default; 0 → feature disabled; >0 → repost every N ms.
    */
   periodicRepostIntervalMs: number | null;
+  /**
+   * Pre-event FAK threshold in hours for the unwind engine.
+   * null → use hardcoded default (`unwind.preEventFakThresholdHours` from src/config.ts).
+   * <= 0 → disable the pre-event FAK gate entirely (Phase 2 fires only on
+   * stop-loss / market-removed / shutdown).
+   */
+  preEventFakThresholdHours: string | null;
 };
 
 /** Values required to insert a new bot-config row. */
@@ -842,6 +849,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         tickIntervalMs: r.tickIntervalMs,
         unwindIntervalMs: r.unwindIntervalMs,
         periodicRepostIntervalMs: r.periodicRepostIntervalMs ?? null,
+        preEventFakThresholdHours: r.preEventFakThresholdHours ?? null,
       };
     },
 
@@ -868,6 +876,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           tickIntervalMs: cfg.tickIntervalMs,
           unwindIntervalMs: cfg.unwindIntervalMs,
           periodicRepostIntervalMs: cfg.periodicRepostIntervalMs ?? null,
+          preEventFakThresholdHours: cfg.preEventFakThresholdHours ?? null,
         })
         .returning({ id: schema.botConfig.id });
       return rows[0]!.id;

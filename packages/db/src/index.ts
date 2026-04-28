@@ -642,6 +642,14 @@ export const botConfig = pgTable("bot_config", {
    * quoting" and "force unwind" use the same volatility-onset window.
    */
   _deprecatedPassiveUnwindTimeoutMs: integer("passive_unwind_timeout_ms"),
+  /**
+   * Pre-event FAK threshold in hours. When the unwind engine is holding a
+   * position and `now ≥ eventStart − threshold`, it abandons the passive
+   * ASK leg and FAKs the bid book. Independent of
+   * `skipMarketsStartingWithinHours` — that one gates new entries; this
+   * one gates exits. Null → fall back to the hardcoded default (8).
+   */
+  preEventFakThresholdHours: numeric("pre_event_fak_threshold_hours"),
 });
 
 // ─── Bot control (supervisor singleton) ──────────────────────────────────

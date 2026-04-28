@@ -475,11 +475,10 @@ async function main(): Promise<void> {
       intervalMs: config.unwind.intervalMs,
       stopLossThreshold: config.unwind.stopLossThreshold,
       maxDumpSlippage: config.unwind.maxDumpSlippage,
-      // Derived from the scanner's skip-quoting window — same volatility-onset
-      // definition governs both "stop quoting X hours before event" and "force
-      // FAK X hours before event".
+      // Independent of the scanner's skip-quoting window — see
+      // UnwindConfig.preEventFakThresholdHours for the rationale.
       preEventFakBufferMs:
-        config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,
+        config.unwind.preEventFakThresholdHours * 60 * 60 * 1_000,
       fallbackAbsoluteTimeoutMs: config.unwind.fallbackAbsoluteTimeoutMs,
     }),
     createSnapshotEngine({

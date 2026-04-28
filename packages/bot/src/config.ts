@@ -47,10 +47,13 @@ export const config: Config = {
     // paths (pre-event, market-removed, fallback) bypass this check.
     maxDumpSlippage: 0.05,
 
-    // Pre-event FAK trigger is derived from rewardScanner.skipMarkets-
-    // StartingWithinHours at startup — both the "stop quoting" scanner gate
-    // and the unwind force-FAK gate measure the same volatility-onset window.
-    //
+    // Independent pre-event FAK threshold for open positions. Defaults to
+    // the same value as `rewardScanner.skipMarketsStartingWithinHours` so
+    // legacy single-knob behaviour is preserved on first boot, but the
+    // dashboard can tune this lower (e.g. 2–4) when stopLossThreshold is
+    // doing the heavy lifting on adverse-move protection.
+    preEventFakThresholdHours: 8,
+
     // Fallback cap for markets with no eventStartTime (should basically
     // never fire — LP reward markets all carry event times).
     fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
