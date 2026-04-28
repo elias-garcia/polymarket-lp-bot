@@ -292,14 +292,34 @@ const midpointSchema = z
   .object({ mid: z.string() })
   .transform((res) => parseFloat(res.mid));
 
-// The CLOB API returns `not_canceled` as either:
-//   - an object map  { "orderId": "reason", ... }  (most endpoints)
-//   - an empty object {}  (all orders cancelled successfully)
-// Preserve the reason map so callers can log why individual orders failed.
+// The CLOB API returns:
+//   - `canceled`: an explicit array of orderIds the matching engine confirmed
+//     it cancelled. THIS is the authoritative success list.
+//   - `not_canceled`: an object map { "orderId": "reason", ... } (or array
+//     fallback) listing orders the engine refused to cancel. May be empty
+//     when everything succeeded.
+//
+// Both are treated as optional because:
+//   - older v1 responses sometimes omitted `canceled` entirely;
+//   - some endpoints (e.g., /cancel-all) lean on inference rather than
+//     listing every cancelled id.
+//
+// The previous schema parsed only `not_canceled` and the cancelOrders
+// helper assumed `cancelled = batch − not_canceled`. That breaks when the
+// API returns an orderId in NEITHER list (transient gateway-vs-matching-
+// engine race): we treated it as cancelled, dropped it from state, posted
+// a fresh order on top — but the original was still live on the exchange.
+// Cost: duplicate fills at stale prices. By making the explicit `canceled`
+// list the source of truth, anything missing from BOTH lists falls into
+// `failed`, the reconciler's `notCancelled.length > 0` guard fires, and
+// placement is aborted until the next tick verifies the cancel.
 const cancelResponseSchema = z
   .object({
+    canceled: z.array(z.string()).optional().default([]),
     not_canceled: z
       .union([z.array(z.string()), z.record(z.string(), z.string())])
+      .optional()
+      .default({})
       .transform((val): Record<string, string> =>
         Array.isArray(val)
           ? Object.fromEntries(val.map((id) => [id, "unknown"]))
@@ -328,7 +348,7 @@ const cancelResponseSchema = z
  * appears, the trueFailures branch logs the literal `not_canceled`
  * payload at WARN so we can extend this list once.
  */
-function classifyCancelReason(reason: string | null | undefined): "alreadyGone" | "failure" {
+export function classifyCancelReason(reason: string | null | undefined): "alreadyGone" | "failure" {
   const r = (reason ?? "").toLowerCase();
   if (
     r.includes("already canceled") ||
@@ -342,6 +362,71 @@ function classifyCancelReason(reason: string | null | undefined): "alreadyGone" 
     return "alreadyGone";
   }
   return "failure";
+}
+
+/**
+ * Classify the result of a batch cancel REST call into `{cancelled, failed}`,
+ * given:
+ *   - the batch we requested,
+ *   - the parsed API response (`canceled` array + `not_canceled` reason map).
+ *
+ * Rules:
+ *   1. orderIds in `canceled` → cancelled (authoritative success).
+ *   2. orderIds in `not_canceled` with an "already gone" reason → cancelled
+ *      (the order is no longer on the book regardless of why; safe to drop
+ *      from local state).
+ *   3. orderIds in `not_canceled` with any other reason → failed.
+ *   4. orderIds in NEITHER list → PHANTOM. Treated as `failed` so the
+ *      reconciler's abort-on-unconfirmed guard refuses to place a
+ *      replacement on top of a possibly-still-live order.
+ *
+ * Phantoms are the original duplicate-orders bug — the gateway sometimes
+ * returns a partial response where an orderId is in neither list. The
+ * pre-fix code computed `cancelled = batch − failures`, which silently
+ * absorbed phantoms as successes; this helper makes them explicit.
+ *
+ * Pure: no I/O, no logging. Callers handle telemetry on the returned
+ * `{cancelled, failed, phantom}` triple.
+ */
+export function classifyCancelBatch(
+  batch: ReadonlyArray<string>,
+  response: { canceled: ReadonlyArray<string>; not_canceled: Readonly<Record<string, string>> },
+): {
+  cancelled: string[];
+  failed: string[];
+  /** Subset of `failed` whose orderIds appeared in NEITHER API list. Logged separately. */
+  phantom: string[];
+  /** Subset of `cancelled` whose orderIds were classified as already-gone (filled / cancelled / not-found). Logged separately. */
+  alreadyGone: string[];
+} {
+  const explicitlyCancelled = new Set(response.canceled);
+  const alreadyGone: string[] = [];
+  const trueFailures: string[] = [];
+  for (const [orderId, reason] of Object.entries(response.not_canceled)) {
+    if (classifyCancelReason(reason) === "alreadyGone") {
+      alreadyGone.push(orderId);
+    } else {
+      trueFailures.push(orderId);
+    }
+  }
+  const trueFailureSet = new Set(trueFailures);
+  const alreadyGoneSet = new Set(alreadyGone);
+  const phantom: string[] = [];
+  for (const id of batch) {
+    if (
+      !explicitlyCancelled.has(id) &&
+      !trueFailureSet.has(id) &&
+      !alreadyGoneSet.has(id)
+    ) {
+      phantom.push(id);
+    }
+  }
+  return {
+    cancelled: [...batch.filter((id) => explicitlyCancelled.has(id)), ...alreadyGone],
+    failed: [...trueFailures, ...phantom],
+    phantom,
+    alreadyGone,
+  };
 }
 
 const credentialsSchema = z
@@ -666,10 +751,32 @@ export async function createHttpClobAdapter({
         body,
       );
       const reason = res.not_canceled[orderId];
+      // Three possible signals from the API, in priority order:
+      //   1. orderId in `not_canceled` with an "already gone" reason → treat
+      //      as cancelled (filled or cancelled by another path).
+      //   2. orderId in `not_canceled` with any other reason → genuine
+      //      failure, report cancelled:false so the caller retries.
+      //   3. orderId in explicit `canceled` array → confirmed cancelled.
+      //   4. orderId in NEITHER list → unconfirmed phantom. Report as
+      //      cancelled:false so the caller retries — never trust a missing
+      //      response as success on a single-order endpoint.
       if (reason !== undefined) {
+        const classification = classifyCancelReason(reason);
+        if (classification === "alreadyGone") {
+          log.debug({ orderId, reason }, "Cancel: order already gone — treating as cancelled");
+          return { orderId, cancelled: true };
+        }
         log.warn({ orderId, reason }, "Order cancel rejected by exchange");
+        return { orderId, cancelled: false };
       }
-      return { orderId, cancelled: reason === undefined };
+      const confirmed = res.canceled.includes(orderId);
+      if (!confirmed) {
+        log.warn(
+          { orderId, canceled: res.canceled },
+          "Cancel: orderId missing from BOTH `canceled` and `not_canceled` — treating as unconfirmed",
+        );
+      }
+      return { orderId, cancelled: confirmed };
     } catch {
       return { orderId, cancelled: false };
     }
@@ -699,35 +806,31 @@ export async function createHttpClobAdapter({
           log,
           body,
         );
-        // Separate "already gone" (filled or cancelled by someone else) from
-        // genuine failures. "Already gone" orders should be treated as cancelled
-        // so the caller emits order:cancelled and cleans up state — otherwise
-        // they stay in activeOrders and generate a warning on every tick.
-        const alreadyGone: string[] = [];
-        const trueFailures: string[] = [];
-        for (const [orderId, reason] of Object.entries(res.not_canceled)) {
-          if (classifyCancelReason(reason) === "alreadyGone") {
-            alreadyGone.push(orderId);
-          } else {
-            trueFailures.push(orderId);
-          }
-        }
-        if (alreadyGone.length > 0) {
+
+        const result = classifyCancelBatch(batch, res);
+
+        if (result.alreadyGone.length > 0) {
           log.debug(
-            { count: alreadyGone.length, orderIds: alreadyGone },
+            { count: result.alreadyGone.length, orderIds: result.alreadyGone },
             "Cancel: orders already gone (filled or cancelled) — removing from state",
           );
         }
+        // Genuine failures = trueFailures + phantoms. Log them separately so
+        // the operator can tell the difference between an order the API
+        // actively rejected and one it simply forgot to mention.
+        const trueFailures = result.failed.filter((id) => !result.phantom.includes(id));
         if (trueFailures.length > 0) {
           const failureDetails = Object.fromEntries(trueFailures.map((id) => [id, res.not_canceled[id]]));
           log.warn({ not_canceled: failureDetails }, "Some orders genuinely rejected by exchange during batch cancel");
         }
-        const trueFailureSet = new Set(trueFailures);
-        return {
-          // Treat "already gone" as cancelled so state is cleaned up
-          cancelled: [...batch.filter((id) => !trueFailureSet.has(id)), ...alreadyGone],
-          failed: trueFailures,
-        };
+        if (result.phantom.length > 0) {
+          log.warn(
+            { count: result.phantom.length, phantom: result.phantom, requested: batch.length, canceled: res.canceled.length },
+            "Cancel: orderIds missing from BOTH `canceled` and `not_canceled` — treating as unconfirmed (failed) to block placement",
+          );
+        }
+
+        return { cancelled: result.cancelled, failed: result.failed };
       },
       (error, batch) => {
         log.error({ err: error, batchSize: batch.length }, "Cancel orders batch failed");
@@ -760,9 +863,12 @@ export async function createHttpClobAdapter({
         log,
         body,
       );
-      // Market-level cancel: separate orders that were already gone (filled/
-      // cancelled concurrently) from genuine rejections. The former is routine —
-      // a fill race between our tick cancel and an incoming taker is expected.
+      // Market-wide cancel has no caller-supplied batch (the API returns
+      // whatever orders matched the market+token). We can't compute a
+      // phantom set, but we still surface explicit `canceled` plus
+      // reclassified `alreadyGone` so the caller emits one
+      // `order:cancelled` per id. Pre-fix this returned only `alreadyGone`,
+      // silently dropping the API's explicit `canceled` array.
       const alreadyGone: string[] = [];
       const trueFailures: string[] = [];
       for (const [orderId, reason] of Object.entries(res.not_canceled)) {
@@ -782,7 +888,10 @@ export async function createHttpClobAdapter({
         const failureDetails = Object.fromEntries(trueFailures.map((id) => [id, res.not_canceled[id]]));
         log.warn({ not_canceled: failureDetails, marketId }, "Some orders genuinely rejected during market cancel");
       }
-      return { cancelled: alreadyGone, failed: trueFailures };
+      return {
+        cancelled: [...res.canceled, ...alreadyGone],
+        failed: trueFailures,
+      };
     } catch (error: unknown) {
       log.error({ err: error, marketId, tokenId }, "Cancel market orders failed");
       return { cancelled: [], failed: [] };
