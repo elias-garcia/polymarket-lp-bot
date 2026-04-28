@@ -93,10 +93,6 @@ export const config: Config = {
     // Prevents transient API blips from cancelling orders unnecessarily.
     absentScanTolerance: 3,
 
-    // All genuine LP reward markets carry 0 bps maker fees.
-    // Any non-zero value is an anomaly — skip it to avoid paying fees on fills.
-    maxMakerFeeBps: 1000,
-
     // Challenger must beat incumbent by 15% of score to evict it.
     hysteresisMarginPct: 50,
   },

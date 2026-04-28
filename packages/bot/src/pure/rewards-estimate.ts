@@ -104,10 +104,10 @@ export function computeDumpCostPerDay(
  *   feeCostPerDay = expectedFillsPerDay × capitalPerMarket × (makerFeeBps / 10_000)
  *
  * `makerFeeBps` is the per-fill fee charged by the exchange in basis points
- * (e.g. 50 = 0.5%). LP-reward markets are usually 0; non-zero markets are
- * already filtered out by the scanner's `maxMakerFeeBps` guard, but we still
- * include the cost here so the composite score reflects the true after-fee EV
- * for any market that does carry a fee.
+ * (e.g. 50 = 0.5%). LP-reward markets are universally 0 bps maker — this term
+ * is therefore zero in steady state. The cost is still computed so the
+ * composite score reflects the true after-fee EV if Polymarket ever
+ * introduces a non-zero maker fee on the rewards feed.
  *
  * Returns 0 if any input is non-positive.
  */

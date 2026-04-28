@@ -80,7 +80,6 @@ const OUTCOME_STYLES: Record<string, OutcomeStyle> = {
   // Synthetic outcome rendered client-side when an event has already started.
   event_started:                   { label: "Started",          variant: "outline",  className: "bg-slate-100 text-slate-600 border-slate-300 dark:bg-slate-800/40 dark:text-slate-400 dark:border-slate-600" },
   skipped_midpoint_out_of_range:   { label: "Mid Out of Range", variant: "outline", className: "text-slate-500 border-slate-400" },
-  skipped_high_maker_fee:          { label: "High Maker Fee",   variant: "outline", className: "text-rose-600 border-rose-400" },
   skipped_thin_dump_book:          { label: "Thin Dump Book",   variant: "outline", className: "text-orange-600 border-orange-400" },
   skipped_incomplete_volume_data:  { label: "Vol Data Incomplete", variant: "outline", className: "text-amber-600 border-amber-400" },
   skipped_below_shield_floor:      { label: "Below Shield Floor",  variant: "outline", className: "text-orange-600 border-orange-400" },

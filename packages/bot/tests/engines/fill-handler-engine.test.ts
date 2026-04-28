@@ -496,8 +496,10 @@ describe("fill-handler — placedOrders-routed, MINED-only", () => {
     expect(getOpenOrders).toHaveBeenCalledTimes(1);
 
     // Don't emit order:placed via the bus; the rehydrate step is the
-    // only thing that should put this orderId in placedOrders.
-    bus.emit; // no-op reference
+    // only thing that should put this orderId in placedOrders. (The `bus`
+    // binding is intentionally unused on this codepath — rehydration is
+    // the sole input under test.)
+    void bus;
 
     ws.deliver({
       event_type: "trade", type: "TRADE", id: "t_restart", status: "MINED",

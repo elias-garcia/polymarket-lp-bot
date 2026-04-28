@@ -278,7 +278,7 @@ function StatCard({
 
 function MarketStatusBadge({
   config,
-  state,
+  state: _state,
 }: {
   config: MarketConfig;
   state: MarketState;

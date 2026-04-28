@@ -446,7 +446,7 @@ export const scannerCandidates = pgTable(
      *   activated | already_active | updated | slots_full
      *   skipped_capital_too_low | skipped_starts_too_soon
      *   skipped_no_event_schedule | skipped_shield_unsatisfiable
-     *   skipped_midpoint_out_of_range | skipped_high_maker_fee
+     *   skipped_midpoint_out_of_range
      *   skipped_thin_dump_book | skipped_clob_failed | skipped_token_ids
      *   skipped_incomplete_volume_data
      */

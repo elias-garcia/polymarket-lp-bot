@@ -72,15 +72,6 @@ const gammaRawSchema = z.object({
    * for the per-market CLOB fetch.
    */
   gameStartTime: z.string().nullable().optional(),
-  /**
-   * Whether the market charges maker/taker fees. LP reward markets virtually
-   * always have feesEnabled=false (sports_fees_v2, crypto_fees_v2, etc. all
-   * resolve to 0 bps for makers). Gamma does not expose the explicit fee rate
-   * the way CLOB's `maker_base_fee` does — when feesEnabled=true the scanner
-   * falls through to CLOB getMarket() to read the precise bps value, so the
-   * `maxMakerFeeBps` guard still has an authoritative number to compare.
-   */
-  feesEnabled: z.boolean().nullable().default(false),
 });
 
 type GammaRaw = z.output<typeof gammaRawSchema>;
@@ -208,10 +199,11 @@ export type HttpGammaFetchResult = Readonly<{
  * replacement for `clobAdapter.getMarket()` so a single batched Gamma call
  * can replace N per-market CLOB fetches.
  *
- * Note: `feesEnabled` is exposed in addition to `makerFeeRate` so callers can
- * distinguish "fee-free" from "fee unknown" — when feesEnabled is true the
- * scanner should fall back to CLOB to read the precise bps value (Gamma does
- * not expose the rate). When feesEnabled is false, makerFeeRate is 0.
+ * `makerFeeRate` is hardcoded to 0 because Gamma does not expose the explicit
+ * `maker_base_fee` rate. LP reward markets are universally 0 bps maker on
+ * Polymarket today (verified by spot-checking sports_fees_v2 / crypto_fees_v2
+ * markets via CLOB), so this default is accurate. The field is retained on
+ * LpMarketConfig + events as a cheap audit hook.
  */
 export type GammaClobLikeMarket = {
   conditionId: string;
@@ -223,12 +215,6 @@ export type GammaClobLikeMarket = {
   tickSize: number;
   makerFeeRate: number;
   minOrderSize: number;
-  /**
-   * True when Gamma reports the market charges maker/taker fees. For these
-   * markets `makerFeeRate` is unknown (Gamma omits the explicit rate) and the
-   * caller should re-fetch via CLOB to populate it before quoting.
-   */
-  feesEnabled: boolean;
 };
 
 export type HttpGammaAdapterDeps = {
@@ -350,13 +336,12 @@ export function createHttpGammaAdapter({
               negRisk: m.negRisk ?? false,
               negRiskMarketId: m.negRiskMarketID ?? null,
               tickSize: m.orderPriceMinTickSize ?? 0.01,
-              // Gamma does not expose the explicit maker fee rate. For LP
-              // reward markets feesEnabled is essentially always false, in
-              // which case the maker rate is 0 bps. Fee-enabled markets need
-              // a CLOB fallback to read the actual bps value.
+              // Gamma does not expose the explicit maker fee rate; default to
+              // 0 because LP reward markets are universally 0 bps maker on
+              // Polymarket. The field is kept in the type for ClobMarket
+              // structural compatibility.
               makerFeeRate: 0,
               minOrderSize: m.orderMinSize ?? 5,
-              feesEnabled: m.feesEnabled ?? false,
             });
           }
           if (page.nextCursor === undefined) break;

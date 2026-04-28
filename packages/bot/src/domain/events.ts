@@ -257,7 +257,6 @@ export type MarketRemovedReason =
   | "zone_too_narrow"
   | "midpoint_out_of_range"
   | "incomplete_volume_data"
-  | "high_maker_fee"
   | "clob_failed"
   | "capital_too_low"
   | "starts_too_soon"

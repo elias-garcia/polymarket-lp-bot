@@ -11,8 +11,16 @@
 
 import { env } from "./env";
 
-if (env.TRADING_MODE === "paper") {
-  require("./dry-run/index");
-} else {
-  require("./index");
+// Dynamic import is required here: ./index and ./dry-run/index both call
+// top-level side-effecting bootstrap code at import time (open WS sockets,
+// connect to Postgres, etc.), so we must NOT statically import both. Using
+// a dynamic import lets us load exactly one based on TRADING_MODE.
+async function bootstrap(): Promise<void> {
+  if (env.TRADING_MODE === "paper") {
+    await import("./dry-run/index.js");
+  } else {
+    await import("./index.js");
+  }
 }
+
+void bootstrap();

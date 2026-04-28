@@ -9,7 +9,7 @@ import {
   lpSpreadEvents,
   botConfig,
 } from "@polymarket/db";
-import { and, desc, eq, not, gte, sql } from "drizzle-orm";
+import { desc, eq, not, gte, sql } from "drizzle-orm";
 
 // Default passive-unwind timeout used when bot_config has no row / null value.
 // Matches the bot's hardcoded fallback in packages/bot/src/domain/config.ts.

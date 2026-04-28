@@ -34,7 +34,6 @@ type ConfigRow = {
   allowedTagSlugs: string | null;
   skipMarketsStartingWithinHours: string | null;
   absentScanTolerance: number | null;
-  maxMakerFeeBps: number | null;
   hysteresisMarginPct: string | null;
   tickIntervalMs: number | null;
   unwindIntervalMs: number | null;
@@ -71,7 +70,6 @@ const EMPTY: ConfigRow = {
   allowedTagSlugs: null,
   skipMarketsStartingWithinHours: null,
   absentScanTolerance: null,
-  maxMakerFeeBps: null,
   hysteresisMarginPct: null,
   tickIntervalMs: null,
   unwindIntervalMs: null,
@@ -340,11 +338,6 @@ export function SettingsView(): React.JSX.Element {
       if (v === null || v === undefined || v === "" || val < min || val > max)
         errs[key] = `${label} must be between ${min} and ${max}`;
     };
-    const excl = (key: string, v: string | null | number | undefined, min: number, max: number, label: string) => {
-      const val = n(v);
-      if (v === null || v === undefined || v === "" || val <= min || val >= max)
-        errs[key] = `${label} must be between ${min} and ${max} (exclusive)`;
-    };
 
     pos("depthShieldMultiplier",       form.depthShieldMultiplier,       "Depth shield multiplier");
     pos("depthShieldMinUsdc",          form.depthShieldMinUsdc,          "Depth shield min");
@@ -356,7 +349,6 @@ export function SettingsView(): React.JSX.Element {
     gte("maxActiveMarkets",            form.maxActiveMarkets,  1,        "Max active markets");
     gte("skipMarketsStartingWithinHours", form.skipMarketsStartingWithinHours, 0, "Skip markets starting within");
     gte("absentScanTolerance",         form.absentScanTolerance, 1,      "Absent scan tolerance");
-    range("maxMakerFeeBps",            form.maxMakerFeeBps,   0, 10000,  "Max maker fee");
     range("hysteresisMarginPct",       form.hysteresisMarginPct, 0, 100, "Hysteresis margin");
     pos("tickIntervalMs",              form.tickIntervalMs,              "Tick interval");
     pos("unwindIntervalMs",            form.unwindIntervalMs,            "Unwind interval");
@@ -637,14 +629,6 @@ export function SettingsView(): React.JSX.Element {
           >
             <input className={inputCls} type="number" step="1" min="1"
               value={form.absentScanTolerance ?? ""} onChange={numField("absentScanTolerance")} placeholder="—" />
-          </Field>
-          <Field
-            label="Max maker fee (bps)"
-            hint="Maximum maker fee a market can charge before it is skipped. Reward markets usually have 0 bps."
-            error={errors["maxMakerFeeBps"]}
-          >
-            <input className={inputCls} type="number" step="1" min="0" max="10000"
-              value={form.maxMakerFeeBps ?? ""} onChange={numField("maxMakerFeeBps")} placeholder="—" />
           </Field>
           <Field
             label="Hysteresis margin (%)"

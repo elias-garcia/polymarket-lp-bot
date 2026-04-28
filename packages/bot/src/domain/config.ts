@@ -177,14 +177,6 @@ export type RewardScannerConfig = {
    */
   absentScanTolerance: number;
   /**
-   * Maximum maker fee in basis points to accept for a market.
-   * Markets with a higher maker_base_fee from the CLOB are skipped — even a
-   * single adverse fill at 1000 bps (10%) wipes out many hours of LP rewards.
-   * Most genuine reward markets carry 0 bps. Suggested: 50 (0.5%).
-   * Use a high value (e.g. 10_000 = 100%) to accept markets at any fee rate.
-   */
-  maxMakerFeeBps: number;
-  /**
    * Hysteresis — a challenger must beat the incumbent by at least this
    * percent of the incumbent's composite score to evict it. Kills the
    * 2.75↔2.76 thrash where two markets swap slot every scan.

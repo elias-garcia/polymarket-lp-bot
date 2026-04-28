@@ -137,7 +137,6 @@ async function main(): Promise<void> {
     bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
     depthShieldMultiplier: config.lp.depthShieldMultiplier,
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
-    maxMakerFeeBps: config.rewardScanner.maxMakerFeeBps,
     stopLossThreshold: config.unwind.stopLossThreshold,
     log: log.child("rewards"),
   });

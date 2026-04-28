@@ -73,7 +73,6 @@ export type BotConfigRow = {
   allowedTagSlugs: string | null;
   skipMarketsStartingWithinHours: string | null;
   absentScanTolerance: number | null;
-  maxMakerFeeBps: number | null;
   hysteresisMarginPct: string | null;
   tickIntervalMs: number;
   unwindIntervalMs: number;
@@ -790,7 +789,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         allowedTagSlugs: r.allowedTagSlugs ?? null,
         skipMarketsStartingWithinHours: r.skipMarketsStartingWithinHours ?? null,
         absentScanTolerance: r.absentScanTolerance ?? null,
-        maxMakerFeeBps: r.maxMakerFeeBps ?? null,
         hysteresisMarginPct: r.hysteresisMarginPct ?? null,
         tickIntervalMs: r.tickIntervalMs,
         unwindIntervalMs: r.unwindIntervalMs,
@@ -817,7 +815,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           allowedTagSlugs: cfg.allowedTagSlugs ?? null,
           skipMarketsStartingWithinHours: cfg.skipMarketsStartingWithinHours ?? null,
           absentScanTolerance: cfg.absentScanTolerance ?? null,
-          maxMakerFeeBps: cfg.maxMakerFeeBps ?? null,
           hysteresisMarginPct: cfg.hysteresisMarginPct ?? null,
           tickIntervalMs: cfg.tickIntervalMs,
           unwindIntervalMs: cfg.unwindIntervalMs,

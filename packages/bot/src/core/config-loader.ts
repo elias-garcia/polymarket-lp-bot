@@ -90,7 +90,6 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
                                       ? n(row.skipMarketsStartingWithinHours)
                                       : defaults.rewardScanner.skipMarketsStartingWithinHours,
       absentScanTolerance:          row.absentScanTolerance          ?? defaults.rewardScanner.absentScanTolerance,
-      maxMakerFeeBps:               row.maxMakerFeeBps               ?? defaults.rewardScanner.maxMakerFeeBps,
       hysteresisMarginPct:          row.hysteresisMarginPct !== null
                                       ? n(row.hysteresisMarginPct)
                                       : defaults.rewardScanner.hysteresisMarginPct,
@@ -129,7 +128,6 @@ export function configToDbInsert(config: Config): BotConfigInsert {
     allowedTagSlugs:               JSON.stringify(config.rewardScanner.allowedTagSlugs),
     skipMarketsStartingWithinHours: s(config.rewardScanner.skipMarketsStartingWithinHours),
     absentScanTolerance:            config.rewardScanner.absentScanTolerance,
-    maxMakerFeeBps:                 config.rewardScanner.maxMakerFeeBps,
     hysteresisMarginPct:            s(config.rewardScanner.hysteresisMarginPct),
     tickIntervalMs:             config.tickIntervalMs,
     unwindIntervalMs:           config.unwind.intervalMs,

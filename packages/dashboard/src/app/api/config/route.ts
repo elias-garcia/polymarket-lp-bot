@@ -113,8 +113,6 @@ export async function POST(request: Request): Promise<Response> {
           ? String(body.skipMarketsStartingWithinHours) : null,
         absentScanTolerance: body.absentScanTolerance != null
           ? Number(body.absentScanTolerance) : null,
-        maxMakerFeeBps: body.maxMakerFeeBps != null
-          ? Number(body.maxMakerFeeBps) : null,
         hysteresisMarginPct: body.hysteresisMarginPct != null
           ? String(body.hysteresisMarginPct) : null,
         orderSizingTolerancePct: body.orderSizingTolerancePct != null

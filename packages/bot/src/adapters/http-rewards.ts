@@ -25,7 +25,6 @@ import {
   checkCapitalSufficiency,
   isEventScheduled,
   isEventNotStartingTooSoon,
-  isMakerFeeAcceptable,
 } from "../pure/market-filter";
 import {
   computeExpectedDailyReward,
@@ -429,7 +428,6 @@ export type SkippedMarket = {
     | "zone_too_narrow"
     | "shield_unsatisfiable"
     | "midpoint_out_of_range"
-    | "high_maker_fee"
     | "thin_dump_book"
     | "incomplete_volume_data";
   /** For capital_too_low: the minimum order size required. */
@@ -438,8 +436,6 @@ export type SkippedMarket = {
   capitalNeeded?: number;
   /** rewardsMaxSpread value in price units (post-÷100), attached to every skip for UI context. */
   rewardsMaxSpread?: number;
-  /** For high_maker_fee: the actual maker fee rate in basis points. */
-  makerFeeRate?: number;
   /** ISO 8601 event start time from the CLOB market, if available. */
   eventStartTime?: string | null;
   /**
@@ -511,14 +507,6 @@ export type HttpRewardsAdapterDeps = {
    * Default: 0.
    */
   depthShieldMinUsdc?: number | undefined;
-  /**
-   * Maximum maker fee rate in basis points to accept. Markets with a higher
-   * maker_base_fee are skipped — the fee erodes fill P&L and makes the LP
-   * strategy unprofitable on any adverse fill.
-   * Typical reward markets: 0 bps. Avoid anything above ~50 bps.
-   * Set to a large value (e.g. 10_000) to effectively disable the cap.
-   */
-  maxMakerFeeBps: number;
   /**
    * Maximum acceptable slippage for a dump FAK SELL, as a fraction of the fill price.
    * Used at scan time to pre-filter markets where the bid book is too thin to
@@ -630,7 +618,6 @@ export function createHttpRewardsAdapter({
   bypassMinOrderSizeCheck,
   depthShieldMultiplier = 0,
   depthShieldMinUsdc = 0,
-  maxMakerFeeBps,
   stopLossThreshold = 0,
   log,
 }: HttpRewardsAdapterDeps): HttpRewardsAdapter {
@@ -1083,8 +1070,9 @@ export function createHttpRewardsAdapter({
       stopLossThreshold ?? 0,
     );
     // Maker fee comes from the CLOB; before enrichment we have no value, so
-    // pass 0 (most reward markets are 0 bps anyway, and any non-zero-fee
-    // market is filtered out further down by the maxMakerFeeBps guard).
+    // pass 0. LP reward markets are universally 0 bps maker — the field is
+    // retained on LpMarketConfig as an audit hook in case Polymarket ever
+    // introduces non-zero maker fees on the rewards feed.
     const makerFeeBpsForCost = clobMarket?.makerFeeRate ?? 0;
     const feeCostPerDay = computeFeeCostPerDay(
       expectedFillsPerDay,
@@ -1360,21 +1348,11 @@ export function createHttpRewardsAdapter({
       }
     }
 
-    // Guard: skip markets with an excessive maker fee. A fill at, say, 1000 bps
-    // (10%) turns any LP profit into a guaranteed loss and makes dump orders
-    // prohibitively expensive. Most legitimate reward markets carry 0 bps.
-    if (!isMakerFeeAcceptable(clobMarket.makerFeeRate, maxMakerFeeBps)) {
-      log.debug(
-        {
-          conditionId: market.conditionId,
-          title: market.question,
-          makerFeeRate: clobMarket.makerFeeRate,
-          maxMakerFeeBps,
-        },
-        "Skipping market — maker fee exceeds maximum allowed",
-      );
-      return { ok: false, skip: { ...clobBaseSkip, reason: "high_maker_fee", makerFeeRate: clobMarket.makerFeeRate } };
-    }
+    // Maker fee guard removed: LP reward markets on Polymarket are universally
+    // 0 bps maker (sports_fees_v2 / crypto_fees_v2 / no-fee markets all report
+    // maker_base_fee=0 in CLOB). The makerFeeRate field is still threaded
+    // through LpMarketConfig + events as an audit hook for the (so-far
+    // hypothetical) case of a non-zero maker fee on the rewards feed.
 
     const maxPosition = Math.ceil((capitalPerMarket / mid) * 3);
 
@@ -1538,17 +1516,6 @@ export function createHttpRewardsAdapter({
       if (slack === 0 && bestAskForZone - bestBidForZone > market.rewardsMaxSpread / 100) {
         return { proceed: false, skip: { ...clobBase, reason: "zone_too_narrow" } };
       }
-    }
-
-    if (!isMakerFeeAcceptable(clobMarket.makerFeeRate, maxMakerFeeBps)) {
-      return {
-        proceed: false,
-        skip: {
-          ...clobBase,
-          reason: "high_maker_fee",
-          makerFeeRate: clobMarket.makerFeeRate,
-        },
-      };
     }
 
     return { proceed: true };
@@ -1756,9 +1723,7 @@ export function createHttpRewardsAdapter({
      * reward markets are universally 0 bps maker, so we trust Gamma's default
      * makerFeeRate=0 instead of falling back to CLOB on every sports market —
      * doing the latter recreates the exact 400-call-per-scan rate-limit storm
-     * this change exists to fix. If a non-zero maker fee ever does materialise
-     * on the feed, the `maxMakerFeeBps` filter (default 1000 bps) is the
-     * safety net that catches it.
+     * this change exists to fix.
      *
      * Returns the same discriminated-union shape as `clobAdapter.getMarket`
      * so the downstream evaluator stays single-source.
