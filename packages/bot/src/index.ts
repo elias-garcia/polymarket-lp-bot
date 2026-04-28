@@ -15,6 +15,7 @@ import { createEventLogger } from "./core/event-logger";
 import { createEventNotifier } from "./core/event-notifier";
 import { createNotifierFromEnv } from "./adapters/notifier";
 import { createHttpRewardsAdapter } from "./adapters/http-rewards";
+import { createHttpGammaAdapter } from "./adapters/http-gamma";
 import {
   createTickEngine,
   createDataFeedEngine,
@@ -264,9 +265,14 @@ async function main(): Promise<void> {
     log.info({ configId: seedId }, "Seeded bot_config with hardcoded defaults");
   }
 
+  const gammaAdapter = createHttpGammaAdapter({
+    gammaUrl: config.api.gammaUrl,
+  });
+
   const rewardsAdapter = createHttpRewardsAdapter({
     apiConfig: config.api,
     clobAdapter,
+    gammaAdapter,
     minRatePerDay: config.rewardScanner.minRatePerDay,
     allowedTagSlugs: config.rewardScanner.allowedTagSlugs,
     skipMarketsStartingWithinMs: config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,

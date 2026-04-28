@@ -9,6 +9,7 @@ import { createHttpClobAdapter } from "../adapters/http-clob";
 import { createChainAdapter } from "../adapters/chain";
 import { createDbAdapter } from "../adapters/db";
 import { createHttpRewardsAdapter } from "../adapters/http-rewards";
+import { createHttpGammaAdapter } from "../adapters/http-gamma";
 import { createEventLogger } from "../core/event-logger";
 import { createEventNotifier } from "../core/event-notifier";
 import { createNotifierFromEnv } from "../adapters/notifier";
@@ -123,9 +124,13 @@ async function main(): Promise<void> {
   void notifier.notify("🚀 <b>Polymarket LP bot</b> started (paper)");
 
   // 7. Rewards adapter (real — needed to discover markets)
+  const gammaAdapter = createHttpGammaAdapter({
+    gammaUrl: config.api.gammaUrl,
+  });
   const rewardsAdapter = createHttpRewardsAdapter({
     apiConfig: config.api,
     clobAdapter: dryRunClob,
+    gammaAdapter,
     minRatePerDay: config.rewardScanner.minRatePerDay,
     allowedTagSlugs: config.rewardScanner.allowedTagSlugs,
     skipMarketsStartingWithinMs: config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,

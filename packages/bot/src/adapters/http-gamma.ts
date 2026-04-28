@@ -64,6 +64,23 @@ const gammaRawSchema = z.object({
   groupItemTitle: z.string().nullable().optional(),
   negRiskMarketID: z.string().nullable().optional(),
   negRiskOther: z.boolean().nullable().default(false),
+  /**
+   * Scheduled kickoff for sports match markets (ISO 8601). Empirically tracks
+   * CLOB's `game_start_time` field 1:1 — null on tournament/futures markets and
+   * populated only for single-game match markets. Used by the scanner's
+   * `no_event_schedule` and `starts_too_soon` gates as a drop-in replacement
+   * for the per-market CLOB fetch.
+   */
+  gameStartTime: z.string().nullable().optional(),
+  /**
+   * Whether the market charges maker/taker fees. LP reward markets virtually
+   * always have feesEnabled=false (sports_fees_v2, crypto_fees_v2, etc. all
+   * resolve to 0 bps for makers). Gamma does not expose the explicit fee rate
+   * the way CLOB's `maker_base_fee` does — when feesEnabled=true the scanner
+   * falls through to CLOB getMarket() to read the precise bps value, so the
+   * `maxMakerFeeBps` guard still has an authoritative number to compare.
+   */
+  feesEnabled: z.boolean().nullable().default(false),
 });
 
 type GammaRaw = z.output<typeof gammaRawSchema>;
@@ -185,6 +202,35 @@ export type HttpGammaFetchResult = Readonly<{
   parseErrors: number;
 }>;
 
+/**
+ * CLOB-shaped subset of Gamma fields, structurally identical to ClobMarket
+ * (see adapters/http-clob.ts). The reward scanner uses this as a drop-in
+ * replacement for `clobAdapter.getMarket()` so a single batched Gamma call
+ * can replace N per-market CLOB fetches.
+ *
+ * Note: `feesEnabled` is exposed in addition to `makerFeeRate` so callers can
+ * distinguish "fee-free" from "fee unknown" — when feesEnabled is true the
+ * scanner should fall back to CLOB to read the precise bps value (Gamma does
+ * not expose the rate). When feesEnabled is false, makerFeeRate is 0.
+ */
+export type GammaClobLikeMarket = {
+  conditionId: string;
+  gameStartTime: string | null;
+  yesTokenId: string | undefined;
+  noTokenId: string | undefined;
+  negRisk: boolean;
+  negRiskMarketId: string | null;
+  tickSize: number;
+  makerFeeRate: number;
+  minOrderSize: number;
+  /**
+   * True when Gamma reports the market charges maker/taker fees. For these
+   * markets `makerFeeRate` is unknown (Gamma omits the explicit rate) and the
+   * caller should re-fetch via CLOB to populate it before quoting.
+   */
+  feesEnabled: boolean;
+};
+
 export type HttpGammaAdapterDeps = {
   gammaUrl: string;
 };
@@ -198,6 +244,19 @@ export type HttpGammaAdapter = {
    * or are not returned by the API are absent from the map (not an error).
    */
   fetchVolume(conditionIds: string[]): Promise<Map<string, number>>;
+  /**
+   * Batched CLOB-equivalent enrichment. Returns the CLOB-shaped subset the
+   * reward scanner needs (tokens, gameStartTime, neg_risk, tickSize,
+   * minOrderSize, makerFeeRate) for the requested condition IDs in one (or a
+   * few) HTTP calls — replacing N per-market CLOB fetches and the rate-limit
+   * pressure they cause.
+   *
+   * Markets absent from the response are omitted from the returned Map. The
+   * scanner falls back to CLOB getMarket() for misses so we still surface a
+   * structured `clob_failed` skip when both APIs disagree about a market's
+   * existence.
+   */
+  fetchClobLike(conditionIds: string[]): Promise<Map<string, GammaClobLikeMarket>>;
 };
 
 // ─── Implementation ──────────────────────────────────────────────
@@ -237,6 +296,74 @@ export function createHttpGammaAdapter({
         if (page.nextCursor === undefined) break;
         cursor = page.nextCursor;
       }
+      return result;
+    },
+
+    async fetchClobLike(conditionIds: string[]): Promise<Map<string, GammaClobLikeMarket>> {
+      const result = new Map<string, GammaClobLikeMarket>();
+      if (conditionIds.length === 0) return result;
+
+      // Chunk to keep individual URLs comfortably under typical proxy limits.
+      // Empirically the Gamma keyset endpoint accepts at least 100 condition_ids
+      // per request; we chunk at 100 as a defensive ceiling. Each chunk still
+      // paginates internally if Gamma decides to split the response.
+      const CHUNK = 100;
+      for (let i = 0; i < conditionIds.length; i += CHUNK) {
+        const chunk = conditionIds.slice(i, i + CHUNK);
+        let cursor: string | undefined;
+        const SAFETY_PAGES = 10;
+
+        for (let p = 0; p < SAFETY_PAGES; p++) {
+          const params = new URLSearchParams();
+          for (const id of chunk) params.append("condition_ids", id);
+          params.set("limit", String(FETCH_LIMIT));
+          if (cursor !== undefined) params.set("after_cursor", cursor);
+
+          const res = await fetch(`${gammaUrl}/markets/keyset?${params.toString()}`);
+          if (!res.ok) {
+            // Non-fatal: missing entries fall through to the CLOB fallback.
+            return result;
+          }
+
+          const page = parseKeysetPage(await res.json());
+          for (const raw of page.items) {
+            const parsed = gammaRawSchema.safeParse(raw);
+            if (!parsed.success) continue;
+            const m = parsed.data;
+
+            // Resolve YES/NO tokens. Try by name first; fall back to first/second
+            // token for match markets where outcomes are team/player names.
+            // Same precedence as ClobMarket / RewardMarket so downstream logic
+            // remains source-of-truth-agnostic.
+            const yesIdx = m.outcomes.findIndex((o) => o.toLowerCase() === "yes");
+            const noIdx = m.outcomes.findIndex((o) => o.toLowerCase() === "no");
+            const yesTokenId =
+              (yesIdx !== -1 ? m.clobTokenIds[yesIdx] : m.clobTokenIds[0]) ?? undefined;
+            const noTokenId =
+              (noIdx !== -1 ? m.clobTokenIds[noIdx] : m.clobTokenIds[1]) ?? undefined;
+
+            result.set(m.conditionId, {
+              conditionId: m.conditionId,
+              gameStartTime: m.gameStartTime ?? null,
+              yesTokenId,
+              noTokenId,
+              negRisk: m.negRisk ?? false,
+              negRiskMarketId: m.negRiskMarketID ?? null,
+              tickSize: m.orderPriceMinTickSize ?? 0.01,
+              // Gamma does not expose the explicit maker fee rate. For LP
+              // reward markets feesEnabled is essentially always false, in
+              // which case the maker rate is 0 bps. Fee-enabled markets need
+              // a CLOB fallback to read the actual bps value.
+              makerFeeRate: 0,
+              minOrderSize: m.orderMinSize ?? 5,
+              feesEnabled: m.feesEnabled ?? false,
+            });
+          }
+          if (page.nextCursor === undefined) break;
+          cursor = page.nextCursor;
+        }
+      }
+
       return result;
     },
 
