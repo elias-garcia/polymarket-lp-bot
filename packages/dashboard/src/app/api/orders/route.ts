@@ -8,7 +8,7 @@ import {
   lpDumpCompletedEvents,
   marketConfigs,
 } from "@polymarket/db";
-import { desc, gte } from "drizzle-orm";
+import { desc, gte, sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { midnightUtcSeconds } from "@/lib/activity-pnl";
 
@@ -43,10 +43,24 @@ export async function GET(req: Request): Promise<Response> {
   const twentyFourHoursAgo = new Date(midnightUtcSeconds() * 1000);
 
   // Per-type cap so a runaway event type can't starve the others in the merged
-  // view. 2000 rows × 4 types is plenty for a 24h window in practice.
+  // view. 2000 rows × 4 types is plenty for the live table window. The badges
+  // above the table show TRUE counts (uncapped — see countRows below) so the
+  // operator can tell at a glance when the table is showing only a recent
+  // slice of a much larger underlying volume.
   const perTypeCap = 2000;
 
-  const [placed, cancelled, filled, dumped, configs] = await Promise.all([
+  // Cheap COUNT(*) scans for the badges. Each table is timestamp-indexed so
+  // these resolve via index range scans (no row materialisation), unlike the
+  // capped data-fetches below which actually load 2000 rows × 4 types.
+  async function countRows(table: typeof orderPlacedEvents | typeof orderCancelledEvents | typeof orderExecutions | typeof lpDumpCompletedEvents): Promise<number> {
+    const r = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(table)
+      .where(gte(table.timestamp, twentyFourHoursAgo));
+    return r[0]?.count ?? 0;
+  }
+
+  const [placed, cancelled, filled, dumped, configs, placedTotal, cancelledTotal, filledTotal, dumpedTotal] = await Promise.all([
     db
       .select()
       .from(orderPlacedEvents)
@@ -74,6 +88,10 @@ export async function GET(req: Request): Promise<Response> {
     db
       .select({ marketId: marketConfigs.marketId, title: marketConfigs.title })
       .from(marketConfigs),
+    countRows(orderPlacedEvents),
+    countRows(orderCancelledEvents),
+    countRows(orderExecutions),
+    countRows(lpDumpCompletedEvents),
   ]);
 
   const titleMap = new Map(configs.map((c) => [c.marketId, c.title]));
@@ -177,11 +195,20 @@ export async function GET(req: Request): Promise<Response> {
     totalPages,
     availableReasons,
     reasonFilter: reasonFilter ?? "all",
+    // Uncapped per-type totals for the badges. The table itself only renders
+    // the most recent `perTypeCap` rows of each type — when these totals
+    // exceed the cap, `truncated: true` tells the UI to surface a hint.
     stats: {
-      placedCount: placed.length,
-      cancelledCount: cancelled.length,
-      filledCount: filled.length,
-      dumpedCount: dumped.length,
+      placedCount: placedTotal,
+      cancelledCount: cancelledTotal,
+      filledCount: filledTotal,
+      dumpedCount: dumpedTotal,
     },
+    truncated:
+      placedTotal > perTypeCap ||
+      cancelledTotal > perTypeCap ||
+      filledTotal > perTypeCap ||
+      dumpedTotal > perTypeCap,
+    perTypeCap,
   });
 }
