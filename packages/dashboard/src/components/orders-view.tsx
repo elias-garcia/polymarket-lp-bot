@@ -81,6 +81,10 @@ type OrdersData = {
     filledCount: number;
     dumpedCount: number;
   };
+  /** True when at least one event-type's count today exceeded `perTypeCap`. */
+  truncated: boolean;
+  /** The per-type cap used to fetch the table window (badges are uncapped). */
+  perTypeCap: number;
 };
 
 const CANCEL_REASON_STYLES: Record<CancelReason, { label: string; className: string }> = {
@@ -390,8 +394,13 @@ export function OrdersView(): React.JSX.Element {
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
         <p className="text-xs text-muted-foreground tabular-nums">
           {totalCount === 0
-            ? "0 rows"
-            : `${firstRow.toLocaleString()}–${lastRow.toLocaleString()} of ${totalCount.toLocaleString()}`}
+            ? "0 events"
+            : `${firstRow.toLocaleString()}–${lastRow.toLocaleString()} of ${totalCount.toLocaleString()} events shown`}
+          {data?.truncated === true && (
+            <span className="ml-2 text-amber-500">
+              · table capped at {data.perTypeCap.toLocaleString()} per event type — older rows excluded; badges above show today's true totals
+            </span>
+          )}
         </p>
         <div className="flex items-center gap-2">
           <button
