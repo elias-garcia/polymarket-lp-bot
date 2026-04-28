@@ -561,6 +561,236 @@ describe("fill-handler — MINED-only, placedOrders-based identification", () =>
   });
 });
 
+// ─── NO-token attribution tests ─────────────────────────────────────────
+//
+// Two-sided quoting means BUY NO orders are equally common as BUY YES, so
+// every fill-attribution branch must carry its own NO-side coverage. The
+// existing case-1 negRisk-complementary test already verifies the
+// "BUY NO taker hits our BUY YES" direction; these tests cover the
+// symmetric mirror where the bot is the BUY NO maker, plus the BUY NO
+// taker (FAK SELL of NO) and passive SELL NO drain paths.
+describe("fill-handler — NO BUY token attribution", () => {
+  it("case 1 (regular market) — bot's resting BUY NO is hit by a NO SELLER: side+tokenId from placedOrders, price from maker entry", async () => {
+    // Mirror image of the YES BUY test: the bot bought NO at $0.40, a
+    // taker dumped NO into our resting bid. msg.asset_id is NO and
+    // msg.side is SELL (taker's perspective). placedOrders pins our
+    // side to BUY and our tokenId to NO_TOKEN_ID — we do NOT trust
+    // msg.side here for the same reason as YES: the taker's
+    // perspective is opposite ours.
+    const { bus, store, ws, fillHandler, placeOrder } = setupEngine();
+    await fillHandler.start();
+    placeOrder("0xour_buy_no", "BUY", NO_TOKEN_ID);
+
+    const opened = vi.fn();
+    const tripped = vi.fn();
+    bus.on("position:opened", opened);
+    bus.on("market:fill-tripped", tripped);
+
+    ws.deliver({
+      event_type: "trade", type: "TRADE", id: "no_t1", status: "MINED",
+      market: MARKET_ID, asset_id: NO_TOKEN_ID, outcome: "NO",
+      side: "SELL", size: 100, price: 0.40,
+      owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+      taker_order_id: "0xtaker_no_seller",
+      transaction_hash: "0xno1", timestamp: String(Date.now()),
+      maker_orders: [
+        { order_id: "0xour_buy_no", asset_id: NO_TOKEN_ID, matched_amount: 100, outcome: "NO", owner: OUR_UUID, price: 0.40 },
+      ],
+    });
+
+    expect(opened).toHaveBeenCalledOnce();
+    const e = opened.mock.calls[0]![0] as BotEvents["position:opened"][0];
+    expect(e.tokenId).toBe(NO_TOKEN_ID);          // ← NO, not YES
+    expect(e.size).toBe(100);
+    expect(e.price).toBeCloseTo(0.40, 6);
+    expect(tripped).toHaveBeenCalledOnce();
+    expect(store.getState().openPositions[NO_TOKEN_ID]?.size).toBe(100);
+    // The opposite leg's slot is empty — NO BUY filled, YES BUY did not.
+    expect(store.getState().openPositions[YES_TOKEN_ID]).toBeUndefined();
+
+    await fillHandler.stop();
+  });
+
+  it("case 1 (negRisk complementary) — bot's resting BUY NO is hit by a YES BUYER: still records BUY NO @ our maker price", async () => {
+    // The exact mirror of the prod-Ostrava regression test, applied to
+    // the NO leg: msg arrives with msg.side=BUY (taker BUY YES),
+    // msg.asset_id=YES (their token), but our maker entry is on the NO
+    // token. placedOrders pins us to BUY NO at our maker price (0.30),
+    // NOT BUY YES at $0.70.
+    const { bus, store, ws, fillHandler, placeOrder } = setupEngine();
+    await fillHandler.start();
+    placeOrder("0xour_buy_no", "BUY", NO_TOKEN_ID);
+
+    const opened = vi.fn();
+    bus.on("position:opened", opened);
+
+    ws.deliver({
+      event_type: "trade", type: "TRADE", id: "no_t2", status: "MINED",
+      market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+      side: "BUY", size: 50, price: 0.70,                          // taker's price on YES
+      owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+      taker_order_id: "0xtaker_yes_buyer",
+      transaction_hash: "0xno_neg", timestamp: String(Date.now()),
+      maker_orders: [
+        { order_id: "0xour_buy_no", asset_id: NO_TOKEN_ID, matched_amount: 50, outcome: "NO", owner: OUR_UUID, price: 0.30 },
+      ],
+    });
+
+    expect(opened).toHaveBeenCalledOnce();
+    const e = opened.mock.calls[0]![0] as BotEvents["position:opened"][0];
+    expect(e.tokenId).toBe(NO_TOKEN_ID);          // ← OUR token, not msg.asset_id (YES)
+    expect(e.size).toBe(50);
+    expect(e.price).toBeCloseTo(0.30, 6);          // ← OUR maker price, not msg.price (0.70)
+    expect(e.marketId).toBe(MARKET_ID);            // ← OUR marketId from placedOrders
+    expect(store.getState().openPositions[NO_TOKEN_ID]?.size).toBe(50);
+    expect(store.getState().openPositions[YES_TOKEN_ID]).toBeUndefined();
+
+    await fillHandler.stop();
+  });
+
+  it("case 1 — passive ASK SELL of NO fills via a YES SELLER (negRisk complementary): drains NO position", async () => {
+    // The bot is unwinding a NO position via a passive SELL NO @ $0.42.
+    // A taker SELLs YES @ $0.58 (= 1 − 0.42) on the complementary leg;
+    // our maker entry is the SELL NO order. We record SELL NO at our
+    // maker price (drains the position by the matched size).
+    const { bus, store, ws, fillHandler, placeOrder } = setupEngine();
+    await fillHandler.start();
+    placeOrder("0xour_passive_sell_no", "SELL", NO_TOKEN_ID);
+
+    bus.emit("position:opened", {
+      marketId: MARKET_ID as MarketId, tokenId: NO_TOKEN_ID as TokenId,
+      negRisk: true, makerFeeRate: 0, tickSize: 0.01, minOrderSize: 5,
+      size: 100, price: 0.40, timestamp: new Date(),
+    });
+
+    const dumped = vi.fn();
+    const completed = vi.fn();
+    bus.on("position:dumped", dumped);
+    bus.on("lp:dump-completed", completed);
+
+    ws.deliver({
+      event_type: "trade", type: "TRADE", id: "no_t3", status: "MINED",
+      market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+      side: "SELL", size: 60, price: 0.58,                          // taker's view on YES
+      owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+      taker_order_id: "0xtaker_yes_seller",
+      transaction_hash: "0xno_passive", timestamp: String(Date.now()),
+      maker_orders: [
+        { order_id: "0xour_passive_sell_no", asset_id: NO_TOKEN_ID, matched_amount: 60, outcome: "NO", owner: OUR_UUID, price: 0.42 },
+      ],
+    });
+
+    expect(dumped).toHaveBeenCalledOnce();
+    expect(completed).toHaveBeenCalledOnce();
+    const c = completed.mock.calls[0]![0] as BotEvents["lp:dump-completed"][0];
+    expect(c.tokenId).toBe(NO_TOKEN_ID);
+    expect(c.size).toBe(60);
+    expect(c.dumpPrice).toBeCloseTo(0.42, 6);
+    // entry 0.40, dump 0.42 → favorable, spreadCost clamps to 0.
+    expect(c.spreadCost).toBe(0);
+    // 100 − 60 left.
+    expect(store.getState().openPositions[NO_TOKEN_ID]?.size).toBe(40);
+
+    await fillHandler.stop();
+  });
+
+  it("case 2 — bot's FAK SELL of NO position: vw-avg over NO bids, side from placedOrders", async () => {
+    // Phase-2 unwind of a NO position. The FAK is a SELL NO; our
+    // taker_order_id is in placedOrders. The clearing price is the
+    // vw-avg over the NO bid levels we hit, NOT msg.price.
+    const { bus, ws, fillHandler, placeOrder } = setupEngine();
+    await fillHandler.start();
+    placeOrder("0xour_fak_no", "SELL", NO_TOKEN_ID);
+
+    bus.emit("position:opened", {
+      marketId: MARKET_ID as MarketId, tokenId: NO_TOKEN_ID as TokenId,
+      negRisk: false, makerFeeRate: 0, tickSize: 0.01, minOrderSize: 5,
+      size: 200, price: 0.50, timestamp: new Date(),
+    });
+
+    const completed = vi.fn();
+    bus.on("lp:dump-completed", completed);
+
+    // FAK SELL NO hits two bid levels: 100 @ 0.42 + 50 @ 0.40 = 150 tokens.
+    // vw-avg = (42 + 20) / 150 = 0.4133...
+    ws.deliver({
+      event_type: "trade", type: "TRADE", id: "no_t4", status: "MINED",
+      market: MARKET_ID, asset_id: NO_TOKEN_ID, outcome: "NO",
+      side: "SELL", size: 150, price: 0.41,                       // top-level price NOT used
+      owner: OUR_UUID, trade_owner: OUR_UUID,                     // we are the taker
+      taker_order_id: "0xour_fak_no",
+      transaction_hash: "0xno_fak", timestamp: String(Date.now()),
+      maker_orders: [
+        { order_id: "0xother_no_bid_a", asset_id: NO_TOKEN_ID, matched_amount: 100, outcome: "NO", owner: SOMEONE_ELSE, price: 0.42 },
+        { order_id: "0xother_no_bid_b", asset_id: NO_TOKEN_ID, matched_amount:  50, outcome: "NO", owner: SOMEONE_ELSE, price: 0.40 },
+      ],
+    });
+
+    expect(completed).toHaveBeenCalledOnce();
+    const c = completed.mock.calls[0]![0] as BotEvents["lp:dump-completed"][0];
+    expect(c.tokenId).toBe(NO_TOKEN_ID);
+    expect(c.size).toBe(150);
+    expect(c.dumpPrice).toBeCloseTo(0.41333333, 5);
+    // entry 0.50, vw-avg dump 0.4133 → spreadCost ≈ (0.50 − 0.4133) × 150
+    expect(c.spreadCost).toBeCloseTo(13.0, 1);
+  });
+
+  it("case 4 — external maker fill on a NO order missing from placedOrders (rehydration miss)", async () => {
+    // A NO BUY order from a previous bot session is still resting; the
+    // restart rehydration didn't capture it (network blip). When it
+    // fills via a YES BUY taker on negRisk, case 1 misses (orderId not
+    // in placedOrders) and we fall to case 4 — outcome rule recovers
+    // OUR side from the maker entry's outcome ≠ msg.outcome.
+    const { bus, store, ws, fillHandler, placeOrder } = setupEngine();
+    await fillHandler.start();
+
+    // Bootstrap ourUuid via a known maker fill on a different orderId.
+    placeOrder("0xtracked_buy_yes", "BUY", YES_TOKEN_ID);
+    ws.deliver({
+      event_type: "trade", type: "TRADE", id: "boot_uuid", status: "MINED",
+      market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+      side: "SELL", size: 1, price: 0.40,
+      owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+      taker_order_id: "0xboot_taker",
+      transaction_hash: "0xboot", timestamp: String(Date.now()),
+      maker_orders: [
+        { order_id: "0xtracked_buy_yes", asset_id: YES_TOKEN_ID, matched_amount: 1, outcome: "YES", owner: OUR_UUID, price: 0.40 },
+      ],
+    });
+
+    const opened = vi.fn();
+    bus.on("position:opened", opened);
+
+    // Now a stale BUY NO order fills — we never registered the orderId
+    // with placedOrders. msg.side=BUY (taker BUY YES), msg.outcome=YES,
+    // maker outcome=NO → outcome differs → keep msg.side as ours = BUY.
+    ws.deliver({
+      event_type: "trade", type: "TRADE", id: "no_t5", status: "MINED",
+      market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+      side: "BUY", size: 25, price: 0.65,
+      owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+      taker_order_id: "0xtaker_yes_buyer_2",
+      transaction_hash: "0xno_stale", timestamp: String(Date.now()),
+      maker_orders: [
+        { order_id: "0xstale_buy_no", asset_id: NO_TOKEN_ID, matched_amount: 25, outcome: "NO", owner: OUR_UUID, price: 0.35 },
+      ],
+    });
+
+    // The boot-uuid event ran before we subscribed `opened`, so this
+    // spy only counts the case-4 recovery emission.
+    expect(opened).toHaveBeenCalledOnce();
+    const e = opened.mock.calls[0]![0] as BotEvents["position:opened"][0];
+    expect(e.tokenId).toBe(NO_TOKEN_ID);
+    expect(e.size).toBe(25);
+    expect(e.price).toBeCloseTo(0.35, 6);
+    // findMarketByTokenId resolves marketId from the NO tokenId in marketConfigs.
+    expect(e.marketId).toBe(MARKET_ID);
+    expect(store.getState().openPositions[NO_TOKEN_ID]?.size).toBe(25);
+
+    await fillHandler.stop();
+  });
+});
+
 // ─── Production-payload regression tests ─────────────────────────────────
 //
 // These tests use the EXACT wire-format JSON observed from Polymarket

@@ -14,6 +14,21 @@ import { computePassivePrice, computePanicTrigger } from "../pure/unwind-price";
 import { marketLink } from "../pure/telegram-format";
 
 /**
+ * Resolve a "YES" / "NO" side label from a market config for a given token.
+ * Used in telegram messages so operators can tell at a glance which leg of
+ * a two-sided market the engine is unwinding. Falls back to "NO" when the
+ * config is missing — which only happens during unsynchronised state, so
+ * "NO" is the harmless default (the alternative — throwing — would crash
+ * the alert path entirely).
+ */
+function sideOf(
+  marketConfig: { yesTokenId?: string } | undefined,
+  tokenId: string,
+): "YES" | "NO" {
+  return marketConfig?.yesTokenId === tokenId ? "YES" : "NO";
+}
+
+/**
  * Unwind Engine (LP — drain open positions).
  *
  * Two-phase unwind, chosen per-tick per-position:
@@ -356,7 +371,7 @@ export function createUnwindEngine({
       // one-line summary + (optional) error line. Verbose multi-line
       // payload is in the structured log line above.
       const mc = store.getState().marketConfigs[marketId as MarketId];
-      const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
+      const sideLabel = sideOf(mc, tokenId);
       const title = marketLink(mc?.title ?? marketId, mc?.eventSlug);
       const priceFragment = price !== null ? ` @ $${price.toFixed(2)}` : "";
       // Truncate the error to keep the message compact — full stack lives
@@ -482,7 +497,7 @@ export function createUnwindEngine({
     const avgDumpPrice =
       ledger.dumpedSize > 0 ? ledger.dumpedUsdc / ledger.dumpedSize : ledger.avgFillPrice;
     const mcComplete = store.getState().marketConfigs[ledger.marketId];
-    const sideComplete = mcComplete?.yesTokenId === tokenId ? "YES" : "NO";
+    const sideComplete = sideOf(mcComplete, tokenId);
     const titleComplete = marketLink(
       mcComplete?.title ?? ledger.marketId,
       mcComplete?.eventSlug,
@@ -583,7 +598,7 @@ export function createUnwindEngine({
       if (count >= ALERT_AFTER_FAILURES && !orderbookFetchAlertSent.has(tokenId)) {
         orderbookFetchAlertSent.add(tokenId);
         const mc = store.getState().marketConfigs[marketId as MarketId];
-        const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
+        const sideLabel = sideOf(mc, tokenId);
         const title = marketLink(mc?.title ?? marketId, mc?.eventSlug);
         const ERR_MAX = 180;
         const shortErr = msg.length > ERR_MAX ? `${msg.slice(0, ERR_MAX)}…` : msg;
@@ -817,7 +832,7 @@ export function createUnwindEngine({
         // either leg can trip. Derived from marketConfigs, not the
         // position itself, because OpenPosition only carries tokenId.
         const mc = store.getState().marketConfigs[marketId];
-        const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
+        const sideLabel = sideOf(mc, tokenId);
         const title = marketLink(mc?.title ?? marketId, mc?.eventSlug);
         void notifier.notify(
           `📤 <b>Unwind started</b>\n` +
@@ -957,7 +972,7 @@ export function createUnwindEngine({
           if (count >= ALERT_AFTER_FAILURES && !fakHeldByFloorAlertSent.has(tokenId)) {
             fakHeldByFloorAlertSent.add(tokenId);
             const mc = store.getState().marketConfigs[marketId];
-            const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
+            const sideLabel = sideOf(mc, tokenId);
             const title = marketLink(mc?.title ?? marketId, mc?.eventSlug);
             const bestBid = decision.bestPrice ?? 0;
             const reasonLabel: string = triggers.escalatedByEvent
@@ -1031,7 +1046,7 @@ export function createUnwindEngine({
       const costVsEntry = avgFillPrice * dumpSize - expectedNet;
       const costPct = avgFillPrice > 0 ? costVsEntry / (avgFillPrice * dumpSize) : 0;
       const mcFak = store.getState().marketConfigs[marketId];
-      const sideFak = mcFak?.yesTokenId === tokenId ? "YES" : "NO";
+      const sideFak = sideOf(mcFak, tokenId);
       const titleFak = marketLink(mcFak?.title ?? marketId, mcFak?.eventSlug);
       const fakSignCost = costVsEntry >= 0 ? "-" : "+"; // cost is positive ⇒ loss
       // Extra context line only surfaces when the trigger carries info

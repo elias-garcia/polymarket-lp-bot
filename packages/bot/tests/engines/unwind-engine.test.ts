@@ -1729,3 +1729,414 @@ describe("unwind-engine: FAK safety floor invariants", () => {
     expect(signed!).toBeCloseTo(0.425, 5);
   });
 });
+
+// ─── NO-position handling ───────────────────────────────────────────────
+//
+// Two-sided quoting means BUY NO orders are equally common as BUY YES,
+// so the unwind engine must drain NO positions correctly. The engine
+// is parameterised entirely by `position.tokenId` and reads the order
+// book against THAT token, so NO support reduces to verifying:
+//
+//   1. getOrderbook is called with the NO tokenId (the NO book has its
+//      own bids/asks — distinct from the YES book in non-negRisk
+//      markets).
+//   2. signOrder receives the NO tokenId and side=SELL.
+//   3. The stop-loss math (avgFillPrice × (1 − stopLossThreshold)) and
+//      slippage-floor math (× (1 − stopLoss − slippage)) are
+//      symmetric: they apply to the NO entry price, not the
+//      complementary YES price.
+//   4. The Phase-2 FAK refusal path correctly compares against the NO
+//      bestBid (the NO book's best bid, NOT 1 − YES bestBid).
+//
+// These are unit-level invariants — same harness as the YES tests
+// above, just with a NO position fixture.
+
+describe("unwind-engine — NO position handling", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const NO_TOKEN_ID = "tok_no_1";
+
+  function makeNoPosition(overrides: Partial<OpenPosition> = {}): OpenPosition {
+    return {
+      marketId: MARKET_ID,
+      tokenId: NO_TOKEN_ID,
+      negRisk: false,
+      makerFeeRate: 0,
+      tickSize: 0.01,
+      minOrderSize: 5,
+      size: 100,
+      avgFillPrice: 0.4,            // NO bought at $0.40
+      firstFilledAt: new Date(),
+      lastFilledAt: new Date(),
+      ...overrides,
+    };
+  }
+
+  it("Phase 1 passive ASK on NO position: fetches NO book, signs SELL with NO tokenId", async () => {
+    // Bot bought 100 NO @ $0.40. NO book bestAsk $0.43 / bestBid $0.39
+    // → passive ASK at max(0.43 − 0.01, 0.39 + 0.01) = $0.42. The
+    // critical assertions are: (a) the engine pulls the book against
+    // NO_TOKEN_ID, not some YES side, and (b) the signed order carries
+    // NO_TOKEN_ID with side=SELL.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(makeNoPosition());
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: NO_TOKEN_ID,
+      bids: [{ price: 0.39, size: 500 }, { price: 0.38, size: 500 }],
+      asks: [{ price: 0.43, size: 500 }, { price: 0.44, size: 500 }],
+      timestamp: new Date(),
+    }));
+
+    let signedReq: { tokenId: string; side: string; price: number } | undefined;
+    const signOrder = vi.fn(async (req: { tokenId: string; side: string; price: number }) => {
+      signedReq = req;
+      return signedOrder();
+    });
+    const postOrder = vi.fn(async () => ({
+      orderId: "no_passive_1",
+      status: "live",
+      makingAmount: 100,
+      takingAmount: 0,
+      transactionsHashes: [] as string[],
+    }));
+    const cancelOrder = vi.fn(async () => undefined);
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder, cancelOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.10,
+      maxDumpSlippage: 0.05,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000, // Phase 1 enabled
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(getOrderbook).toHaveBeenCalledWith(NO_TOKEN_ID);
+    expect(signedReq).toBeDefined();
+    expect(signedReq!.tokenId).toBe(NO_TOKEN_ID);
+    expect(signedReq!.side).toBe("SELL");
+    // Passive target: max(bestAsk − tick, bestBid + tick) =
+    // max(0.42, 0.40) = 0.42. ceilToTick of 0.42 with 0.01 grid = 0.42.
+    expect(signedReq!.price).toBeCloseTo(0.42, 5);
+
+    await engine.stop();
+  });
+
+  it("Phase 2 FAK on NO position: stop-loss triggered against NO entry price, clamps to safety floor", async () => {
+    // Bot bought NO @ $0.40, stopLoss 0.10, slippage 0.05.
+    //   panic floor   = 0.40 × (1 − 0.10)         = 0.36
+    //   safety floor  = 0.40 × (1 − 0.10 − 0.05)  = 0.34
+    //
+    // NO bid book: 50 @ $0.35 (below panic, above safety) then a
+    // deep $0.20 level. computePanicTrigger walks the book for the
+    // full 100-token dump and finds vw-avg 0.275 < 0.36 → panic.
+    // selectDumpPrice walks down to $0.34 (the safety floor); the
+    // FAK is signed at $0.34 (ceil-tick'd), NOT at the worst bid
+    // $0.20 — the on-exchange limit refuses any fill below 0.34.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(makeNoPosition({ avgFillPrice: 0.4, size: 100 }));
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: NO_TOKEN_ID,
+      bids: [
+        { price: 0.35, size: 50 },    // top level: triggers panic, sits above safety floor
+        { price: 0.20, size: 500 },   // would be hit without the floor clamp
+      ],
+      asks: [{ price: 0.45, size: 500 }],
+      timestamp: new Date(),
+    }));
+
+    let signedReq: { tokenId: string; side: string; price: number } | undefined;
+    const signOrder = vi.fn(async (req: { tokenId: string; side: string; price: number }) => {
+      signedReq = req;
+      return signedOrder();
+    });
+    const postOrder = vi.fn(async () => ({
+      orderId: "no_fak_1",
+      status: "matched",
+      makingAmount: 50,
+      takingAmount: 50 * 0.34,
+      transactionsHashes: ["0xno_fak"],
+    }));
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.10,
+      maxDumpSlippage: 0.05,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000, // panic-driven, not pre-event
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(getOrderbook).toHaveBeenCalledWith(NO_TOKEN_ID);
+    expect(signedReq).toBeDefined();
+    expect(signedReq!.tokenId).toBe(NO_TOKEN_ID);
+    expect(signedReq!.side).toBe("SELL");
+    // Floor = 0.40 × (1 − 0.10 − 0.05) = 0.34. ceilToTick keeps it at 0.34.
+    // The exchange will reject any fill below this limit, so the realised
+    // average is bounded ≥ 0.34 — never the bid-book worst at $0.20.
+    expect(signedReq!.price).toBeCloseTo(0.34, 5);
+    expect(signedReq!.price).toBeGreaterThanOrEqual(0.34);
+
+    await engine.stop();
+  });
+
+  it("Phase 2 FAK on NO position: refuses to dump when NO bestBid is below the slippage floor", async () => {
+    // Same setup, but pre-event timeout fires (forcing FAK) AND the NO
+    // book is even thinner — bestBid 0.20 is below the safety floor
+    // 0.34. selectDumpPrice returns proceed:false; nothing is signed.
+    // The FAK held alert path is exercised after enough consecutive
+    // refusals (default 3); we just verify the immediate refusal here.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makeNoPosition({ avgFillPrice: 0.4, size: 100 }),
+      { eventStartTime: new Date(Date.now() + 60 * 1_000).toISOString() }, // 1 min away → pre-event
+    );
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: NO_TOKEN_ID,
+      bids: [{ price: 0.20, size: 1000 }],   // below floor 0.34
+      asks: [{ price: 0.45, size: 500 }],
+      timestamp: new Date(),
+    }));
+
+    const signOrder = vi.fn(async () => signedOrder());
+    const postOrder = vi.fn();
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.10,
+      maxDumpSlippage: 0.05,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000, // 8h → 1min from event ⇒ inside window
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(getOrderbook).toHaveBeenCalledWith(NO_TOKEN_ID);
+    // Refused — nothing signed, nothing posted. Position holds.
+    expect(signOrder).not.toHaveBeenCalled();
+    expect(postOrder).not.toHaveBeenCalled();
+
+    await engine.stop();
+  });
+
+  it("Phase 2 FAK on NO position: forwards negRisk + tickSize from the position to the signed order", async () => {
+    // negRisk markets have BOTH legs (YES and NO) routed through the
+    // negRiskCtfExchange. A NO position on a negRisk market must sign
+    // with negRisk:true so the order goes to the right exchange. This
+    // is just a propagation check — the real correctness (right
+    // exchange contract, right EIP-712 domain) lives in chain.ts.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makeNoPosition({
+        negRisk: true,
+        tickSize: 0.001,                       // sub-cent grid (e.g. some negRisk markets)
+        makerFeeRate: 0,
+        avgFillPrice: 0.05,                    // dramatic-low NO entry to test thin floors
+        size: 1000,
+      }),
+    );
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: NO_TOKEN_ID,
+      bids: [{ price: 0.045, size: 500 }, { price: 0.040, size: 5000 }],
+      asks: [{ price: 0.055, size: 500 }],
+      timestamp: new Date(),
+    }));
+
+    let signedReq: { tokenId: string; negRisk: boolean; side: string; price: number } | undefined;
+    const signOrder = vi.fn(async (req: { tokenId: string; negRisk: boolean; side: string; price: number }) => {
+      signedReq = req;
+      return signedOrder();
+    });
+    const postOrder = vi.fn(async () => ({
+      orderId: "no_fak_neg",
+      status: "matched",
+      makingAmount: 500,
+      takingAmount: 500 * 0.045,
+      transactionsHashes: ["0xneg"],
+    }));
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.10,
+      maxDumpSlippage: 0.05,
+      preEventFakBufferMs: 0,                 // forced FAK every tick
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(signedReq).toBeDefined();
+    expect(signedReq!.tokenId).toBe(NO_TOKEN_ID);
+    expect(signedReq!.negRisk).toBe(true);
+    expect(signedReq!.side).toBe("SELL");
+    // Floor = 0.05 × (1 − 0.15) = 0.0425. The 0.001 grid lets us land
+    // exactly on $0.043 (ceil to tick).
+    expect(signedReq!.price).toBeCloseTo(0.043, 6);
+    expect(signedReq!.price).toBeGreaterThanOrEqual(0.0425);
+
+    await engine.stop();
+  });
+
+  it("Unwind complete telegram labels SELL as NO when the position's tokenId matches noTokenId", async () => {
+    // Final UI surface: the "Unwind complete" notification reads
+    // marketConfig.yesTokenId vs the position's tokenId to derive the
+    // YES/NO side label. Verify that a NO position produces "NO" in
+    // the message, not "YES".
+    const bus = new EventEmitter<BotEvents>();
+    const NO_POSITION = makeNoPosition({ avgFillPrice: 0.4, size: 100 });
+
+    // Custom store that exposes BOTH yesTokenId and noTokenId in marketConfig.
+    const state = {
+      markets: {},
+      marketConfigs: {
+        [NO_POSITION.marketId]: {
+          eventStartTime: null,
+          tickSize: NO_POSITION.tickSize,
+          makerFeeRate: NO_POSITION.makerFeeRate,
+          negRisk: NO_POSITION.negRisk,
+          yesTokenId: "tok_yes_other",       // ← deliberately not NO_TOKEN_ID
+          noTokenId: NO_TOKEN_ID,
+          title: "Some sports market",
+          eventSlug: "some-event",
+        },
+      },
+      openPositions: { [NO_POSITION.tokenId]: NO_POSITION },
+    };
+    const store = {
+      getState: () => state,
+      destroy: vi.fn(),
+    } as unknown as Parameters<typeof createUnwindEngine>[0]["store"];
+
+    const log = makeLog();
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: NO_TOKEN_ID,
+      bids: [{ price: 0.41, size: 500 }],
+      asks: [{ price: 0.43, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const signOrder = vi.fn(async () => signedOrder());
+    const postOrder = vi.fn(async () => ({
+      orderId: "no_fak_complete",
+      status: "matched",
+      makingAmount: 100,
+      takingAmount: 100 * 0.41,
+      transactionsHashes: ["0xno_complete"],
+    }));
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.10,
+      maxDumpSlippage: 0.05,
+      preEventFakBufferMs: 0,
+      fallbackAbsoluteTimeoutMs: 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    // Seed the ledger with a position:opened so the unwind-complete
+    // path has the `openedSize`/`avgFillPrice` accumulator it needs.
+    bus.emit("position:opened", {
+      marketId: MARKET_ID as ReturnType<typeof makeNoPosition>["marketId"],
+      tokenId: NO_TOKEN_ID as ReturnType<typeof makeNoPosition>["tokenId"],
+      negRisk: false,
+      makerFeeRate: 0,
+      tickSize: 0.01,
+      minOrderSize: 5,
+      size: 100,
+      price: 0.4,
+      timestamp: new Date(),
+    });
+
+    // Drive a tick that signs+posts the FAK, then synthesise the
+    // position:dumped event the WS would have emitted to drive the
+    // "Unwind complete" telegram.
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Empty the position so the "drained" branch fires.
+    state.openPositions = {};
+    bus.emit("position:dumped", {
+      orderId: "no_fak_complete",
+      tokenId: NO_TOKEN_ID as ReturnType<typeof makeNoPosition>["tokenId"],
+      size: 100,
+      dumpPrice: 0.41,
+      transactionHashes: ["0xno_complete"],
+      timestamp: new Date(),
+    });
+
+    const completeMsg = (notify.mock.calls as unknown as Array<[string]>)
+      .map((c) => c[0])
+      .find((m) => m.includes("Unwind complete"));
+    expect(completeMsg).toBeDefined();
+    expect(completeMsg!).toMatch(/100\.00 NO @/);   // ← "NO", not "YES"
+    expect(completeMsg!).not.toMatch(/100\.00 YES @/);
+
+    await engine.stop();
+  });
+});
