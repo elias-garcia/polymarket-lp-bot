@@ -155,3 +155,87 @@ describe("canSatisfyShield", () => {
     expect(canSatisfyShield("bid", 0.48, 0.49, TICK, V, 10_000, lookup)).toBe(false);
   });
 });
+
+// ─── Kaufland scenario: scanner ↔ order-manager agreement ────────────────
+//
+// Repro of the bug observed in production on
+// "LoL: Kaufland Hangry Knights vs ROSSMANN Centaurs": a heavily-skewed
+// market (YES mid 86¢) where the *same physical book* gave very different
+// USDC verdicts depending on which price space the shield was evaluated in.
+//
+// The scanner pre-fix called canSatisfyShield("ask", ...) on the YES book
+// at YES prices — the YES asks at $0.87 multiplied by 3,100 tokens looked
+// like $2,697 of depth, easily passing the $1,000 shield. The order-
+// manager evaluated the same level as a NO bid at $0.13 = $403, which
+// failed the shield. Result: scanner admits the market, order-manager
+// refuses to quote NO, market sits in the cockpit forever quoting only
+// YES. The principled fix in the scanner is to mirror the book and walk
+// NO bids at NO prices, identical to the order-manager. This test pins
+// that the shield-side primitive *itself* gives the right verdict when
+// called the right way — the scanner's wrapper is responsible for
+// passing the mirrored book.
+
+describe("canSatisfyShield — asymmetric market (Kaufland repro)", () => {
+  // Snapshot of the merged book at the moment the bug surfaced.
+  const yesBids: ReadonlyArray<{ price: number; size: number }> = [
+    { price: 0.85, size: 16 },
+    { price: 0.84, size: 1_900 },
+    { price: 0.83, size: 2_400 },
+    { price: 0.80, size: 3_300 },
+  ];
+  const yesAsks: ReadonlyArray<{ price: number; size: number }> = [
+    { price: 0.86, size: 98 },
+    { price: 0.87, size: 3_100 },
+    { price: 0.88, size: 3_400 },
+    { price: 0.91, size: 4_300 },
+  ];
+  const SHIELD = 1_000;
+
+  it("YES BUY shield: passes on the bid side (the side that's actually liquid)", () => {
+    const yesBidLookup = lookupFromArray([...yesBids], TICK);
+    // 0.85 × 16 = $13.60; 0.84 × 1900 = $1596 → cumulative $1609 ≥ shield.
+    const ok = canSatisfyShield("bid", 0.85, 0.86, TICK, V, SHIELD, yesBidLookup);
+    expect(ok).toBe(true);
+  });
+
+  it("PRE-FIX behaviour: walking YES asks at YES prices spuriously passes the shield", () => {
+    // This is what the scanner did before the fix — passes the YES book
+    // raw with side="ask". The walk multiplies tokens × YES price, which
+    // for asks are HIGH (0.86, 0.87) and inflate the apparent depth.
+    const yesAskLookup = lookupFromArray([...yesAsks], TICK);
+    // 0.86 × 98 = $84.28; 0.87 × 3100 = $2697 → cumulative ≈ $2,781 ≫ shield.
+    const ok = canSatisfyShield("ask", 0.85, 0.86, TICK, V, SHIELD, yesAskLookup);
+    expect(ok).toBe(true); // ← inflated PASS — this is the bug we're fixing
+  });
+
+  it("POST-FIX behaviour: walking NO bids at NO prices correctly fails the shield", () => {
+    // The principled fix mirrors the YES book to NO and walks NO bids
+    // at NO prices, matching how the order-manager evaluates the NO
+    // leg. NO prices are LOW (0.13, 0.14) so token-price multiplication
+    // produces a much smaller USDC number on the same physical depth.
+    const noMirrored = mirrorBook({ bids: yesBids, asks: yesAsks } as Book, TICK);
+    const noBestBid = 1 - 0.86; // 0.14
+    const noBestAsk = 1 - 0.85; // 0.15
+    const noBidLookup = lookupFromArray(noMirrored.bids, TICK);
+    // 0.14 × 98 = $13.72; 0.13 × 3100 = $403 → cumulative ≈ $417 < shield.
+    const ok = canSatisfyShield("bid", noBestBid, noBestAsk, TICK, V, SHIELD, noBidLookup);
+    expect(ok).toBe(false); // ← correct FAIL — order-manager would refuse NO
+  });
+
+  it("invariant: scanner agrees with order-manager when both use NO-price math", () => {
+    // The same NO-price math the order-manager runs in
+    // order-manager-engine.ts:244-266 must produce the same boolean as
+    // the scanner's POST-FIX askOk check. If these ever diverge again, a
+    // future bug will leak in: a market admitted but un-quotable on NO.
+    const noMirrored = mirrorBook({ bids: yesBids, asks: yesAsks } as Book, TICK);
+    const noBidLookup = lookupFromArray(noMirrored.bids, TICK);
+    const scannerVerdict = canSatisfyShield("bid", 1 - 0.86, 1 - 0.85, TICK, V, SHIELD, noBidLookup);
+
+    // Order-manager equivalent: walkSideForShield("bid", noBestBid, noBestAsk, ...)
+    const orderManagerWalk = walkSideForShield(
+      "bid", 1 - 0.86, 1 - 0.85, TICK, V, SHIELD, noBidLookup,
+    );
+
+    expect(scannerVerdict).toBe(orderManagerWalk.satisfied);
+  });
+});

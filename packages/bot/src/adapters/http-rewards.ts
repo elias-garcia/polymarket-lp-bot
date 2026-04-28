@@ -17,6 +17,7 @@ import {
   rewardsBoundaryTicks,
   shieldedBidPrice,
   mirrorBook,
+  snapPrice,
 } from "../pure/depth-shield";
 import { hasSufficientDumpLiquidity, stripBotBuyOrder } from "../pure/dump";
 import { isMidpointSafeToQuote } from "../pure/lp-spread";
@@ -716,8 +717,7 @@ export function createHttpRewardsAdapter({
 
   /**
    * Check whether a depth shield on `side` can be satisfied within the
-   * rewards zone. Delegates to the pure depth-shield module, adapting the
-   * flat CLOB snapshot arrays to the generic DepthLookup interface.
+   * rewards zone.
    *
    * When `botOrder` is provided, the bot's own resting BUY order is
    * stripped from the matching side before the depth walk. Our order
@@ -726,11 +726,17 @@ export function createHttpRewardsAdapter({
    * there is no one behind us to absorb a fill, so the shield check would
    * be misleading.
    *
-   * side="bid" — BUY-YES placements. Walks YES bid side; strips `botOrder`
-   *   from YES bids at its native YES-bid price.
-   * side="ask" — BUY-NO placements. Walks YES ask side (= NO bid side via
-   *   complement); strips `botOrder` (our NO BUY) from YES asks at the
-   *   complementary price `1 − no_bid_price`.
+   * side="bid" — BUY-YES placements. Walks YES bids at YES prices.
+   * side="ask" — BUY-NO placements. Walks the YES book MIRRORED into NO
+   *   space (YES asks → NO bids via p → 1−p) at NO prices, exactly the
+   *   way the order-manager evaluates the NO leg in
+   *   order-manager-engine.ts. Walking YES asks at YES prices instead
+   *   would inflate the shield USDC for asymmetric markets (mid ≈ 86¢:
+   *   3,100 tokens at YES 87¢ = $2,697 vs NO 13¢ = $403 — same physical
+   *   level, very different shield verdict). Using the order-manager's
+   *   math here means the scanner agrees with the runtime quoter:
+   *   markets it admits are markets the order-manager will actually
+   *   place on, no zombie one-sided positions.
    */
   function canSatisfyShield(
     side: BookSide,
@@ -744,28 +750,42 @@ export function createHttpRewardsAdapter({
     const yesBook = bookData?.yesBook;
     if (yesBook === undefined) return false;
 
-    const rawLevels = side === "bid" ? yesBook.bids : yesBook.asks;
-    if (rawLevels.length === 0) return false;
+    if (side === "bid") {
+      // YES BUY shield — walk YES bids at YES prices.
+      const rawLevels = yesBook.bids;
+      if (rawLevels.length === 0) return false;
+      const levels: ReadonlyArray<OrderbookLevel> =
+        botOrder !== undefined
+          ? stripBotBuyOrder(rawLevels, botOrder.price, botOrder.remainingSize)
+          : rawLevels;
+      if (levels.length === 0) return false;
+      const bestBid = yesBook.bids[0]?.price ?? 0;
+      const bestAsk = yesBook.asks[0]?.price ?? bestBid + tickSize;
+      const lookup = lookupFromArray(levels, tickSize);
+      return canSatisfyShieldPure("bid", bestBid, bestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup);
+    }
 
-    // For side="bid" the bot order price is already the YES-bid strip price.
-    // For side="ask" our NO BUY at `no_price` appears on the merged book as
-    // a YES ask at `1 − no_price` — that's what we strip.
-    const stripPrice = botOrder === undefined
-      ? undefined
-      : side === "bid" ? botOrder.price : 1 - botOrder.price;
+    // side === "ask" — NO BUY shield. Mirror the YES book into NO space
+    // and walk the NO bids (= mirrored YES asks) at NO prices. botOrder.price
+    // is already in NO price space (it's the placed NO BUY's price, e.g.
+    // $0.13), so no complementary conversion is needed for the strip.
+    const noMirrored = mirrorBook({ bids: yesBook.bids, asks: yesBook.asks }, tickSize);
+    const rawLevels = noMirrored.bids;
+    if (rawLevels.length === 0) return false;
     const levels: ReadonlyArray<OrderbookLevel> =
-      botOrder !== undefined && stripPrice !== undefined
-        ? stripBotBuyOrder(rawLevels, stripPrice, botOrder.remainingSize)
+      botOrder !== undefined
+        ? stripBotBuyOrder(rawLevels, botOrder.price, botOrder.remainingSize)
         : rawLevels;
     if (levels.length === 0) return false;
-
-    // best bid/ask come from the raw book (never stripped) — we need the true
-    // rewards-zone boundary, which is based on the actual market, not our view.
-    const bestBid = yesBook.bids[0]?.price ?? 0;
-    const bestAsk = yesBook.asks[0]?.price ?? bestBid + tickSize;
-
+    // NO best bid = 1 − YES best ask, NO best ask = 1 − YES best bid.
+    // Snap defensively — the mirrored book is already snapped, but the
+    // rewards-zone boundary calc is sensitive to floating-point drift.
+    const yesBestBid = yesBook.bids[0]?.price ?? 0;
+    const yesBestAsk = yesBook.asks[0]?.price ?? yesBestBid + tickSize;
+    const noBestBid = snapPrice(1 - yesBestAsk, tickSize);
+    const noBestAsk = snapPrice(1 - yesBestBid, tickSize);
     const lookup = lookupFromArray(levels, tickSize);
-    return canSatisfyShieldPure(side, bestBid, bestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup);
+    return canSatisfyShieldPure("bid", noBestBid, noBestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup);
   }
 
   /**
