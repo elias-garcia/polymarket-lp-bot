@@ -39,7 +39,7 @@ export const config: Config = {
     // — maker rebates net them out on our LP flow.
     // Also used by the scanner for expected-cost ranking and by the cockpit
     // card to display the FAK P&L scenario.
-    stopLossThreshold: 0.1,
+    stopLossThreshold: 0.075,
 
     // Execution slippage tolerance past the stop-loss trigger. When a
     // stop-loss-triggered FAK would clear below fillPrice × (1 − stopLoss −
@@ -52,7 +52,7 @@ export const config: Config = {
     // legacy single-knob behaviour is preserved on first boot, but the
     // dashboard can tune this lower (e.g. 2–4) when stopLossThreshold is
     // doing the heavy lifting on adverse-move protection.
-    preEventFakThresholdHours: 8,
+    preEventFakThresholdHours: 4,
 
     // Fallback cap for markets with no eventStartTime (should basically
     // never fire — LP reward markets all carry event times).
