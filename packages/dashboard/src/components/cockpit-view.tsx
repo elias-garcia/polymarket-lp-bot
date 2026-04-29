@@ -942,12 +942,17 @@ function UnwindCard({
       ? Math.min(1, Math.max(0, elapsedMs / totalWindowMs))
       : null;
 
-  // Colour tone driven by time remaining. "imminent" = under 5m OR no ASK
-  // live (FAK will run on the next unwind tick regardless of the clock).
-  const noAskLive = passiveAsk === null;
+  // Colour tone driven by time remaining ONLY. The earlier rule also
+  // forced "imminent" when `passiveAsk === null`, on the (incorrect)
+  // assumption that a missing ASK meant FAK would fire on the next tick.
+  // It doesn't: the unwind engine escalates to Phase-2 only on
+  // `panic || timedOut || escalatedByEvent || subMinimumForceFak` — a
+  // transiently-missing ASK (just-filled position before the engine's
+  // first tick, mid-repost cycle, post-error retry) just gets re-posted.
+  // Painting hours-away countdowns red over that transient state was
+  // misleading; the time-budget is the real signal.
   const tone: "ok" | "warn" | "urgent" | "imminent" =
-    noAskLive ? "imminent"
-    : remainingMs < 5 * 60 * 1_000 ? "imminent"
+    remainingMs < 5 * 60 * 1_000 ? "imminent"
     : remainingMs < 15 * 60 * 1_000 ? "urgent"
     : remainingMs < 30 * 60 * 1_000 ? "warn"
     : "ok";
@@ -1062,7 +1067,11 @@ function UnwindCard({
                 tone === "imminent" && "text-rose-600 dark:text-rose-400",
                 tone === "urgent"   && "text-amber-600 dark:text-amber-400",
                 tone === "warn"     && "text-amber-700 dark:text-amber-500",
-                tone === "ok"       && "text-foreground",
+                // "ok" = ≥ 30m of runway. Use the same emerald the progress
+                // bar fills to so the safe state reads as obviously safe at
+                // a glance (instead of theme-default text which can look
+                // alarming on a dark background sitting next to red labels).
+                tone === "ok"       && "text-emerald-700 dark:text-emerald-400",
               )}
             >
               {fmtDurationMs(remainingMs)}
