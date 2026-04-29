@@ -11,9 +11,13 @@ import {
 } from "@polymarket/db";
 import { desc, eq, not, gte, sql } from "drizzle-orm";
 
-// Default passive-unwind timeout used when bot_config has no row / null value.
-// Matches the bot's hardcoded fallback in packages/bot/src/domain/config.ts.
-const DEFAULT_PRE_EVENT_FAK_BUFFER_MS = 8 * 60 * 60 * 1_000; // 8 hours — mirrors the bot's default and the scanner skip window.
+// Default passive-unwind FAK buffer used when bot_config has no row / null value.
+// Matches the bot's hardcoded fallback `unwind.preEventFakThresholdHours` in
+// packages/bot/src/config.ts (4h). NOT to be confused with the scanner's
+// `skipMarketsStartingWithinHours` (8h) — those were unified in early dev and
+// split apart in task #136 so the unwind FAK trigger can be tuned independently
+// of the scanner's skip-quoting window.
+const DEFAULT_PRE_EVENT_FAK_BUFFER_MS = 4 * 60 * 60 * 1_000; // 4 hours — bot default.
 
 // Default dump slippage gate used when bot_config has no row — matches the
 // hardcoded fallback in packages/bot/src/domain/config.ts. Used by the cockpit
@@ -806,12 +810,15 @@ export async function GET(): Promise<Response> {
         ORDER BY order_id, timestamp DESC
       `),
       // Latest bot_config row — surfaces the stop-loss threshold and the
-      // scanner's skip-within-hours (which doubles as the unwind engine's
-      // pre-event FAK buffer, so the cockpit countdown matches the bot).
+      // unwind engine's pre-event FAK threshold so the cockpit countdown
+      // matches the bot. Note: this is `preEventFakThresholdHours`, NOT
+      // `skipMarketsStartingWithinHours` — the two knobs were unified in
+      // early dev and split in task #136 so the unwind FAK trigger can be
+      // tuned independently of the scanner's skip-quoting window.
       db
         .select({
           stopLossThreshold: botConfig.stopLossThreshold,
-          skipMarketsStartingWithinHours: botConfig.skipMarketsStartingWithinHours,
+          preEventFakThresholdHours: botConfig.preEventFakThresholdHours,
         })
         .from(botConfig)
         .orderBy(desc(botConfig.createdAt))
@@ -1128,12 +1135,14 @@ export async function GET(): Promise<Response> {
       recentDumpsByMarket.set(r.market_id, list);
     }
 
-    // Derived from the scanner's skip-quoting window so cockpit and bot
-    // agree on "force-FAK in X time" without needing a separate config field.
-    const skipHoursRaw = botCfgRows[0]?.skipMarketsStartingWithinHours;
+    // Read the unwind engine's pre-event FAK threshold so the cockpit's
+    // "Force-FAK in X" countdown matches the bot's actual trigger. Falls back
+    // to the bot's hardcoded default (4h) when the column is null — same
+    // semantics as the loader in packages/bot/src/core/config-loader.ts.
+    const preEventFakHoursRaw = botCfgRows[0]?.preEventFakThresholdHours;
     const preEventFakBufferMs =
-      skipHoursRaw !== undefined && skipHoursRaw !== null
-        ? Number(skipHoursRaw) * 60 * 60 * 1_000
+      preEventFakHoursRaw !== undefined && preEventFakHoursRaw !== null
+        ? Number(preEventFakHoursRaw) * 60 * 60 * 1_000
         : DEFAULT_PRE_EVENT_FAK_BUFFER_MS;
     const stopLossThreshold =
       botCfgRows[0]?.stopLossThreshold !== undefined &&
