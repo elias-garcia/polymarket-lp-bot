@@ -3,7 +3,7 @@
 import useSWR from "swr";
 import { Card } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
-import { Trophy, TrendingUp, Activity, ExternalLink, RefreshCw } from "lucide-react";
+import { Trophy, TrendingUp, Activity, ExternalLink, RefreshCw, AlertTriangle } from "lucide-react";
 import type { HistoryResponse, RewardActivity } from "@/app/api/history/route";
 
 // ─── Helpers ──────────────────────────────────────────────────────
@@ -182,6 +182,27 @@ export function HistoryView(): React.JSX.Element {
 
       {data && stats && (
         <>
+          {/* ── Truncation warning ─────────────────────────────
+              Pagination hit the safety cap before reaching the start of
+              activity history — the headline P&L below is computed over
+              only the most-recent slice that was fetched. Older trades
+              still exist on Polymarket; the cap can be raised if this
+              persists. */}
+          {data.truncated && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300 flex items-start gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-medium">History truncated</p>
+                <p className="text-xs mt-0.5 opacity-90">
+                  Fetched {data.pagesFetched.toLocaleString()} pages
+                  ({(data.pagesFetched * 100).toLocaleString()} rows) —
+                  older activity exists beyond what was loaded. P&amp;L is
+                  computed over the recent window only.
+                </p>
+              </div>
+            </div>
+          )}
+
           {/* ── Stat boxes ───────────────────────────────────── */}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <StatBox
@@ -195,14 +216,14 @@ export function HistoryView(): React.JSX.Element {
             <StatBox
               label="All-time P&L"
               value={fmtUsdc(stats.pnlUsdc, true)}
-              sub="realized from trades"
+              sub={data.truncated ? "realized — recent window only" : "realized from trades"}
               positive={stats.pnlUsdc > 0 ? true : stats.pnlUsdc < 0 ? false : null}
               icon={TrendingUp}
             />
             <StatBox
               label="Total Fills"
               value={stats.fillCount.toLocaleString()}
-              sub="unique markets filled all time"
+              sub={`${data.rowCounts.trade.buy.toLocaleString()} BUY · ${data.rowCounts.trade.sell.toLocaleString()} SELL trade rows`}
               positive={null}
               icon={Activity}
             />
