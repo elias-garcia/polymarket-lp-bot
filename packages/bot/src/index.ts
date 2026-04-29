@@ -432,51 +432,90 @@ async function main(): Promise<void> {
   // undefined). Patch up by fetching the configs targeted by ID and
   // promoting their persisted status to FILL_TRIPPED so the next restart
   // is self-consistent.
-  const orphanMarketIds = Array.from(
-    new Set(
-      Object.values(openPositions)
-        .map((p) => p.marketId as string)
-        .filter((m) => reconciled.state.marketConfigs[m] === undefined),
-    ),
-  );
-  const orphanConfigs =
-    orphanMarketIds.length > 0 ? await db.loadMarketConfigsByIds(orphanMarketIds) : [];
-  const augmentedMarketConfigs = { ...reconciled.state.marketConfigs };
-  const augmentedMarkets = { ...reconciled.state.markets };
-  for (const cfg of orphanConfigs) {
-    const { status: _status, ...lpConfig } = cfg;
-    augmentedMarketConfigs[lpConfig.marketId] = lpConfig;
-    augmentedMarkets[lpConfig.marketId] = {
-      ...initialMarketState(),
-      phase: "FILL_TRIPPED",
-      tickSize: lpConfig.tickSize,
-    };
-    // Promote the DB row so the regular reconciler picks it up next
-    // boot (and so the dashboard's market list reflects reality).
-    void db.updateMarketConfigStatus(lpConfig.marketId, "FILL_TRIPPED");
-  }
-  const orphanMissing = orphanMarketIds.filter(
-    (m) => augmentedMarketConfigs[m as `0x${string}`] === undefined,
-  );
-  if (orphanConfigs.length > 0) {
-    log.info(
-      {
-        rehydrated: orphanConfigs.map((c) => c.marketId),
-        missingFromDb: orphanMissing,
-      },
-      "Reconciler: hydrated orphan-position market_configs (DISABLED → FILL_TRIPPED)",
+  // Both blocks below are belt-and-suspenders fix-ups for orphan positions
+  // (markets where the bot has on-chain inventory but no matching DB row).
+  // Wrapped in try/catch because a failure here MUST NOT crash boot — the
+  // unwind engine can already operate on `openPositions` directly using
+  // the CLOB-enriched fields, and the regular reconcile() output is a
+  // valid state. Worst case for a failure: telegrams render with the
+  // short marketId fallback and the dashboard's Unwinding card is missing
+  // — both annoying but recoverable on the next restart that succeeds.
+
+  // Spread-clone into a mutable shape — the regular reconciler returns
+  // a `Readonly<Record<...>>` that we can't index-assign on.
+  let augmentedMarketConfigs: Record<string, import("./domain/config").LpMarketConfig> = {
+    ...reconciled.state.marketConfigs,
+  };
+  let augmentedMarkets: Record<string, import("./domain/state").MarketState> = {
+    ...reconciled.state.markets,
+  };
+
+  try {
+    const orphanMarketIds = Array.from(
+      new Set(
+        Object.values(openPositions)
+          .map((p) => p.marketId as string)
+          .filter((m) => reconciled.state.marketConfigs[m] === undefined),
+      ),
     );
-  } else if (orphanMissing.length > 0) {
-    // Truly external positions — wallet holds tokens for a market the bot
-    // never knew about (manual UI buy on a market the scanner never saw).
-    // Telegrams will fall back to short marketId; the unwind engine still
-    // works because the position's enrichment from the position-reconciler
-    // already set negRisk + makerFeeRate + tickSize + minOrderSize from
-    // `clob.getMarket(marketId)`.
+    const orphanConfigs =
+      orphanMarketIds.length > 0 ? await db.loadMarketConfigsByIds(orphanMarketIds) : [];
+    for (const cfg of orphanConfigs) {
+      const { status: _status, ...lpConfig } = cfg;
+      augmentedMarketConfigs[lpConfig.marketId] = lpConfig;
+      augmentedMarkets[lpConfig.marketId] = {
+        ...initialMarketState(),
+        phase: "FILL_TRIPPED",
+        tickSize: lpConfig.tickSize,
+      };
+      // Promote the DB row so the regular reconciler picks it up next
+      // boot (and so the dashboard's market list reflects reality).
+      // .catch() swallows rejections so an unhandled promise rejection
+      // can't take down the process via Node's unhandledRejection ->
+      // process.exit(1) default.
+      db.updateMarketConfigStatus(lpConfig.marketId, "FILL_TRIPPED").catch(
+        (err: unknown) => {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          log.warn(
+            { marketId: lpConfig.marketId, err: errMsg },
+            "Reconciler: failed to promote orphan market_config to FILL_TRIPPED — non-fatal",
+          );
+        },
+      );
+    }
+    const orphanMissing = orphanMarketIds.filter(
+      (m) => augmentedMarketConfigs[m as `0x${string}`] === undefined,
+    );
+    if (orphanConfigs.length > 0) {
+      log.info(
+        {
+          rehydrated: orphanConfigs.map((c) => c.marketId),
+          missingFromDb: orphanMissing,
+        },
+        "Reconciler: hydrated orphan-position market_configs (DISABLED → FILL_TRIPPED)",
+      );
+    } else if (orphanMissing.length > 0) {
+      // Truly external positions — wallet holds tokens for a market the bot
+      // never knew about (manual UI buy on a market the scanner never saw).
+      // Telegrams will fall back to short marketId; the unwind engine still
+      // works because the position's enrichment from the position-reconciler
+      // already set negRisk + makerFeeRate + tickSize + minOrderSize from
+      // `clob.getMarket(marketId)`.
+      log.warn(
+        { markets: orphanMissing },
+        "Reconciler: open positions on markets unknown to the DB — telegrams will use short marketId fallback",
+      );
+    }
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : String(err);
     log.warn(
-      { markets: orphanMissing },
-      "Reconciler: open positions on markets unknown to the DB — telegrams will use short marketId fallback",
+      { err: errMsg },
+      "Reconciler: orphan-position market_config hydration failed — continuing with regular reconciler output",
     );
+    // Reset to the regular reconciler's output so we don't ship a half-
+    // populated augmented state to the store.
+    augmentedMarketConfigs = { ...reconciled.state.marketConfigs };
+    augmentedMarkets = { ...reconciled.state.markets };
   }
 
   // Backfill `position_opened_events` for any data-api position whose token
@@ -497,43 +536,51 @@ async function main(): Promise<void> {
   //
   // Idempotent across restarts: we check loadKnownPositionOpenedTokenIds()
   // first and only insert tokens not already in the table.
-  const knownPositionTokenIds = await db.loadKnownPositionOpenedTokenIds();
-  const orphanPositions = Object.values(openPositions).filter(
-    (p) => !knownPositionTokenIds.has(p.tokenId as string),
-  );
-  if (orphanPositions.length > 0) {
-    const bootTs = new Date();
-    for (const p of orphanPositions) {
-      try {
-        await db.insertPositionOpenedEvent({
-          marketId: p.marketId,
-          tokenId: p.tokenId,
-          negRisk: p.negRisk,
-          makerFeeRate: p.makerFeeRate,
-          tickSize: p.tickSize,
-          minOrderSize: p.minOrderSize,
-          size: p.size,
-          price: p.avgFillPrice,
-          timestamp: bootTs,
-        });
-      } catch (err: unknown) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        log.warn(
-          { tokenId: p.tokenId, marketId: p.marketId, err: errMsg },
-          "Reconciler: failed to backfill orphan position_opened_event — dashboard will not show this position until next restart",
-        );
+  try {
+    const knownPositionTokenIds = await db.loadKnownPositionOpenedTokenIds();
+    const orphanPositions = Object.values(openPositions).filter(
+      (p) => !knownPositionTokenIds.has(p.tokenId as string),
+    );
+    if (orphanPositions.length > 0) {
+      const bootTs = new Date();
+      for (const p of orphanPositions) {
+        try {
+          await db.insertPositionOpenedEvent({
+            marketId: p.marketId,
+            tokenId: p.tokenId,
+            negRisk: p.negRisk,
+            makerFeeRate: p.makerFeeRate,
+            tickSize: p.tickSize,
+            minOrderSize: p.minOrderSize,
+            size: p.size,
+            price: p.avgFillPrice,
+            timestamp: bootTs,
+          });
+        } catch (err: unknown) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          log.warn(
+            { tokenId: p.tokenId, marketId: p.marketId, err: errMsg },
+            "Reconciler: failed to backfill orphan position_opened_event — dashboard will not show this position until next restart",
+          );
+        }
       }
+      log.info(
+        {
+          backfilled: orphanPositions.map((p) => ({
+            tokenId: p.tokenId,
+            marketId: p.marketId,
+            size: p.size,
+            avgPrice: p.avgFillPrice,
+          })),
+        },
+        "Reconciler: backfilled position_opened_events for orphan positions",
+      );
     }
-    log.info(
-      {
-        backfilled: orphanPositions.map((p) => ({
-          tokenId: p.tokenId,
-          marketId: p.marketId,
-          size: p.size,
-          avgPrice: p.avgFillPrice,
-        })),
-      },
-      "Reconciler: backfilled position_opened_events for orphan positions",
+  } catch (err: unknown) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    log.warn(
+      { err: errMsg },
+      "Reconciler: position_opened_events backfill failed — dashboard's Unwinding cards may not show every position until next restart, but the unwind engine itself still has the in-memory state it needs",
     );
   }
 
