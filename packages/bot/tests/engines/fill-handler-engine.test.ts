@@ -330,12 +330,18 @@ describe("fill-handler — placedOrders-routed, MINED-only", () => {
     await fillHandler.stop();
   });
 
-  it("external taker (no placedOrders match): records using msg.side", async () => {
-    // The manual-UI-sell path. The user sold their YES position via the
-    // Polymarket web UI; the trade arrives on the user channel because
-    // it's our API key, but no `order:placed` was emitted (the bot
-    // didn't post the order). Trust msg.side: taker's perspective IS
-    // ours when we're the taker.
+  it("external taker (no placedOrders match): defensive — no state mutation, only WARN + telegram", async () => {
+    // No client-side evidence the trade involves an order the bot placed
+    // (no maker.order_id ∈ placedOrders, taker_order_id ∉ placedOrders).
+    // Most plausible cause: the operator manually placed an order via
+    // the Polymarket UI on the same wallet (or another tool sharing the
+    // API key did). The OLD behaviour was to trust msg.side / msg.size
+    // / msg.asset_id — but on an external MAKER fill those describe the
+    // OPPOSING leg, producing phantom positions. (Prod incident: a
+    // manual BUY YES @ $0.48 of 2604 was recorded as BUY 9816 NO @
+    // $0.52 because msg fields are the taker's perspective on the LGD
+    // side.) The defensive choice is to NOT mutate position state from
+    // unverified fills — just log + telegram for audit.
     const { bus, store, ws, fillHandler } = setupEngine();
     await fillHandler.start();
 
@@ -343,9 +349,14 @@ describe("fill-handler — placedOrders-routed, MINED-only", () => {
       marketId: MARKET_ID, tokenId: YES_TOKEN_ID, negRisk: false, makerFeeRate: 0,
       tickSize: 0.01, minOrderSize: 5, size: 100, price: 0.40, timestamp: new Date(),
     });
+    const positionBefore = store.getState().openPositions[YES_TOKEN_ID];
 
     const dumped = vi.fn();
+    const opened = vi.fn();
+    const filled = vi.fn();
     bus.on("position:dumped", dumped);
+    bus.on("position:opened", opened);
+    bus.on("order:filled", filled);
 
     ws.deliver({
       event_type: "trade",
@@ -366,11 +377,12 @@ describe("fill-handler — placedOrders-routed, MINED-only", () => {
       ],
     });
 
-    expect(dumped).toHaveBeenCalledOnce();
-    const evt = dumped.mock.calls[0]![0] as BotEvents["position:dumped"][0];
-    expect(evt.size).toBe(100);
-    expect(evt.dumpPrice).toBe(0.42);
-    expect(store.getState().openPositions[YES_TOKEN_ID]).toBeUndefined();
+    // No position state mutation — no order:filled, no position:dumped,
+    // no new position:opened. Pre-existing position is unchanged.
+    expect(filled).not.toHaveBeenCalled();
+    expect(dumped).not.toHaveBeenCalled();
+    expect(opened).not.toHaveBeenCalled();
+    expect(store.getState().openPositions[YES_TOKEN_ID]).toEqual(positionBefore);
 
     await fillHandler.stop();
   });
@@ -772,7 +784,12 @@ describe("fill-handler — production payload regressions (Ostrava: Raul Brancac
     await fillHandler.stop();
   });
 
-  it("SELL dump payload routes via case 3 (external taker) and drains the position", async () => {
+  it("SELL dump payload routes via case 2 (FAK taker_order_id ∈ placedOrders) and drains the position", async () => {
+    // Per task #109, the unwind engine emits `order:placed` for every
+    // Phase-2 FAK SELL it posts. The trade event's `taker_order_id`
+    // therefore matches an entry in `placedOrders`, routing the dump
+    // through Case 2 (we are the taker). We pre-register the FAK SELL
+    // here to mirror that production wiring.
     const { bus, store, ws, fillHandler } = setupProd();
     await fillHandler.start();
 
@@ -792,6 +809,19 @@ describe("fill-handler — production payload regressions (Ostrava: Raul Brancac
     });
     expect(store.getState().openPositions[PROD_YES_TOKEN]?.size).toBe(2.783332);
 
+    // Register the FAK SELL taker so the dump routes via Case 2
+    // (taker side+token+market from placedOrders, VW-avg over makers).
+    bus.emit("order:placed", {
+      orderId: DUMP_PAYLOAD.taker_order_id as BotEvents["order:placed"][0]["orderId"],
+      marketId: PROD_MARKET as BotEvents["order:placed"][0]["marketId"],
+      tokenId: PROD_YES_TOKEN as BotEvents["order:placed"][0]["tokenId"],
+      side: "SELL",
+      price: 0.4,
+      size: 2.78,
+      layer: 0,
+      timestamp: new Date(),
+    });
+
     const dumped = vi.fn();
     const completed = vi.fn();
     const filled = vi.fn();
@@ -803,30 +833,31 @@ describe("fill-handler — production payload regressions (Ostrava: Raul Brancac
 
     expect(dumped).toHaveBeenCalledOnce();
     const dEvt = dumped.mock.calls[0]![0] as BotEvents["position:dumped"][0];
-    // Recorded as SELL YES at $0.40, size 2.78 — exactly the wire values
-    // because case 3 trusts msg.side / msg.asset_id / msg.size / msg.price.
+    // Recorded as SELL YES at $0.40, size 2.78 — Case 2 uses
+    // placedOrders.tokenId (YES) and VW-avg of maker prices ($0.40).
     expect(dEvt.tokenId).toBe(PROD_YES_TOKEN);
     expect(dEvt.size).toBe(2.78);
-    expect(dEvt.dumpPrice).toBe(0.4);
+    // VW-avg over the single maker leg ((0.4×2.78)/2.78) — floating-point
+    // drift from the divide makes this not strictly equal to 0.4.
+    expect(dEvt.dumpPrice).toBeCloseTo(0.4, 10);
 
     expect(completed).toHaveBeenCalledOnce();
     expect(filled).toHaveBeenCalledOnce();
 
     // Position dropped: residual 0.003332 < minOrderSize 5 → reducer
-    // drops the entry. This matches what we saw in prod (Unwind complete
-    // telegram fired). The 0.003332 share remains as wallet dust outside
+    // drops the entry. The 0.003332 share remains as wallet dust outside
     // bot tracking.
     expect(store.getState().openPositions[PROD_YES_TOKEN]).toBeUndefined();
 
     await fillHandler.stop();
   });
 
-  it("end-to-end: BUY fill then SELL dump produces the full lifecycle", async () => {
-    // Full open → close lifecycle on the actual prod payloads. Verifies
-    // both case-1 and case-3 routing in sequence and that the events fire
-    // in the order the rest of the bot expects (so order-manager's
-    // cancel-on-FILL_TRIPPED handler still has the residual to cancel
-    // when the BUY fill arrives).
+  it("end-to-end: BUY fill (Case 1) then SELL dump (Case 2) produces the full lifecycle", async () => {
+    // Full open → close lifecycle on the actual prod payloads. The BUY
+    // fill routes via Case 1 (one of the maker_orders[i].order_id is in
+    // placedOrders). The SELL dump routes via Case 2 because the unwind
+    // engine emits order:placed for every FAK SELL it posts (task #109),
+    // putting taker_order_id into placedOrders.
     const { bus, store, ws, fillHandler } = setupProd();
     await fillHandler.start();
 
@@ -856,6 +887,19 @@ describe("fill-handler — production payload regressions (Ostrava: Raul Brancac
     expect(store.getState().openPositions[PROD_YES_TOKEN]?.size).toBe(2.783332);
     expect(store.getState().markets[PROD_MARKET]?.activeOrders[OUR_RESTING_BUY]?.size)
       .toBeCloseTo(3122.216668, 6);
+
+    // Unwind engine fires its FAK SELL — registers the taker_order_id
+    // in placedOrders before the WS trade arrives.
+    bus.emit("order:placed", {
+      orderId: DUMP_PAYLOAD.taker_order_id as BotEvents["order:placed"][0]["orderId"],
+      marketId: PROD_MARKET as BotEvents["order:placed"][0]["marketId"],
+      tokenId: PROD_YES_TOKEN as BotEvents["order:placed"][0]["tokenId"],
+      side: "SELL",
+      price: 0.4,
+      size: 2.78,
+      layer: 0,
+      timestamp: new Date(),
+    });
 
     ws.deliver(DUMP_PAYLOAD);
     // After the SELL: position dropped (dust), residual BUY untouched
@@ -888,5 +932,311 @@ describe("fill-handler — production payload regressions (Ostrava: Raul Brancac
 
     const dumpSum = DUMP_PAYLOAD.maker_orders.reduce((s, m) => s + m.matched_amount, 0);
     expect(dumpSum).toBeCloseTo(DUMP_PAYLOAD.size, 9);
+  });
+});
+
+// ─── pendingToMine race-fix regression tests ─────────────────────────────
+//
+// The MATCHED → cancel → MINED race that produced the prod incident:
+//
+//   t=0  bot places resting BUY YES @ $0.48 (orderId X)
+//   t=t1 WS delivers `{status: MATCHED, maker_orders: [..., X, ...]}`
+//        — fill-handler ignores (only acts on MINED) but pins X into
+//        `pendingToMine` for later attribution
+//   t=t2 reconcile fires (depth_change because the book just shifted),
+//        order-manager calls cancelOrder(X). Exchange returns success.
+//        order:cancelled emits → placedOrders.delete(X)
+//   t=t3 WS delivers `{status: MINED, maker_orders: [..., X, ...]}`
+//        — placedOrders no longer has X, BUT pendingToMine does, so
+//        the lookup still resolves and Case 1 fires correctly. Without
+//        the fix, Case 3 would have fired and recorded the trade from
+//        the taker's perspective (wrong size, wrong token, wrong
+//        price — the exact prod symptom).
+describe("fill-handler — MATCHED→cancel→MINED race (pendingToMine snapshot)", () => {
+  const RACE_MARKET = "0xrace_market";
+  const RACE_YES_TOKEN = "tok_race_yes";
+  const RACE_NO_TOKEN = "tok_race_no";
+  const OUR_RESTING = "0xrace_our_resting_buy";
+  const TAKER = "0xrace_external_taker";
+
+  function setupRace() {
+    const bus = new EventEmitter<BotEvents>();
+    const store = createStateStore(bus, CONFIG, {
+      markets: {},
+      marketConfigs: { [RACE_MARKET]: {
+        marketId: RACE_MARKET,
+        yesTokenId: RACE_YES_TOKEN,
+        noTokenId: RACE_NO_TOKEN,
+        negRisk: false,
+        title: "Race test market",
+        tickSize: 0.01,
+        minOrderSize: 1,
+        clobMinOrderSize: 5,
+        rewardsMaxSpread: 0.05,
+        ratePerDay: 100,
+        competitiveness: 1,
+        rewardScore: 100,
+        maxPosition: 10000,
+        eventStartTime: null,
+        eventSlug: null,
+        volume24h: 1000,
+        bidVol12h: 0,
+        depthBidUsdc: 1000,
+        depthAskUsdc: 1000,
+        queueAheadUsdc: 0,
+        fillRisk: 0,
+        shieldUsdc: 100,
+        marketShareFactor: 1,
+        expectedDailyReward: 100,
+        expectedFillsPerDay: 0,
+        dumpCostPerDay: 0,
+        feeCostPerDay: 0,
+        compositeScore: 100,
+        makerFeeRate: 0,
+        allocatedCapital: 0,
+      } },
+      openPositions: {},
+    } as unknown as Parameters<typeof createStateStore>[2]);
+    const log = makeLog();
+    const ws = makeWsAdapter();
+    const notify = vi.fn(async () => {});
+    const notifier = { notify } as unknown as Parameters<typeof createFillHandlerEngine>[0]["notifier"];
+    const getOpenOrders = vi.fn(async () => []);
+    const clobAdapter = { getOpenOrders } as unknown as Parameters<typeof createFillHandlerEngine>[0]["clobAdapter"];
+    const fillHandler = createFillHandlerEngine({
+      bus, store,
+      wsAdapter: ws as unknown as Parameters<typeof createFillHandlerEngine>[0]["wsAdapter"],
+      auth: { credentials: { key: "k", secret: "s", passphrase: "p" }, markets: [RACE_YES_TOKEN] } as unknown as Parameters<typeof createFillHandlerEngine>[0]["auth"],
+      clobAdapter, notifier, log,
+    });
+    return { bus, store, ws, fillHandler };
+  }
+
+  // Race-suite-local placeOrder that emits with RACE_MARKET (the file-level
+  // helper hardcodes MARKET_ID, which is a different market not configured
+  // in the race-suite store and would trip the "no loaded config" guard).
+  function placeRaceOrder(
+    bus: EventEmitter<BotEvents>,
+    orderId: string,
+    side: "BUY" | "SELL",
+    tokenId: string,
+    price: number,
+    size: number,
+  ): void {
+    bus.emit("order:placed", {
+      orderId: orderId as BotEvents["order:placed"][0]["orderId"],
+      marketId: RACE_MARKET as BotEvents["order:placed"][0]["marketId"],
+      tokenId: tokenId as BotEvents["order:placed"][0]["tokenId"],
+      side,
+      price,
+      size,
+      layer: 0,
+      timestamp: new Date(),
+    });
+  }
+
+  function makeBuyTrade(status: "MATCHED" | "MINED" | "CONFIRMED" | "FAILED" | "RETRYING", id: string): unknown {
+    // Taker BUYs the NO token; complementary match against our YES BUY.
+    // Top-level fields are taker's perspective (BUY 9816 NO @ $0.52).
+    // Our maker entry is BUY YES @ $0.48 size 2604.
+    return {
+      event_type: "trade",
+      type: "TRADE",
+      id,
+      taker_order_id: TAKER,
+      asset_id: RACE_NO_TOKEN,        // taker's token (NO)
+      market: RACE_MARKET,
+      side: "BUY",                    // taker's side
+      size: 9816,                     // total trade size (taker's perspective)
+      price: 0.52,                    // taker's price
+      trade_owner: "uuid-taker",
+      status,
+      timestamp: String(Date.now()),
+      transaction_hash: "0xtx_race",
+      maker_orders: [
+        // Some external maker on the LGD/NO side
+        { order_id: "0xext_maker_1", asset_id: RACE_NO_TOKEN, matched_amount: 7000, outcome: "NO", owner: "uuid-ext1", price: 0.51 },
+        // Our BUY YES — complementary match (asset_id differs from msg.asset_id)
+        { order_id: OUR_RESTING, asset_id: RACE_YES_TOKEN, matched_amount: 2604, outcome: "YES", owner: "uuid-us", price: 0.48 },
+        // More external makers on the YES side
+        { order_id: "0xext_maker_2", asset_id: RACE_YES_TOKEN, matched_amount: 212, outcome: "YES", owner: "uuid-ext2", price: 0.48 },
+      ],
+    };
+  }
+
+  it("fix: pendingToMine survives order:cancelled between MATCHED and MINED", async () => {
+    const { bus, store, ws, fillHandler } = setupRace();
+    await fillHandler.start();
+
+    // 1. Bot places resting BUY YES @ $0.48.
+    placeRaceOrder(bus, OUR_RESTING, "BUY", RACE_YES_TOKEN, 0.48, 2604);
+
+    const events: Array<{ type: string; payload: unknown }> = [];
+    bus.on("position:opened", (e) => events.push({ type: "position:opened", payload: e }));
+    bus.on("market:fill-tripped", (e) => events.push({ type: "market:fill-tripped", payload: e }));
+    bus.on("order:filled", (e) => events.push({ type: "order:filled", payload: e }));
+
+    // 2. WS delivers MATCHED — pin to pendingToMine, no state change.
+    ws.deliver(makeBuyTrade("MATCHED", "tradeid_race"));
+    expect(events).toHaveLength(0);
+    expect(store.getState().openPositions[RACE_YES_TOKEN]).toBeUndefined();
+
+    // 3. Order-manager observes the post-fill book change, cancels the
+    //    order. order:cancelled fires (this is what would have killed
+    //    the attribution before the fix).
+    bus.emit("order:cancelled", {
+      orderId: OUR_RESTING as BotEvents["order:cancelled"][0]["orderId"],
+      marketId: RACE_MARKET as BotEvents["order:cancelled"][0]["marketId"],
+      reason: "depth_change",
+      timestamp: new Date(),
+    });
+
+    // 4. WS delivers MINED — placedOrders is empty for OUR_RESTING, but
+    //    pendingToMine has it. Lookup resolves, Case 1 fires.
+    ws.deliver(makeBuyTrade("MINED", "tradeid_race"));
+
+    // The fill is recorded as BUY YES @ $0.48 size 2604 — OUR
+    // perspective from the maker entry, NOT the taker's BUY 9816 NO
+    // @ $0.52 from the top-level fields.
+    const opened = events.find((e) => e.type === "position:opened");
+    expect(opened).toBeDefined();
+    const op = opened!.payload as BotEvents["position:opened"][0];
+    expect(op.tokenId).toBe(RACE_YES_TOKEN);
+    expect(op.size).toBe(2604);
+    expect(op.price).toBeCloseTo(0.48, 10);
+
+    // openPositions correctly reflects 2604 YES (NOT 9816 NO).
+    expect(store.getState().openPositions[RACE_YES_TOKEN]?.size).toBe(2604);
+    expect(store.getState().openPositions[RACE_NO_TOKEN]).toBeUndefined();
+
+    await fillHandler.stop();
+  });
+
+  it("happy path: MATCHED→MINED with no cancel still attributes via Case 1", async () => {
+    // Sanity: ensure the new pin/unpin logic doesn't break the
+    // standard path where the order remains in placedOrders all the
+    // way through MINED.
+    const { bus, store, ws, fillHandler } = setupRace();
+    await fillHandler.start();
+
+    placeRaceOrder(bus, OUR_RESTING, "BUY", RACE_YES_TOKEN, 0.48, 2604);
+
+    ws.deliver(makeBuyTrade("MATCHED", "tradeid_race"));
+    ws.deliver(makeBuyTrade("MINED", "tradeid_race"));
+
+    expect(store.getState().openPositions[RACE_YES_TOKEN]?.size).toBe(2604);
+
+    await fillHandler.stop();
+  });
+
+  it("MINED-only delivery (no preceding MATCHED): pin happens at MINED", async () => {
+    // Some WS replay scenarios may deliver MINED without a prior
+    // MATCHED (e.g., reconnect after the MATCHED was missed). The pin
+    // pre-flight runs on EVERY trade event including MINED, so the
+    // PlacedOrder data is captured before any in-handler state mutation.
+    // This case still resolves via Case 1.
+    const { bus, store, ws, fillHandler } = setupRace();
+    await fillHandler.start();
+
+    placeRaceOrder(bus, OUR_RESTING, "BUY", RACE_YES_TOKEN, 0.48, 2604);
+
+    // Skip MATCHED entirely.
+    ws.deliver(makeBuyTrade("MINED", "tradeid_race"));
+
+    expect(store.getState().openPositions[RACE_YES_TOKEN]?.size).toBe(2604);
+    expect(store.getState().openPositions[RACE_NO_TOKEN]).toBeUndefined();
+
+    await fillHandler.stop();
+  });
+
+  it("FAILED status drops the pendingToMine snapshot (trade won't settle)", async () => {
+    // If MATCHED is followed by FAILED instead of MINED, the trade
+    // never settles. The pin must be cleaned up so a later same-id
+    // MINED replay doesn't accidentally resurrect the entry.
+    const { bus, store, ws, fillHandler } = setupRace();
+    await fillHandler.start();
+
+    placeRaceOrder(bus, OUR_RESTING, "BUY", RACE_YES_TOKEN, 0.48, 2604);
+
+    ws.deliver(makeBuyTrade("MATCHED", "tradeid_race"));
+    // Same trade transitions to FAILED — exchange aborted.
+    ws.deliver(makeBuyTrade("FAILED", "tradeid_race"));
+
+    // Cancel happens after FAILED — placedOrders clears.
+    bus.emit("order:cancelled", {
+      orderId: OUR_RESTING as BotEvents["order:cancelled"][0]["orderId"],
+      marketId: RACE_MARKET as BotEvents["order:cancelled"][0]["marketId"],
+      reason: "depth_change",
+      timestamp: new Date(),
+    });
+
+    // Now a stale MINED replay arrives for the same trade id. The
+    // pendingToMine entry was pruned on FAILED; lookup misses, Case 3
+    // (defensive) fires — no state mutation.
+    ws.deliver(makeBuyTrade("MINED", "tradeid_race"));
+
+    expect(store.getState().openPositions[RACE_YES_TOKEN]).toBeUndefined();
+    expect(store.getState().openPositions[RACE_NO_TOKEN]).toBeUndefined();
+
+    await fillHandler.stop();
+  });
+
+  it("RETRYING preserves the pendingToMine snapshot (exchange may resubmit and MINE)", async () => {
+    // Per Polymarket's WS spec (see ws-clob.ts), RETRYING means the
+    // operator failed to land the on-chain tx and is resubmitting.
+    // The trade is NOT terminal — it can still eventually MINE. If we
+    // dropped the pin on RETRYING, the depth_change race would re-open
+    // for any reorged or out-of-gas tx: the eventual MINED would arrive
+    // after the order-manager has cancelled the (already-matched)
+    // order, and Case 3 would record a phantom from the taker's
+    // perspective. The pin must survive RETRYING.
+    const { bus, store, ws, fillHandler } = setupRace();
+    await fillHandler.start();
+
+    placeRaceOrder(bus, OUR_RESTING, "BUY", RACE_YES_TOKEN, 0.48, 2604);
+
+    // 1. MATCHED → pin established.
+    ws.deliver(makeBuyTrade("MATCHED", "tradeid_race"));
+    // 2. RETRYING — exchange resubmitting tx. Pin must NOT be dropped.
+    ws.deliver(makeBuyTrade("RETRYING", "tradeid_race"));
+    // 3. order-manager observes book change, cancels the order.
+    //    placedOrders evicts OUR_RESTING.
+    bus.emit("order:cancelled", {
+      orderId: OUR_RESTING as BotEvents["order:cancelled"][0]["orderId"],
+      marketId: RACE_MARKET as BotEvents["order:cancelled"][0]["marketId"],
+      reason: "depth_change",
+      timestamp: new Date(),
+    });
+    // 4. Eventually the exchange's resubmitted tx mines. pendingToMine
+    //    still has the snapshot — Case 1 fires, position attributed.
+    ws.deliver(makeBuyTrade("MINED", "tradeid_race"));
+
+    expect(store.getState().openPositions[RACE_YES_TOKEN]?.size).toBe(2604);
+    expect(store.getState().openPositions[RACE_NO_TOKEN]).toBeUndefined();
+
+    await fillHandler.stop();
+  });
+
+  it("CONFIRMED after MINED is a no-op (already processed) and unpins cleanly", async () => {
+    // After MINED processes the trade, we unpin from pendingToMine.
+    // CONFIRMED arriving later should be skipped via processedTradeIds
+    // (no double-counting). The pin pre-flight on CONFIRMED finds nothing
+    // in placedOrders (the order was already filled, also pruned from
+    // pendingToMine on MINED), so it's a clean no-op.
+    const { bus, store, ws, fillHandler } = setupRace();
+    await fillHandler.start();
+
+    placeRaceOrder(bus, OUR_RESTING, "BUY", RACE_YES_TOKEN, 0.48, 2604);
+
+    ws.deliver(makeBuyTrade("MATCHED", "tradeid_race"));
+    ws.deliver(makeBuyTrade("MINED", "tradeid_race"));
+    expect(store.getState().openPositions[RACE_YES_TOKEN]?.size).toBe(2604);
+
+    // CONFIRMED — already processed.
+    const positionBefore = store.getState().openPositions[RACE_YES_TOKEN];
+    ws.deliver(makeBuyTrade("CONFIRMED", "tradeid_race"));
+    expect(store.getState().openPositions[RACE_YES_TOKEN]).toEqual(positionBefore);
+
+    await fillHandler.stop();
   });
 });

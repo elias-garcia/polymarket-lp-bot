@@ -124,6 +124,31 @@ type PlacedOrder = Readonly<{
   marketId: MarketId;
 }>;
 
+/**
+ * `pendingToMine` entry — a snapshot of a `PlacedOrder` pinned at the
+ * moment a trade event was first observed for that orderId (typically on
+ * status=MATCHED). Survives subsequent `order:cancelled` events so we can
+ * still attribute the eventual MINED settlement correctly, even if the
+ * order-manager cancelled the (already-matched) order in the meantime —
+ * the depth_change race that produced the prod incident.
+ */
+type PendingToMineEntry = Readonly<{
+  placed: PlacedOrder;
+  /** Wall-clock ms when this entry was first pinned, for TTL cleanup. */
+  pinnedAt: number;
+}>;
+
+/**
+ * Time window for `pendingToMine` cleanup. Polymarket's MATCHED→MINED
+ * latency is on the order of seconds; 5 minutes is comfortably longer
+ * than any observed window while bounding the leak from a missed-MINED
+ * (e.g. WS disconnect mid-flight). Any entry older than this is pruned.
+ */
+const PENDING_TO_MINE_TTL_MS = 5 * 60 * 1_000;
+
+/** How often to sweep `pendingToMine` for expired entries. */
+const PENDING_TO_MINE_PRUNE_INTERVAL_MS = 60 * 1_000;
+
 export function createFillHandlerEngine({
   bus,
   store,
@@ -134,16 +159,117 @@ export function createFillHandlerEngine({
   log,
 }: FillHandlerEngineDeps): Engine {
   /**
-   * orderId → {side, tokenId} for every order the bot has POSTed during
-   * this run. Populated on `order:placed`, evicted on `order:cancelled`.
-   * Memory growth is bounded by the placement rate; stale entries (fully
-   * filled but not cancelled) leak slowly but cause no correctness issues
-   * since orderIds never repeat.
+   * orderId → {side, tokenId} for every order the bot currently has
+   * RESTING on the exchange. Populated on `order:placed`, evicted on
+   * `order:cancelled`. An orderId leaves this map either when the bot
+   * cancels it OR when the bot mistakenly cancels an already-filled
+   * order — see `pendingToMine` below for the latter.
    */
   const placedOrders = new Map<string, PlacedOrder>();
 
+  /**
+   * orderId → {side, tokenId, pinnedAt} for every order that has been
+   * MATCHED on the exchange but not yet processed via MINED. Critical
+   * to fill attribution: the order-manager's reconcile loop can fire a
+   * cancel on an already-matched order ("depth_change" — the book
+   * shifted because of the match), the exchange returns success on
+   * that cancel, `order:cancelled` fires, and `placedOrders` evicts the
+   * orderId — all BEFORE the MINED settlement event arrives. The
+   * MATCHED snapshot survives that eviction so the eventual MINED
+   * lookup still resolves to a placed order (Case 1) instead of
+   * falling through to Case 3 (external taker — taker's perspective)
+   * which would record a phantom position from the taker's fields.
+   *
+   * Naturally bounded: entries are pruned at the end of MINED handling
+   * (or on RETRYING/FAILED). A periodic cleanup sweeps any leak from
+   * trades that never reach MINED (WS disconnect mid-flight) using
+   * `PENDING_TO_MINE_TTL_MS`.
+   */
+  const pendingToMine = new Map<string, PendingToMineEntry>();
+
   /** MINED tradeIds we've already acted on. Defends against WS replay. */
   const processedTradeIds = new Set<string>();
+
+  /** Periodic prune timer — created on start(), cleared on stop(). */
+  let pruneTimer: ReturnType<typeof setInterval> | null = null;
+
+  /**
+   * Look up a placed-order record for the given orderId, falling back
+   * to the trade-event snapshot. Either map is sufficient evidence that
+   * the orderId is ours; the dual-map design exists only to bridge the
+   * MATCHED→cancel→MINED race. Lookup order is irrelevant — the data
+   * is identical for any orderId present in both — but `placedOrders`
+   * is checked first so the common (non-race) path stays cheap.
+   */
+  function lookupPlaced(orderId: string): PlacedOrder | undefined {
+    const live = placedOrders.get(orderId);
+    if (live !== undefined) return live;
+    return pendingToMine.get(orderId)?.placed;
+  }
+
+  /**
+   * Snapshot any of our orderIds that appear in this trade event into
+   * `pendingToMine`. Runs on EVERY status (MATCHED, MINED, CONFIRMED,
+   * RETRYING, FAILED) — but actual snapshotting only happens for
+   * orderIds still present in `placedOrders` and not already pinned.
+   * Idempotent on repeat WS delivery (same status, same trade).
+   */
+  function pinOurOrderIds(msg: TradeMessage): void {
+    const now = Date.now();
+    let pinned = 0;
+    for (const m of msg.maker_orders ?? []) {
+      const placed = placedOrders.get(m.order_id);
+      if (placed !== undefined && !pendingToMine.has(m.order_id)) {
+        pendingToMine.set(m.order_id, { placed, pinnedAt: now });
+        pinned++;
+      }
+    }
+    const placedTaker = placedOrders.get(msg.taker_order_id);
+    if (placedTaker !== undefined && !pendingToMine.has(msg.taker_order_id)) {
+      pendingToMine.set(msg.taker_order_id, { placed: placedTaker, pinnedAt: now });
+      pinned++;
+    }
+    if (pinned > 0) {
+      log.debug(
+        {
+          tradeId: msg.id,
+          status: msg.status,
+          pinned,
+          pendingToMineSize: pendingToMine.size,
+        },
+        "Fill handler: pinned orderId(s) to pendingToMine",
+      );
+    }
+  }
+
+  /** Drop any pendingToMine entries belonging to this trade. */
+  function unpinTradeOrderIds(msg: TradeMessage): void {
+    for (const m of msg.maker_orders ?? []) pendingToMine.delete(m.order_id);
+    pendingToMine.delete(msg.taker_order_id);
+  }
+
+  /**
+   * Sweep expired entries from `pendingToMine`. Belt-and-suspenders for
+   * the case where MINED never arrives (WS disconnect mid-flight,
+   * exchange-side issue). Without this the map would leak indefinitely.
+   */
+  function pruneExpiredPending(): void {
+    if (pendingToMine.size === 0) return;
+    const cutoff = Date.now() - PENDING_TO_MINE_TTL_MS;
+    let pruned = 0;
+    for (const [oid, entry] of pendingToMine) {
+      if (entry.pinnedAt < cutoff) {
+        pendingToMine.delete(oid);
+        pruned++;
+      }
+    }
+    if (pruned > 0) {
+      log.debug(
+        { pruned, remaining: pendingToMine.size },
+        "Fill handler: pruned expired pendingToMine entries (MATCHED without subsequent MINED)",
+      );
+    }
+  }
 
   function onOrderPlaced(event: OrderPlacedEvent): void {
     placedOrders.set(event.orderId, {
@@ -206,9 +332,39 @@ export function createFillHandlerEngine({
       "Fill handler: trade event received",
     );
 
-    // MINED is the earliest on-chain status. MATCHED is pre-chain
-    // (revertible); CONFIRMED comes after multi-block finality. RETRYING
-    // and FAILED never settle.
+    // ── Pin our orderIds to pendingToMine BEFORE the status filter ──
+    // Polymarket emits one message per status transition (MATCHED →
+    // MINED → CONFIRMED). We only ACT on MINED, but we use any
+    // earlier-status delivery as the first opportunity to snapshot our
+    // PlacedOrder data into `pendingToMine`. This is the depth_change
+    // race fix: between MATCHED and MINED, the order-manager can
+    // observe the post-fill book change, run a reconcile, cancel the
+    // already-matched order, and clear it from `placedOrders`. Without
+    // this snapshot, the MINED handler would see no match in
+    // `placedOrders` and fall through to Case 3 — recording the trade
+    // from the taker's perspective with the wrong size, token, and
+    // price.
+    pinOurOrderIds(msg);
+
+    // Drop the pin only on the terminal-failure status FAILED. Per
+    // Polymarket's WS spec (see ws-clob.ts), RETRYING means "the
+    // operator is resubmitting the underlying transaction" — the
+    // trade may STILL eventually mine. Treating RETRYING as terminal
+    // would re-introduce the depth_change race for any trade whose
+    // first on-chain attempt got reorged or ran out of gas: by the
+    // time MINED arrives the pin would be gone, and Case 3 would
+    // record a phantom from the taker's perspective. Only FAILED is
+    // terminal. MATCHED itself is never unpinned here — that IS the
+    // happy path that must reach MINED with its pin intact.
+    if (msg.status === "FAILED") {
+      unpinTradeOrderIds(msg);
+      return;
+    }
+
+    // MINED is the earliest on-chain status. CONFIRMED comes after
+    // multi-block finality (we already acted on MINED so it's a
+    // no-op below). MATCHED is pre-chain (revertible) — we've done
+    // our snapshotting, now wait.
     if (msg.status !== "MINED") return;
     if (processedTradeIds.has(msg.id)) {
       log.debug(
@@ -225,10 +381,13 @@ export function createFillHandlerEngine({
     notifyRawTradeEvent(msg);
 
     // ── Disambiguate maker vs. taker by orderId ─────────────────────
+    // Lookup checks both `placedOrders` (currently resting) AND
+    // `pendingToMine` (snapshot pinned at first sight of this trade).
+    // Either is sufficient evidence the orderId is ours.
     const ourMakers = (msg.maker_orders ?? []).filter((m) =>
-      placedOrders.has(m.order_id),
+      lookupPlaced(m.order_id) !== undefined,
     );
-    const isOurTaker = placedOrders.has(msg.taker_order_id);
+    const isOurTaker = lookupPlaced(msg.taker_order_id) !== undefined;
 
     let side: Side;
     let size: number;
@@ -241,9 +400,7 @@ export function createFillHandlerEngine({
      * can identify ourselves through placedOrders we MUST use the
      * marketId we recorded at place-time so downstream consumers
      * (marketConfig lookup, position state, telegrams) attribute the
-     * fill to the correct market. The external-taker fallback uses
-     * `msg.market` because in that case we *are* the taker and the
-     * msg's perspective is ours.
+     * fill to the correct market.
      */
     let marketId: MarketId;
 
@@ -252,7 +409,7 @@ export function createFillHandlerEngine({
       // side+tokenId+marketId we recorded at place-time (msg.side is
       // the taker's perspective; msg.asset_id and msg.market are the
       // taker's token and market on negRisk complementary matches).
-      const placed = placedOrders.get(ourMakers[0]!.order_id)!;
+      const placed = lookupPlaced(ourMakers[0]!.order_id)!;
       side = placed.side;
       tokenId = placed.tokenId;
       marketId = placed.marketId;
@@ -270,7 +427,7 @@ export function createFillHandlerEngine({
       // FAK from unwind-engine). Walk all maker legs for the
       // volume-weighted execution price. Use the side+tokenId+marketId
       // we recorded at place-time.
-      const placed = placedOrders.get(msg.taker_order_id)!;
+      const placed = lookupPlaced(msg.taker_order_id)!;
       side = placed.side;
       tokenId = placed.tokenId;
       marketId = placed.marketId;
@@ -285,28 +442,52 @@ export function createFillHandlerEngine({
       price = totalSize > 0 ? totalUsdc / totalSize : msg.price;
       orderId = msg.taker_order_id;
     } else {
-      // Case 3: external taker (manual UI sell, third-party API client
-      // using the same API key, etc). The WS filter delivered this
-      // because it involves our user. Trust msg.side and msg.market
-      // because the taker's perspective IS our perspective when we're
-      // the taker.
-      log.info(
+      // Case 3: no `placedOrders` and no `pendingToMine` evidence that
+      // this trade involves an order the bot placed. Most plausibly:
+      // the user manually placed an order via the Polymarket UI on the
+      // same wallet, or another tool sharing the same API key did.
+      //
+      // The OLD behaviour was to trust `msg.side` / `msg.asset_id` /
+      // `msg.size` / `msg.price` and record a position from the taker's
+      // perspective. That's wrong on at least two counts:
+      //
+      //   • If we're an external MAKER (manual UI buy), the taker's
+      //     fields describe a totally different position — wrong side,
+      //     wrong token, often a much larger size from the opposing
+      //     leg's notional. The exact prod incident this comment
+      //     documents: a manually-placed BUY YES @ $0.48 of 2604 shares
+      //     was recorded as BUY 9816.14 NO @ $0.52, then the unwind
+      //     engine tried to SELL 9816.14 NO that didn't exist on-chain.
+      //
+      //   • If we're an external TAKER (manual UI market sell), msg
+      //     fields are correct, but blindly opening a managed position
+      //     fights the unwind engine: it'll try to drain a position
+      //     the bot didn't open and isn't responsible for.
+      //
+      // The defensive choice: log loudly, telegram the raw payload for
+      // operator audit, but DO NOT mutate position state. Any real
+      // wallet state is reconcilable on next bot restart via
+      // `getOpenOrders` rehydration; missing a manual-UI fill is a
+      // far smaller problem than a phantom position triggering
+      // failed-FAK loops.
+      log.warn(
         {
           tradeId: msg.id,
           marketId: msg.market,
           assetId: msg.asset_id,
           tradeSide: msg.side,
+          tradeSize: msg.size,
+          tradePrice: msg.price,
           takerOrderId: msg.taker_order_id,
           makerCount: msg.maker_orders?.length ?? 0,
+          placedOrdersSize: placedOrders.size,
+          pendingToMineSize: pendingToMine.size,
         },
-        "Fill handler: external taker fill (no placedOrders match) — recording from msg.side",
+        "Fill handler: trade has no placedOrders/pendingToMine match — NOT recording position (defensive: avoids phantom from external maker fills)",
       );
-      side = msg.side;
-      size = msg.size;
-      price = msg.price;
-      tokenId = msg.asset_id as TokenId;
-      marketId = msg.market as MarketId;
-      orderId = msg.taker_order_id;
+      // The raw payload is already in telegram (sent above, before this
+      // branch); the WARN log above carries the structured diagnostic.
+      return;
     }
 
     const txHash = msg.transaction_hash ?? "";
@@ -374,6 +555,10 @@ export function createFillHandlerEngine({
         price,
         timestamp: ts,
       });
+      // Trade settled — drop our pinned snapshot(s). A subsequent
+      // CONFIRMED delivery for the same trade is a no-op via
+      // `processedTradeIds`.
+      unpinTradeOrderIds(msg);
       return;
     }
 
@@ -399,6 +584,8 @@ export function createFillHandlerEngine({
       transactionHashes: txHash ? [txHash] : [],
       timestamp: ts,
     });
+    // Trade settled — drop our pinned snapshot(s).
+    unpinTradeOrderIds(msg);
   }
 
   return {
@@ -443,13 +630,25 @@ export function createFillHandlerEngine({
           handleTrade(message);
         }
       });
+
+      // Periodic sweep of `pendingToMine` so a missed-MINED (e.g. WS
+      // disconnect mid-flight or exchange-side issue) doesn't leak
+      // entries indefinitely. Most entries are pruned synchronously
+      // inside handleTrade — this is the safety net.
+      pruneTimer = setInterval(pruneExpiredPending, PENDING_TO_MINE_PRUNE_INTERVAL_MS);
+
       log.info({}, "LP Fill handler engine started (MINED-only, placedOrders-routed)");
     },
 
     async stop(): Promise<void> {
       bus.off("order:placed", onOrderPlaced);
       bus.off("order:cancelled", onOrderCancelled);
+      if (pruneTimer !== null) {
+        clearInterval(pruneTimer);
+        pruneTimer = null;
+      }
       placedOrders.clear();
+      pendingToMine.clear();
       processedTradeIds.clear();
       await wsAdapter.disconnect();
       log.info({}, "LP Fill handler engine stopped");
