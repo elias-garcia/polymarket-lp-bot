@@ -11,7 +11,7 @@ import type { OpenPosition } from "../domain/position";
 import type { Engine } from "./index";
 import { selectDumpPrice, ceilToTick, floorDumpSize, type OrderbookLevel } from "../pure/dump";
 import { computePassivePrice, computePanicTrigger } from "../pure/unwind-price";
-import { marketLink } from "../pure/telegram-format";
+import { marketLink, shortMarketId } from "../pure/telegram-format";
 
 /**
  * Unwind Engine (LP — drain open positions).
@@ -289,7 +289,7 @@ export function createUnwindEngine({
       s.failedAlerted = true;
       const mc = store.getState().marketConfigs[marketId as MarketId];
       const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
-      const title = marketLink(mc?.title ?? marketId, mc?.eventSlug);
+      const title = marketLink(mc?.title ?? shortMarketId(marketId), mc?.eventSlug);
       const ERR_MAX = 180;
       const shortErr = errMsg.length > ERR_MAX ? `${errMsg.slice(0, ERR_MAX)}…` : errMsg;
       void notifier.notify(
@@ -353,7 +353,7 @@ export function createUnwindEngine({
       // payload is in the structured log line above.
       const mc = store.getState().marketConfigs[marketId as MarketId];
       const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
-      const title = marketLink(mc?.title ?? marketId, mc?.eventSlug);
+      const title = marketLink(mc?.title ?? shortMarketId(marketId), mc?.eventSlug);
       const priceFragment = price !== null ? ` @ $${price.toFixed(2)}` : "";
       // Truncate the error to keep the message compact — full stack lives
       // in the structured logs so this is just a quick triage hint.
@@ -592,7 +592,7 @@ export function createUnwindEngine({
         orderbookFetchAlertSent.add(tokenId);
         const mc = store.getState().marketConfigs[marketId as MarketId];
         const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
-        const title = marketLink(mc?.title ?? marketId, mc?.eventSlug);
+        const title = marketLink(mc?.title ?? shortMarketId(marketId), mc?.eventSlug);
         const ERR_MAX = 180;
         const shortErr = msg.length > ERR_MAX ? `${msg.slice(0, ERR_MAX)}…` : msg;
         void notifier.notify(
@@ -814,7 +814,7 @@ export function createUnwindEngine({
         // position itself, because OpenPosition only carries tokenId.
         const mc = store.getState().marketConfigs[marketId];
         const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
-        const title = marketLink(mc?.title ?? marketId, mc?.eventSlug);
+        const title = marketLink(mc?.title ?? shortMarketId(marketId), mc?.eventSlug);
         void notifier.notify(
           `📤 <b>Unwind started</b>\n` +
             `${title}\n` +
@@ -954,7 +954,7 @@ export function createUnwindEngine({
             fakHeldByFloorAlertSent.add(tokenId);
             const mc = store.getState().marketConfigs[marketId];
             const sideLabel = mc?.yesTokenId === tokenId ? "YES" : "NO";
-            const title = marketLink(mc?.title ?? marketId, mc?.eventSlug);
+            const title = marketLink(mc?.title ?? shortMarketId(marketId), mc?.eventSlug);
             const bestBid = decision.bestPrice ?? 0;
             const reasonLabel: string = triggers.escalatedByEvent
               ? "market_removed"
@@ -1028,7 +1028,7 @@ export function createUnwindEngine({
       const costPct = avgFillPrice > 0 ? costVsEntry / (avgFillPrice * dumpSize) : 0;
       const mcFak = store.getState().marketConfigs[marketId];
       const sideFak = mcFak?.yesTokenId === tokenId ? "YES" : "NO";
-      const titleFak = marketLink(mcFak?.title ?? marketId, mcFak?.eventSlug);
+      const titleFak = marketLink(mcFak?.title ?? shortMarketId(marketId), mcFak?.eventSlug);
       const fakSignCost = costVsEntry >= 0 ? "-" : "+"; // cost is positive ⇒ loss
       // Extra context line only surfaces when the trigger carries info
       // beyond the reason — walked-avg-vs-floor on stop-loss, floor clamp

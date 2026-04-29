@@ -1,5 +1,5 @@
 import { drizzle } from "drizzle-orm/postgres-js";
-import { and, desc, eq, ne, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import postgres from "postgres";
 import { z } from "zod";
 import * as schema from "../db/schema";
@@ -39,6 +39,59 @@ const marketPhaseSchema = z.enum([
 function parsePhase(raw: string | null): MarketPhase {
   const result = marketPhaseSchema.safeParse(raw);
   return result.success ? result.data : "ELIGIBLE";
+}
+
+/**
+ * Map a `market_configs` row to the in-memory `PersistedMarketConfig` shape
+ * the reconciler/state expects. Shared by `loadMarketConfigs` (the regular
+ * boot path that filters out DISABLED markets) and `loadMarketConfigsByIds`
+ * (the targeted lookup that hydrates DISABLED rows for orphan positions).
+ */
+type MarketConfigRow = typeof schema.marketConfigs.$inferSelect;
+
+function rowToPersistedMarketConfig(row: MarketConfigRow): PersistedMarketConfig {
+  const base = {
+    title: row.title,
+    marketId: row.marketId as `0x${string}`,
+    yesTokenId: row.yesTokenId,
+    noTokenId: row.noTokenId,
+    tickSize: 0.01, // not persisted — corrected on first scanner refresh via reduceMarketsRefreshed
+    minOrderSize: Number(row.minOrderSize),
+    clobMinOrderSize: 5, // not persisted — refreshed on first CLOB market fetch
+    rewardsMaxSpread: Number(row.rewardsMaxSpread),
+    ratePerDay: Number(row.ratePerDay),
+    competitiveness: Number(row.competitiveness),
+    maxPosition: row.maxPosition,
+    eventStartTime: row.eventStartTime ?? null,
+    eventSlug: row.eventSlug ?? null,
+    makerFeeRate: row.makerFeeRate ?? 0,
+    volume24h: 0, // two-sided, diagnostic only — not persisted
+    bidVol12h: Number(row.bidVol12h ?? 0),
+    depthBidUsdc: 0, // live book state — refreshed on next tick
+    depthAskUsdc: 0,
+    queueAheadUsdc: 0,
+    fillRisk: 0, // derived from live trades — refreshed on next scan
+    marketShareFactor: Number(row.marketShareFactor ?? 0),
+    expectedDailyReward: 0, // derived — recomputed on next scan
+    expectedFillsPerDay: 0,
+    dumpCostPerDay: 0,
+    feeCostPerDay: 0,
+    compositeScore: Number(row.compositeScore ?? row.rewardScore),
+    shieldUsdc: 0, // derived from bidVol12h — recomputed on next tick
+    allocatedCapital: 0, // runtime-only — NOT stored in DB.
+    // Zero here is intentional: on boot the order manager reads 0,
+    // computes buySize = floor(0 / price) = 0, and produces no desired
+    // orders. restingOrdersMatch([], []) → no spurious cancellations.
+    // The scanner stamps the real value (totalCapital / desired.length)
+    // on its first run before any orders are placed.
+    status: parsePhase(row.status),
+    rewardScore: Number(row.rewardScore),
+  };
+
+  if (row.negRisk && row.negRiskMarketId !== null) {
+    return { ...base, negRisk: true, negRiskMarketID: row.negRiskMarketId };
+  }
+  return { ...base, negRisk: false };
 }
 
 // ─── Types ───────────────────────────────────────────────────────
@@ -123,6 +176,13 @@ export type DbAdapter = {
    * Used by the reconciler on startup to restore the active market set.
    */
   loadMarketConfigs(): Promise<PersistedMarketConfig[]>;
+
+  /**
+   * Targeted load for the boot-time orphan-position fix-up: resolves a
+   * specific set of marketIds regardless of `status`. Returns rows that
+   * `loadMarketConfigs` would skip because they're DISABLED.
+   */
+  loadMarketConfigsByIds(ids: ReadonlyArray<string>): Promise<PersistedMarketConfig[]>;
 
   /**
    * Upsert a market config row.
@@ -293,50 +353,27 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         .from(schema.marketConfigs)
         .where(ne(schema.marketConfigs.status, "DISABLED"));
 
-      return rows.map((row): PersistedMarketConfig => {
-        const base = {
-          title: row.title,
-          marketId: row.marketId as `0x${string}`,
-          yesTokenId: row.yesTokenId,
-          noTokenId: row.noTokenId,
-          tickSize: 0.01, // not persisted — corrected on first scanner refresh via reduceMarketsRefreshed
-          minOrderSize: Number(row.minOrderSize),
-          clobMinOrderSize: 5, // not persisted — refreshed on first CLOB market fetch
-          rewardsMaxSpread: Number(row.rewardsMaxSpread),
-          ratePerDay: Number(row.ratePerDay),
-          competitiveness: Number(row.competitiveness),
-          maxPosition: row.maxPosition,
-          eventStartTime: row.eventStartTime ?? null,
-          eventSlug: row.eventSlug ?? null,
-          makerFeeRate: row.makerFeeRate ?? 0,
-          volume24h: 0, // two-sided, diagnostic only — not persisted
-          bidVol12h: Number(row.bidVol12h ?? 0),
-          depthBidUsdc: 0, // live book state — refreshed on next tick
-          depthAskUsdc: 0,
-          queueAheadUsdc: 0,
-          fillRisk: 0, // derived from live trades — refreshed on next scan
-          marketShareFactor: Number(row.marketShareFactor ?? 0),
-          expectedDailyReward: 0, // derived — recomputed on next scan
-          expectedFillsPerDay: 0,
-          dumpCostPerDay: 0,
-          feeCostPerDay: 0,
-          compositeScore: Number(row.compositeScore ?? row.rewardScore),
-          shieldUsdc: 0, // derived from bidVol12h — recomputed on next tick
-          allocatedCapital: 0, // runtime-only — NOT stored in DB.
-          // Zero here is intentional: on boot the order manager reads 0,
-          // computes buySize = floor(0 / price) = 0, and produces no desired
-          // orders. restingOrdersMatch([], []) → no spurious cancellations.
-          // The scanner stamps the real value (totalCapital / desired.length)
-          // on its first run before any orders are placed.
-          status: parsePhase(row.status),
-          rewardScore: Number(row.rewardScore),
-        };
+      return rows.map(rowToPersistedMarketConfig);
+    },
 
-        if (row.negRisk && row.negRiskMarketId !== null) {
-          return { ...base, negRisk: true, negRiskMarketID: row.negRiskMarketId };
-        }
-        return { ...base, negRisk: false };
-      });
+    /**
+     * Load market configs by exact ids — bypasses the `status != "DISABLED"`
+     * filter that `loadMarketConfigs` applies. Used at boot when the
+     * data-api position-reconciler discovers an on-chain position whose
+     * market was previously DISABLED in the DB (e.g. the bot lost the WS
+     * trade event for the BUY, never tripped the market to FILL_TRIPPED,
+     * but the wallet still holds the inventory). The unwind engine needs
+     * the title / yes-no token map / tickSize / makerFeeRate to drain it
+     * cleanly; the regular reconciler skips DISABLED rows so we have to
+     * re-fetch them here. Returns an empty array if `ids` is empty.
+     */
+    async loadMarketConfigsByIds(ids: ReadonlyArray<string>): Promise<PersistedMarketConfig[]> {
+      if (ids.length === 0) return [];
+      const rows = await db
+        .select()
+        .from(schema.marketConfigs)
+        .where(inArray(schema.marketConfigs.marketId, ids as string[]));
+      return rows.map(rowToPersistedMarketConfig);
     },
 
     async upsertMarketConfig(
