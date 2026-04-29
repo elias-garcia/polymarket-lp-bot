@@ -215,6 +215,19 @@ export type GammaClobLikeMarket = {
   tickSize: number;
   makerFeeRate: number;
   minOrderSize: number;
+  /**
+   * Human-readable market title (e.g. "Mauthausen: Sandro Kopp vs David
+   * Jorda Sanchis"). Empty string if Gamma didn't supply one.
+   * Surfaced for the orphan-position market_config hydration path —
+   * the reward scanner ignores this field and pulls the title from its
+   * own row mapping.
+   */
+  title: string;
+  /**
+   * Polymarket event slug (used for `https://polymarket.com/event/{slug}`
+   * links). Empty string if absent.
+   */
+  eventSlug: string;
 };
 
 export type HttpGammaAdapterDeps = {
@@ -342,6 +355,8 @@ export function createHttpGammaAdapter({
               // structural compatibility.
               makerFeeRate: 0,
               minOrderSize: m.orderMinSize ?? 5,
+              title: deriveTitle(m),
+              eventSlug: m.slug ?? "",
             });
           }
           if (page.nextCursor === undefined) break;

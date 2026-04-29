@@ -489,24 +489,117 @@ async function main(): Promise<void> {
     const orphanMissing = orphanMarketIds.filter(
       (m) => augmentedMarketConfigs[m as `0x${string}`] === undefined,
     );
-    if (orphanConfigs.length > 0) {
+
+    // Final fallback: Gamma fetch for marketIds that aren't in the DB at all.
+    // Happens after a fresh DB or when the wallet holds inventory on a market
+    // the scanner never indexed. Build a minimal LpMarketConfig from Gamma
+    // metadata (title + yes/no tokens + tickSize + makerFeeRate + negRisk)
+    // and persist as FILL_TRIPPED so the next restart finds a real DB row
+    // and so the dashboard's cockpit API + Unwinding cards see the market.
+    //
+    // Fields that Gamma doesn't expose (rewards rate, depth, fillRisk, etc.)
+    // default to 0. Those are runtime-derived and would be refreshed by the
+    // scanner anyway — but a FILL_TRIPPED market is terminal, so they stay
+    // at 0 forever. That's fine: they're informational only on the cockpit's
+    // unwind card.
+    const gammaHydrated: string[] = [];
+    if (orphanMissing.length > 0) {
+      try {
+        const gammaResults = await gammaAdapter.fetchClobLike(orphanMissing);
+        for (const marketId of orphanMissing) {
+          const g = gammaResults.get(marketId);
+          if (g === undefined) continue;
+          if (g.yesTokenId === undefined || g.noTokenId === undefined) {
+            log.warn(
+              { marketId, title: g.title },
+              "Reconciler: Gamma returned market without YES/NO token IDs — skipping orphan hydration",
+            );
+            continue;
+          }
+          const baseConfig = {
+            title: g.title || marketId, // Gamma sometimes empty string — fallback to id
+            marketId: marketId as `0x${string}`,
+            yesTokenId: g.yesTokenId,
+            noTokenId: g.noTokenId,
+            tickSize: g.tickSize,
+            minOrderSize: g.minOrderSize,
+            clobMinOrderSize: g.minOrderSize,
+            rewardsMaxSpread: 0,
+            ratePerDay: 0,
+            competitiveness: 1,
+            rewardScore: 0,
+            maxPosition: 100_000, // permissive; the position is already filled
+            eventStartTime: g.gameStartTime,
+            eventSlug: g.eventSlug || null,
+            makerFeeRate: g.makerFeeRate,
+            volume24h: 0,
+            bidVol12h: 0,
+            askVol12h: 0,
+            depthBidUsdc: 0,
+            depthAskUsdc: 0,
+            queueAheadUsdc: 0,
+            noQueueAheadUsdc: 0,
+            fillRisk: 0,
+            marketShareFactor: 0,
+            expectedDailyReward: 0,
+            expectedFillsPerDay: 0,
+            dumpCostPerDay: 0,
+            feeCostPerDay: 0,
+            compositeScore: 0,
+            shieldUsdc: 0,
+            shieldUsdcNo: 0,
+            allocatedCapital: 0,
+          };
+          const synthetic = g.negRisk && g.negRiskMarketId !== null
+            ? { ...baseConfig, negRisk: true as const, negRiskMarketID: g.negRiskMarketId }
+            : { ...baseConfig, negRisk: false as const };
+          augmentedMarketConfigs[marketId] = synthetic;
+          augmentedMarkets[marketId] = {
+            ...initialMarketState(),
+            phase: "FILL_TRIPPED",
+            tickSize: g.tickSize,
+          };
+          // Persist so the next restart's regular reconciler picks it up.
+          db.upsertMarketConfig(synthetic, "FILL_TRIPPED", 0).catch((err: unknown) => {
+            const errMsg = err instanceof Error ? err.message : String(err);
+            log.warn(
+              { marketId, err: errMsg },
+              "Reconciler: failed to persist Gamma-hydrated orphan market_config — in-memory state still populated, will retry on next restart",
+            );
+          });
+          gammaHydrated.push(marketId);
+        }
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        log.warn(
+          { err: errMsg, markets: orphanMissing },
+          "Reconciler: Gamma orphan-market hydration failed — telegrams will use short marketId fallback",
+        );
+      }
+    }
+
+    const stillMissing = orphanMarketIds.filter(
+      (m) => augmentedMarketConfigs[m as `0x${string}`] === undefined,
+    );
+
+    if (orphanConfigs.length > 0 || gammaHydrated.length > 0) {
       log.info(
         {
-          rehydrated: orphanConfigs.map((c) => c.marketId),
-          missingFromDb: orphanMissing,
+          rehydratedFromDb: orphanConfigs.map((c) => c.marketId),
+          rehydratedFromGamma: gammaHydrated,
+          missing: stillMissing,
         },
         "Reconciler: hydrated orphan-position market_configs (DISABLED → FILL_TRIPPED)",
       );
-    } else if (orphanMissing.length > 0) {
-      // Truly external positions — wallet holds tokens for a market the bot
-      // never knew about (manual UI buy on a market the scanner never saw).
-      // Telegrams will fall back to short marketId; the unwind engine still
-      // works because the position's enrichment from the position-reconciler
-      // already set negRisk + makerFeeRate + tickSize + minOrderSize from
-      // `clob.getMarket(marketId)`.
+    } else if (stillMissing.length > 0) {
+      // Truly external positions — wallet holds tokens for a market neither
+      // the bot's DB nor Gamma know about. Telegrams will fall back to short
+      // marketId; the unwind engine still works because the position's
+      // enrichment from the position-reconciler already set negRisk +
+      // makerFeeRate + tickSize + minOrderSize from `clob.getMarket(marketId)`.
       log.warn(
-        { markets: orphanMissing },
-        "Reconciler: open positions on markets unknown to the DB — telegrams will use short marketId fallback",
+        { markets: stillMissing },
+        "Reconciler: open positions on markets unknown to the DB and Gamma — telegrams will use short marketId fallback",
       );
     }
   } catch (err: unknown) {
