@@ -1,5 +1,5 @@
 {
-  "id": "a3b73aba-5cff-4895-8cd6-8c2c6e378e37",
+  "id": "a9182133-982a-436f-b52f-a15f2542dbc4",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -630,6 +630,13 @@
         },
         "bid_vol_12h": {
           "name": "bid_vol_12h",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'0'"
+        },
+        "ask_vol_12h": {
+          "name": "ask_vol_12h",
           "type": "numeric",
           "primaryKey": false,
           "notNull": true,
@@ -1500,6 +1507,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "ask_vol_12h": {
+          "name": "ask_vol_12h",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": false
+        },
         "depth_bid_usdc": {
           "name": "depth_bid_usdc",
           "type": "numeric",
@@ -1514,6 +1527,12 @@
         },
         "queue_ahead_usdc": {
           "name": "queue_ahead_usdc",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "no_queue_ahead_usdc": {
+          "name": "no_queue_ahead_usdc",
           "type": "numeric",
           "primaryKey": false,
           "notNull": false
@@ -1563,6 +1582,18 @@
         "shield_usdc": {
           "name": "shield_usdc",
           "type": "numeric",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "shield_usdc_no": {
+          "name": "shield_usdc_no",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "shield_failed_side": {
+          "name": "shield_failed_side",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         }

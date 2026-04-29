@@ -5,15 +5,8 @@
     {
       "idx": 0,
       "version": "7",
-      "when": 1777336487302,
-      "tag": "0000_bitter_whistler",
-      "breakpoints": true
-    },
-    {
-      "idx": 1,
-      "version": "7",
-      "when": 1777415554607,
-      "tag": "0001_furry_valkyrie",
+      "when": 1777461226001,
+      "tag": "0000_confused_dreaming_celestial",
       "breakpoints": true
     }
   ]
