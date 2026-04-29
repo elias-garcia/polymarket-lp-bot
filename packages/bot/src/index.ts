@@ -30,6 +30,7 @@ import {
 
 import type { Engine } from "./engines";
 import type { BotState } from "./domain/state";
+import { initialMarketState } from "./domain/state";
 
 /**
  * Bootstrap the Polymarket LP Bot.
@@ -422,9 +423,68 @@ async function main(): Promise<void> {
   // unwind engine on a restart would emit "Unwind started" with the raw
   // marketId hex and default the side label to NO until the scanner's next
   // run rebuilt the configs (which never happens for FILL_TRIPPED markets).
+  //
+  // Edge case the regular reconciler misses: a position whose market is
+  // DISABLED in the DB (e.g. the bot lost the WS trade event for the BUY,
+  // never tripped the market to FILL_TRIPPED, but the wallet still holds
+  // the inventory). `loadMarketConfigs()` filters DISABLED out, so the
+  // unwind engine would see the orphan position with no config — same
+  // failure modes the FILL_TRIPPED path was built to avoid (raw marketId
+  // hex in the telegram, side label defaulting to "NO" because
+  // `marketConfig?.yesTokenId === tokenId` is false when marketConfig is
+  // undefined). Patch up by fetching the configs targeted by ID and
+  // promoting their persisted status to FILL_TRIPPED so the next restart
+  // is self-consistent.
+  const orphanMarketIds = Array.from(
+    new Set(
+      Object.values(openPositions)
+        .map((p) => p.marketId as string)
+        .filter((m) => reconciled.state.marketConfigs[m] === undefined),
+    ),
+  );
+  const orphanConfigs =
+    orphanMarketIds.length > 0 ? await db.loadMarketConfigsByIds(orphanMarketIds) : [];
+  const augmentedMarketConfigs = { ...reconciled.state.marketConfigs };
+  const augmentedMarkets = { ...reconciled.state.markets };
+  for (const cfg of orphanConfigs) {
+    const { status: _status, ...lpConfig } = cfg;
+    augmentedMarketConfigs[lpConfig.marketId] = lpConfig;
+    augmentedMarkets[lpConfig.marketId] = {
+      ...initialMarketState(),
+      phase: "FILL_TRIPPED",
+      tickSize: lpConfig.tickSize,
+    };
+    // Promote the DB row so the regular reconciler picks it up next
+    // boot (and so the dashboard's market list reflects reality).
+    void db.updateMarketConfigStatus(lpConfig.marketId, "FILL_TRIPPED");
+  }
+  const orphanMissing = orphanMarketIds.filter(
+    (m) => augmentedMarketConfigs[m as `0x${string}`] === undefined,
+  );
+  if (orphanConfigs.length > 0) {
+    log.info(
+      {
+        rehydrated: orphanConfigs.map((c) => c.marketId),
+        missingFromDb: orphanMissing,
+      },
+      "Reconciler: hydrated orphan-position market_configs (DISABLED → FILL_TRIPPED)",
+    );
+  } else if (orphanMissing.length > 0) {
+    // Truly external positions — wallet holds tokens for a market the bot
+    // never knew about (manual UI buy on a market the scanner never saw).
+    // Telegrams will fall back to short marketId; the unwind engine still
+    // works because the position's enrichment from the position-reconciler
+    // already set negRisk + makerFeeRate + tickSize + minOrderSize from
+    // `clob.getMarket(marketId)`.
+    log.warn(
+      { markets: orphanMissing },
+      "Reconciler: open positions on markets unknown to the DB — telegrams will use short marketId fallback",
+    );
+  }
+
   const seededState = {
-    markets: reconciled.state.markets,
-    marketConfigs: reconciled.state.marketConfigs,
+    markets: augmentedMarkets,
+    marketConfigs: augmentedMarketConfigs,
     openPositions,
   };
 

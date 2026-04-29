@@ -39,3 +39,18 @@ export function marketLink(
   const href = `https://polymarket.com/event/${encodeURIComponent(eventSlug)}`;
   return `<a href="${href}">${escapeHtml(title)}</a>`;
 }
+
+/**
+ * Truncate a 0x-prefixed marketId hex to a readable short form for the
+ * cases where the bot has a position on a market it has no config for
+ * (boot-time orphan, manual UI buy on a market the scanner never saw).
+ * Returns "0xabcdef…1234" — first 8 hex chars after `0x`, ellipsis, last
+ * 4 chars. For any non-0x string returns the input as-is.
+ *
+ * Callers should prefer the actual market title; this is a last-resort
+ * fallback so the operator at least has something readable to grep.
+ */
+export function shortMarketId(marketId: string): string {
+  if (!marketId.startsWith("0x") || marketId.length < 14) return marketId;
+  return `${marketId.slice(0, 10)}…${marketId.slice(-4)}`;
+}

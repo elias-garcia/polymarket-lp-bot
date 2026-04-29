@@ -3,7 +3,7 @@ import type { BotEvents } from "../domain/events";
 import type { NotifierAdapter } from "../adapters/notifier";
 import type { StateStore } from "./state";
 import type { LogAdapter } from "../domain/log";
-import { marketLink } from "../pure/telegram-format";
+import { marketLink, shortMarketId } from "../pure/telegram-format";
 
 export type EventNotifier = {
   /** Stop listening to bus events. */
@@ -50,7 +50,7 @@ export function createEventNotifier({
    */
   function titleLine(marketId: string): string {
     const cfg = store.getState().marketConfigs[marketId];
-    const title = cfg?.title ?? marketId.slice(0, 10) + "…";
+    const title = cfg?.title ?? shortMarketId(marketId);
     return marketLink(title, cfg?.eventSlug);
   }
 
