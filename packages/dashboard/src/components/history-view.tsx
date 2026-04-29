@@ -163,6 +163,19 @@ export function HistoryView(): React.JSX.Element {
       <div>
         <h1 className="text-xl font-semibold">History</h1>
         <p className="text-base text-muted-foreground mt-0.5">All-time performance from the Polymarket activity feed</p>
+        {data?.walletAddress && (
+          <p className="text-xs text-muted-foreground mt-1 font-mono">
+            Wallet:{" "}
+            <a
+              href={`https://polymarket.com/profile/${data.walletAddress}`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="hover:text-foreground transition-colors underline-offset-2 hover:underline"
+            >
+              {data.walletAddress}
+            </a>
+          </p>
+        )}
       </div>
 
       {error && (
@@ -228,6 +241,77 @@ export function HistoryView(): React.JSX.Element {
               icon={Activity}
             />
           </div>
+
+          {/* ── Activity-type diagnostic strip ──────────────────────
+              Mostly invisible in the steady state — only renders chips
+              for non-trade activity types that actually have rows. Lets
+              the operator cross-check the API response against
+              Polymarket's portfolio numbers (REDEEMs are folded into
+              P&L as synthetic SELLs; SPLIT/CONVERSION/DEPOSIT are
+              shown as audit context but never affect P&L). */}
+          {(data.rowCounts.redeem > 0 ||
+            data.rowCounts.merge > 0 ||
+            data.rowCounts.split > 0 ||
+            data.rowCounts.conversion > 0 ||
+            data.rowCounts.yield > 0 ||
+            data.rowCounts.referralReward > 0 ||
+            data.rowCounts.deposit > 0 ||
+            data.rowCounts.withdrawal > 0 ||
+            data.rowCounts.other > 0 ||
+            data.rowCounts.trade.other > 0) && (
+            <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
+              {data.rowCounts.redeem > 0 && (
+                <span className="rounded-md border border-border px-2 py-0.5">
+                  {data.rowCounts.redeem} REDEEM (counted as SELL)
+                </span>
+              )}
+              {data.rowCounts.merge > 0 && (
+                <span className="rounded-md border border-border px-2 py-0.5">
+                  {data.rowCounts.merge} MERGE (counted as SELL)
+                </span>
+              )}
+              {data.rowCounts.split > 0 && (
+                <span className="rounded-md border border-border px-2 py-0.5">
+                  {data.rowCounts.split} SPLIT (audit only)
+                </span>
+              )}
+              {data.rowCounts.conversion > 0 && (
+                <span className="rounded-md border border-border px-2 py-0.5">
+                  {data.rowCounts.conversion} CONVERSION (audit only)
+                </span>
+              )}
+              {data.rowCounts.yield > 0 && (
+                <span className="rounded-md border border-border px-2 py-0.5">
+                  {data.rowCounts.yield} YIELD
+                </span>
+              )}
+              {data.rowCounts.referralReward > 0 && (
+                <span className="rounded-md border border-border px-2 py-0.5">
+                  {data.rowCounts.referralReward} REFERRAL
+                </span>
+              )}
+              {data.rowCounts.deposit > 0 && (
+                <span className="rounded-md border border-border px-2 py-0.5">
+                  {data.rowCounts.deposit} DEPOSIT
+                </span>
+              )}
+              {data.rowCounts.withdrawal > 0 && (
+                <span className="rounded-md border border-border px-2 py-0.5">
+                  {data.rowCounts.withdrawal} WITHDRAWAL
+                </span>
+              )}
+              {data.rowCounts.other > 0 && (
+                <span className="rounded-md border border-amber-300 dark:border-amber-700 px-2 py-0.5 text-amber-700 dark:text-amber-300">
+                  {data.rowCounts.other} unknown type
+                </span>
+              )}
+              {data.rowCounts.trade.other > 0 && (
+                <span className="rounded-md border border-amber-300 dark:border-amber-700 px-2 py-0.5 text-amber-700 dark:text-amber-300">
+                  {data.rowCounts.trade.other} TRADE w/ non-BUY/SELL side
+                </span>
+              )}
+            </div>
+          )}
 
           {/* Reward transactions table */}
           <Card className="overflow-hidden">
