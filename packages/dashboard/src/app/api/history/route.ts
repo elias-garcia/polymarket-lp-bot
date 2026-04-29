@@ -55,20 +55,6 @@ export type HistoryResponse = {
     trade: { buy: number; sell: number; other: number };
     reward: number;
     makerRebate: number;
-    /** Token-redemption proceeds (winning side of a resolved market). */
-    redeem: number;
-    /** YES+NO atomic merge into USDC. */
-    merge: number;
-    /** Token splits (USDC → YES+NO). Net-zero on USDC, listed for audit. */
-    split: number;
-    /** negRisk-related conversions. */
-    conversion: number;
-    /** Yield / referral / external rewards. */
-    yield: number;
-    referralReward: number;
-    deposit: number;
-    withdrawal: number;
-    /** Catch-all for any new types Polymarket adds. */
     other: number;
   };
 };
@@ -99,14 +85,6 @@ export async function GET(): Promise<NextResponse> {
     let buyTrades = 0;
     let sellTrades = 0;
     let otherSideTrades = 0;
-    let redeemRows = 0;
-    let mergeRows = 0;
-    let splitRows = 0;
-    let conversionRows = 0;
-    let yieldRows = 0;
-    let referralRewardRows = 0;
-    let depositRows = 0;
-    let withdrawalRows = 0;
     let otherRows = 0;
 
     for (const item of all) {
@@ -128,22 +106,6 @@ export async function GET(): Promise<NextResponse> {
           // Surface the count so we don't silently miscalculate.
           otherSideTrades++;
         }
-      } else if (item.type === "REDEEM") {
-        redeemRows++;
-      } else if (item.type === "MERGE") {
-        mergeRows++;
-      } else if (item.type === "SPLIT") {
-        splitRows++;
-      } else if (item.type === "CONVERSION") {
-        conversionRows++;
-      } else if (item.type === "YIELD") {
-        yieldRows++;
-      } else if (item.type === "REFERRAL_REWARD") {
-        referralRewardRows++;
-      } else if (item.type === "DEPOSIT") {
-        depositRows++;
-      } else if (item.type === "WITHDRAWAL") {
-        withdrawalRows++;
       } else {
         otherRows++;
       }
@@ -171,14 +133,6 @@ export async function GET(): Promise<NextResponse> {
         trade: { buy: buyTrades, sell: sellTrades, other: otherSideTrades },
         reward: activities.filter((a) => a.type === "REWARD").length,
         makerRebate: activities.filter((a) => a.type === "MAKER_REBATE").length,
-        redeem: redeemRows,
-        merge: mergeRows,
-        split: splitRows,
-        conversion: conversionRows,
-        yield: yieldRows,
-        referralReward: referralRewardRows,
-        deposit: depositRows,
-        withdrawal: withdrawalRows,
         other: otherRows,
       },
     };

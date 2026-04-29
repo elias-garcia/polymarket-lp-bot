@@ -289,64 +289,20 @@ export async function fetchRecentActivity(address: string): Promise<RawActivity[
   }
 }
 
-/**
- * Extract trade-equivalent rows from an activity list, shaped for
- * `computeCashflowPnl`.
- *
- * Counts TRADE rows directly. Also folds in `REDEEM` and `MERGE` rows as
- * synthetic SELL legs:
- *
- *   • REDEEM — a winning market resolved and the user claimed `size`
- *     winning tokens for `usdcSize` USDC (typically size × $1). Without
- *     this synthetic SELL, the original BUY sits in the bucket forever
- *     as "open inventory" (BUY > 0, SELL = 0) and is excluded from the
- *     closed-bucket P&L sum — so a winning resolution silently drops
- *     out of the headline figure. With it, the bucket closes and the
- *     gain (≈ size × ($1 − avgEntry)) shows up in P&L the same way a
- *     manual SELL @ $1 would.
- *
- *   • MERGE — the user atomically combined `size` YES + `size` NO into
- *     `usdcSize` USDC. Same idea: treat the proceeds as a SELL against
- *     the asset that triggered the merge row.
- *
- *   Polymarket's data-api also surfaces SPLIT, CONVERSION, DEPOSIT,
- *   WITHDRAWAL, YIELD, and REFERRAL_REWARD. Of those, SPLIT/CONVERSION
- *   move tokens at zero net USDC against a market — they don't belong
- *   in cashflow P&L. DEPOSIT/WITHDRAWAL move USDC but aren't market
- *   activity. YIELD and REFERRAL_REWARD are positive cashflow but not
- *   tied to a position; they're surfaced in the rewards column instead.
- *
- * For LOSING resolutions there is no event from data-api: the tokens
- * just become worthless and the BUY-only bucket keeps showing as "open"
- * — that's a real gap in the cashflow approach but it's a Polymarket
- * data-model limitation, not something we can fix from the activity
- * feed alone.
- */
+/** Extract just the TRADE rows from an activity list, shaped for `computeCashflowPnl`. */
 export function tradesFromActivity(
   items: ReadonlyArray<RawActivity>,
 ): RawTradeActivity[] {
   const trades: RawTradeActivity[] = [];
   for (const it of items) {
-    if (it.type === "TRADE") {
-      trades.push({
-        side: it.side,
-        usdcSize: it.usdcSize,
-        size: it.size,
-        asset: it.asset,
-        conditionId: it.conditionId,
-      });
-    } else if (it.type === "REDEEM" || it.type === "MERGE") {
-      // Synthetic SELL — the user received `usdcSize` USDC by giving
-      // up `size` tokens. Side is forced to "SELL" regardless of what
-      // (if anything) the row's `side` field carries.
-      trades.push({
-        side: "SELL",
-        usdcSize: it.usdcSize,
-        size: it.size,
-        asset: it.asset,
-        conditionId: it.conditionId,
-      });
-    }
+    if (it.type !== "TRADE") continue;
+    trades.push({
+      side: it.side,
+      usdcSize: it.usdcSize,
+      size: it.size,
+      asset: it.asset,
+      conditionId: it.conditionId,
+    });
   }
   return trades;
 }
