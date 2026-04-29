@@ -535,7 +535,12 @@ function DepthLadder({
             YES BUY and NO BUY render identically on the merged-book view;
             the hover tooltip exposes the native-token + native-price for
             NO orders so the operator can still map a displayed ask-side
-            level back to the BUY NO they actually signed. */}
+            level back to the BUY NO they actually signed.
+            $ value uses the order's NATIVE price (not the merged-book display
+            price). For a NO BUY at NO $0.18 displayed as YES ask $0.82, the
+            real capital deployed is 27 × $0.18 = $4.86, not 27 × $0.82 = $22.
+            Using level.price for both legs over-states NO BUY notional on
+            asymmetric markets where YES and NO prices diverge. */}
         {isOurs && (
           <span
             className={cn(
@@ -553,7 +558,7 @@ function DepthLadder({
             ours&nbsp;{fmtTokenSize(ourSize)}
             <span className="hidden sm:inline">
               &nbsp;<span className="opacity-50 font-normal text-[10px]">·</span>&nbsp;
-              <span className="opacity-75 font-normal">{fmtBookUsdc(ourSize * level.price)}</span>
+              <span className="opacity-75 font-normal">{fmtBookUsdc(ourSize * (nativePrice ?? level.price))}</span>
             </span>
           </span>
         )}
