@@ -144,8 +144,22 @@ export function computeCashflowPnl(
 
 const DATA_API = "https://data-api.polymarket.com";
 const PAGE_SIZE = 100;
-/** Hard ceiling on pages fetched — protects against an unbounded history. */
-const SAFETY_PAGES = 200;
+/**
+ * Hard ceiling on pages fetched — protects against an unbounded history.
+ *
+ * 1000 pages × 100 rows = 100k activity rows. Each maker rebate, reward, and
+ * partial trade fill is one row, so an active LP wallet can accumulate rows
+ * fast: a bot at 100 placements/day with 2 partial fills each + daily LP +
+ * one rebate per fill = ~300 rows/day, hitting 100k around day 330.
+ *
+ * The previous 200-page (20k row) cap was hitting wallets after only ~2
+ * months of activity, silently truncating older history and undercounting
+ * BUYs that had been dumped — the visible symptom was a closed-bucket
+ * showing as "still open" (SELL inside the window, BUY outside) and being
+ * dropped from the all-time P&L. When the cap is hit we surface a
+ * `truncated` flag so the UI can warn the operator.
+ */
+const SAFETY_PAGES = 1000;
 
 function parseActivityRow(raw: unknown): RawActivity {
   const row = (raw ?? {}) as Record<string, unknown>;
@@ -171,15 +185,46 @@ function parseActivityRow(raw: unknown): RawActivity {
  * older).
  *
  * Throws on non-ok HTTP. Callers that want to fail soft should catch.
+ *
+ * The plain `fetchAllActivity` returns just the rows, dropping the
+ * truncation signal. Callers that need to know whether the SAFETY_PAGES
+ * cap was hit (so they can warn the operator) should call
+ * `fetchAllActivityWithMeta` instead.
  */
 export async function fetchAllActivity(
   address: string,
   opts: { sinceSeconds?: number } = {},
 ): Promise<RawActivity[]> {
+  const { rows } = await fetchAllActivityWithMeta(address, opts);
+  return rows;
+}
+
+export type FetchActivityResult = Readonly<{
+  rows: RawActivity[];
+  /**
+   * True when the fetch hit `SAFETY_PAGES` without seeing an empty page.
+   * Caller-visible signal that older rows may exist beyond what was
+   * returned — the all-time P&L computed from `rows` is then a lower
+   * bound on activity volume (and could under- or over-state realized
+   * P&L depending on whether the truncated period had net wins or
+   * losses).
+   */
+  truncated: boolean;
+  /** Total number of pages actually fetched (1-based count). */
+  pagesFetched: number;
+}>;
+
+export async function fetchAllActivityWithMeta(
+  address: string,
+  opts: { sinceSeconds?: number } = {},
+): Promise<FetchActivityResult> {
   const cutoff = opts.sinceSeconds;
-  const all: RawActivity[] = [];
+  const rows: RawActivity[] = [];
+  let truncated = false;
+  let pagesFetched = 0;
 
   for (let page = 0; page < SAFETY_PAGES; page++) {
+    pagesFetched = page + 1;
     const offset = page * PAGE_SIZE;
     const url = `${DATA_API}/activity?user=${address}&limit=${PAGE_SIZE.toString()}&offset=${offset.toString()}`;
     // `next.revalidate` is a Next.js-specific RequestInit extension. Cast
@@ -191,7 +236,10 @@ export async function fetchAllActivity(
     if (!res.ok) throw new Error(`Activity API returned ${res.status.toString()}`);
 
     const body = (await res.json()) as unknown;
-    if (!Array.isArray(body) || body.length === 0) break;
+    if (!Array.isArray(body) || body.length === 0) {
+      // Clean exit: server returned an empty page, no more rows exist.
+      return { rows, truncated: false, pagesFetched };
+    }
 
     let hitOldData = false;
     for (const item of body) {
@@ -200,13 +248,23 @@ export async function fetchAllActivity(
         hitOldData = true;
         continue;
       }
-      all.push(parsed);
+      rows.push(parsed);
     }
 
-    if (hitOldData || body.length < PAGE_SIZE) break;
+    // `body.length < PAGE_SIZE` means the server gave us a short page,
+    // implying we've reached the end (no more rows). `hitOldData` means
+    // the cutoff was crossed. Either way, exit cleanly without flagging
+    // truncation — the caller has all the rows that match its window.
+    if (hitOldData || body.length < PAGE_SIZE) {
+      return { rows, truncated: false, pagesFetched };
+    }
   }
 
-  return all;
+  // Loop ran to SAFETY_PAGES without seeing an empty page or a short page,
+  // and the cutoff (if any) was never crossed. Older rows may still exist
+  // beyond what we fetched.
+  truncated = true;
+  return { rows, truncated, pagesFetched };
 }
 
 /**
