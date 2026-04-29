@@ -227,6 +227,18 @@ export type DbAdapter = {
    */
   loadOpenPositionsFromEvents(): Promise<OpenPosition[]>;
 
+  /**
+   * Returns the set of tokenIds that already have at least one
+   * `position_opened_events` row. Used at boot to detect "orphan"
+   * positions — wallet inventory the data-api position-reconciler
+   * surfaced but the bot never recorded a fill for (the BUY trade
+   * event got lost between user-ws subscription drops). Without a
+   * row in this table the dashboard's cockpit API has no way to
+   * know about the position, even though the bot's in-memory state
+   * does.
+   */
+  loadKnownPositionOpenedTokenIds(): Promise<Set<string>>;
+
   // ── Market runtime state (actual state — bot-written) ──────────
 
   /** Load all persisted runtime state (for reconciliation on startup). */
@@ -552,6 +564,18 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         });
       }
       return positions;
+    },
+
+    async loadKnownPositionOpenedTokenIds(): Promise<Set<string>> {
+      // DISTINCT keeps the result tiny even on busy bots — one row per
+      // tokenId we've ever seen a fill for, regardless of how many
+      // partial fills + Phase-1 ticks contributed to the position.
+      const rows = await db.execute<{ token_id: string }>(sql`
+        SELECT DISTINCT token_id FROM position_opened_events
+      `);
+      const result = new Set<string>();
+      for (const r of rows) result.add(r.token_id);
+      return result;
     },
 
     // ── Market Runtime State (actual state) ───────────────────

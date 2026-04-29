@@ -482,6 +482,64 @@ async function main(): Promise<void> {
     );
   }
 
+  // Backfill `position_opened_events` for any data-api position whose token
+  // has no row in the events log yet. The bot's in-memory `openPositions`
+  // is already populated above (and the unwind engine reads from there),
+  // but the dashboard's cockpit API derives its `openPositionByToken` map
+  // from `position_opened_events` directly. Without a row, a hydrated
+  // orphan position is invisible to the Unwinding cards even though the
+  // bot is actively draining it.
+  //
+  // Synthetic event semantics:
+  //   - timestamp = boot time (data-api doesn't expose per-fill times)
+  //   - size = full on-chain balance from data-api
+  //   - price = data-api's reported avgPrice
+  //   - tickSize / minOrderSize / makerFeeRate / negRisk = from
+  //     position-reconciler's CLOB enrichment (so the reducer agrees with
+  //     the unwind engine's signing parameters)
+  //
+  // Idempotent across restarts: we check loadKnownPositionOpenedTokenIds()
+  // first and only insert tokens not already in the table.
+  const knownPositionTokenIds = await db.loadKnownPositionOpenedTokenIds();
+  const orphanPositions = Object.values(openPositions).filter(
+    (p) => !knownPositionTokenIds.has(p.tokenId as string),
+  );
+  if (orphanPositions.length > 0) {
+    const bootTs = new Date();
+    for (const p of orphanPositions) {
+      try {
+        await db.insertPositionOpenedEvent({
+          marketId: p.marketId,
+          tokenId: p.tokenId,
+          negRisk: p.negRisk,
+          makerFeeRate: p.makerFeeRate,
+          tickSize: p.tickSize,
+          minOrderSize: p.minOrderSize,
+          size: p.size,
+          price: p.avgFillPrice,
+          timestamp: bootTs,
+        });
+      } catch (err: unknown) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        log.warn(
+          { tokenId: p.tokenId, marketId: p.marketId, err: errMsg },
+          "Reconciler: failed to backfill orphan position_opened_event — dashboard will not show this position until next restart",
+        );
+      }
+    }
+    log.info(
+      {
+        backfilled: orphanPositions.map((p) => ({
+          tokenId: p.tokenId,
+          marketId: p.marketId,
+          size: p.size,
+          avgPrice: p.avgFillPrice,
+        })),
+      },
+      "Reconciler: backfilled position_opened_events for orphan positions",
+    );
+  }
+
   const seededState = {
     markets: augmentedMarkets,
     marketConfigs: augmentedMarketConfigs,
