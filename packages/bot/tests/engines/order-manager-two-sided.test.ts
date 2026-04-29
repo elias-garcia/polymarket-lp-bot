@@ -68,11 +68,14 @@ function makeMarketConfig(allocatedCapital: number) {
     eventSlug: null,
     volume24h: 10_000,
     bidVol12h: 0,
+    askVol12h: 0,
     depthBidUsdc: 50_000,
     depthAskUsdc: 50_000,
     queueAheadUsdc: 0,
+    noQueueAheadUsdc: 0,
     fillRisk: 0,
     shieldUsdc: 100,
+    shieldUsdcNo: 100,
     marketShareFactor: 1,
     expectedDailyReward: 100,
     expectedFillsPerDay: 0,
@@ -117,6 +120,7 @@ type Harness = {
   engine: ReturnType<typeof createOrderManagerEngine>;
   signOrder: ReturnType<typeof vi.fn>;
   postOrders: ReturnType<typeof vi.fn>;
+  log: { info: ReturnType<typeof vi.fn>; warn: ReturnType<typeof vi.fn>; debug: ReturnType<typeof vi.fn>; error: ReturnType<typeof vi.fn> };
 };
 
 function buildHarness(opts: {
@@ -184,7 +188,7 @@ function buildHarness(opts: {
     log,
   });
 
-  return { bus, engine, signOrder, postOrders };
+  return { bus, engine, signOrder, postOrders, log: log as unknown as Harness["log"] };
 }
 
 function spreadEvent(overrides: Partial<LpSpreadCalculatedEvent> = {}): LpSpreadCalculatedEvent {
@@ -290,7 +294,7 @@ describe("order-manager-engine: two-sided quoting", () => {
   });
 
   it("skips NO side entirely when askSideCapitalRatio=0 (regression: single-sided still works)", async () => {
-    const { bus, engine, signOrder, postOrders } = buildHarness({
+    const { bus, engine, signOrder, postOrders, log } = buildHarness({
       askSideCapitalRatio: 0,
       allocatedCapital: 1000,
     });
@@ -306,6 +310,16 @@ describe("order-manager-engine: two-sided quoting", () => {
 
     const batch = postOrders.mock.calls[0]![0] as Array<{ tokenId: string }>;
     expect(batch).toHaveLength(1);
+
+    // Short-circuit verification: when capitalNo=0, the NO leg's mirrored-
+    // book walk + classify diagnostic must NOT run. Log warns of the form
+    // "NO BUY placement suppressed" only fire from the NO classifier, so
+    // their absence pins that the leg was bypassed (not just dropped from
+    // the batch after computation).
+    const noLegSuppressed = log.warn.mock.calls.some(
+      (call) => typeof call[1] === "string" && call[1].includes("NO BUY placement suppressed"),
+    );
+    expect(noLegSuppressed).toBe(false);
 
     await engine.stop();
   });

@@ -639,8 +639,18 @@ export function computeZoneAskDepthUsdc(
  * @param liveBestAsk       Best ask price from the live CLOB book.
  * @param tickSize          Market tick size (e.g. 0.01).
  * @param rewardsMaxSpread  Rewards zone half-width in price units (e.g. 0.025).
- * @param shieldUsdc        Depth shield threshold in USDC.
- * @param capitalUsdc       Our capital allocated to this market in USDC.
+ * @param shieldUsdcYes     Depth shield threshold for the YES BUY leg, in USDC.
+ *   Sized off `bidVol12h × multiplier`. Drives the YES leg's `shieldedBidPrice`
+ *   placement walk, exactly matching what the order-manager will quote.
+ * @param shieldUsdcNo      Depth shield threshold for the NO BUY leg, in
+ *   NO-side USDC. Sized off `askVol12h × multiplier`. Drives the NO leg's
+ *   walk on the mirrored book. Must be passed independently because the same
+ *   physical level produces very different USDC values in YES vs NO price
+ *   space (3,100 tokens × $0.87 = $2,697 YES vs × $0.13 = $403 NO) — sharing
+ *   one shield across both legs would diverge from the runtime placement
+ *   on every asymmetric market.
+ * @param yesCapitalUsdc    Capital allocated to the YES BUY leg in USDC.
+ * @param noCapitalUsdc     Capital allocated to the NO BUY leg in USDC.
  * @param orderAlreadyInBook
  *   Pass `true` when this market is already active and our order is already
  *   present in the `bids` snapshot. In that case `bidExistingQ` already contains
@@ -656,7 +666,8 @@ export function computeMarketShareFactor(
   liveBestAsk: number,
   tickSize: number,
   rewardsMaxSpread: number,
-  shieldUsdc: number,
+  shieldUsdcYes: number,
+  shieldUsdcNo: number,
   yesCapitalUsdc: number,
   noCapitalUsdc: number,
   orderAlreadyInBook = false,
@@ -671,15 +682,16 @@ export function computeMarketShareFactor(
   //
   // BUY YES lands on the YES bid side; BUY NO lands on the YES ask side
   // via the complement (NO bid at p ≡ YES ask at 1−p). Run the same
-  // bid-side Q computation on the mirrored book for the NO side.
+  // bid-side Q computation on the mirrored book for the NO side, with
+  // each leg's own shield so the simulated placement matches the runtime.
   const ourYesQ = computeOurSideQ(
-    bids, liveBestBid, liveBestAsk, tickSize, v, shieldUsdc, yesCapitalUsdc,
+    bids, liveBestBid, liveBestAsk, tickSize, v, shieldUsdcYes, yesCapitalUsdc,
   );
   const noBook = mirrorBook({ bids, asks }, tickSize);
   const noBestBid = snapPrice(1 - liveBestAsk, tickSize);
   const noBestAsk = snapPrice(1 - liveBestBid, tickSize);
   const ourNoQ = computeOurSideQ(
-    noBook.bids, noBestBid, noBestAsk, tickSize, v, shieldUsdc, noCapitalUsdc,
+    noBook.bids, noBestBid, noBestAsk, tickSize, v, shieldUsdcNo, noCapitalUsdc,
   );
 
   // Our Q_min under the Polymarket LP formula. A balanced two-sided entry

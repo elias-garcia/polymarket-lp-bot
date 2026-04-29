@@ -617,12 +617,12 @@ describe("computeMarketShareFactor", () => {
   const noAsks: Array<{ price: number; size: number }> = [];
 
   it("returns 1 for empty bids (no dilution data)", () => {
-    expect(computeMarketShareFactor([], noAsks, 0.70, 0.71, tick, v, 0, 1000, 0)).toBe(1);
+    expect(computeMarketShareFactor([], noAsks, 0.70, 0.71, tick, v, 0, 0, 1000, 0)).toBe(1);
   });
 
   it("returns 1 when v = 0", () => {
     const bids = [{ price: 0.70, size: 1000 }];
-    expect(computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, 0, 0, 1000, 0)).toBe(1);
+    expect(computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, 0, 0, 0, 1000, 0)).toBe(1);
   });
 
   it("returns our full share when we are the only LP in the zone (one-sided, applies 1/3 penalty)", () => {
@@ -631,7 +631,7 @@ describe("computeMarketShareFactor", () => {
     //   ourQMin = max(min(ourYesQ, 0), max(ourYesQ, 0)/3) = ourYesQ/3
     // share = ourQMin / (poolQOther + ourQMin).
     const bids = [{ price: 0.70, size: 100 }];
-    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, 0, 1000, 0);
+    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, 0, 0, 1000, 0);
     const midpoint = (0.70 + 0.71) / 2;
     const s_our = midpoint - 0.70;
     const w_our = Math.pow((v - s_our) / v, 2);
@@ -649,7 +649,7 @@ describe("computeMarketShareFactor", () => {
     // Thin zone (v=0.005), wide spread (bestBid=0.45, bestAsk=0.55)
     // midpoint=0.50, bestBid=0.45: s_our = 0.50-0.45 = 0.05 ≥ v=0.005 → weight=0
     const bids = [{ price: 0.45, size: 100 }];
-    const share = computeMarketShareFactor(bids, noAsks, 0.45, 0.55, tick, 0.005, 0, 1000, 0);
+    const share = computeMarketShareFactor(bids, noAsks, 0.45, 0.55, tick, 0.005, 0, 0, 1000, 0);
     expect(share).toBe(0);
   });
 
@@ -676,7 +676,7 @@ describe("computeMarketShareFactor", () => {
     ];
     const shieldUsdc = 100; // forces walk to 0.69
 
-    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, shieldUsdc, 1000, 0);
+    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, shieldUsdc, shieldUsdc, 1000, 0);
 
     // Manually compute the expected share with shielded placement at 0.69:
     const midpoint = (0.70 + 0.71) / 2; // 0.705
@@ -710,7 +710,7 @@ describe("computeMarketShareFactor", () => {
       { price: 0.60, size: 100_000 / 0.60 }, // ~166k tokens = $100k USDC at 0.60
     ];
     const capitalUsdc = 1000;
-    const share = computeMarketShareFactor(bids, noAsks, 0.60, 0.61, tick, v, 0, capitalUsdc, 0);
+    const share = computeMarketShareFactor(bids, noAsks, 0.60, 0.61, tick, v, 0, 0, capitalUsdc, 0);
 
     // Under correct two-sided Q_min math, a one-sided BUY (noCapital=0)
     // also gets the /3 penalty on our own contribution. Weights cancel
@@ -732,7 +732,7 @@ describe("computeMarketShareFactor", () => {
     // get the /3 penalty so the factor cancels, giving share =
     // ourYesQ / (bidQ + ourYesQ) = 500 / (1000 + 500).
     const bids = [{ price: 0.70, size: 1000 / 0.70 }];
-    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, 0, 500, 0, false);
+    const share = computeMarketShareFactor(bids, noAsks, 0.70, 0.71, tick, v, 0, 0, 500, 0, false);
     expect(share).toBeCloseTo(500 / (1_000 + 500), 5);
   });
 
@@ -760,8 +760,8 @@ describe("computeMarketShareFactor", () => {
     // fresh book of 500 USDC vs. an active book of 1000 USDC (500 ours).
     const freshBids  = [{ price: 0.70, size: 500  / 0.70 }]; // $500 of others
     const activeBids = [{ price: 0.70, size: 1000 / 0.70 }]; // $500 others + $500 ours
-    const fresh  = computeMarketShareFactor(freshBids,  noAsks, 0.70, 0.71, tick, v, 0, 500, 0, false);
-    const active = computeMarketShareFactor(activeBids, noAsks, 0.70, 0.71, tick, v, 0, 500, 0, true);
+    const fresh  = computeMarketShareFactor(freshBids,  noAsks, 0.70, 0.71, tick, v, 0, 0, 500, 0, false);
+    const active = computeMarketShareFactor(activeBids, noAsks, 0.70, 0.71, tick, v, 0, 0, 500, 0, true);
     expect(active).toBeCloseTo(fresh, 10);
   });
 
@@ -804,10 +804,10 @@ describe("computeMarketShareFactor", () => {
     ];
 
     const fresh = computeMarketShareFactor(
-      competitorBidsFresh, competitorAsks, 0.71, 0.73, tick, v, 0, capital, 0, false,
+      competitorBidsFresh, competitorAsks, 0.71, 0.73, tick, v, 0, 0, capital, 0, false,
     );
     const active = computeMarketShareFactor(
-      activeBids, competitorAsks, 0.71, 0.73, tick, v, 0, capital, 0, true,
+      activeBids, competitorAsks, 0.71, 0.73, tick, v, 0, 0, capital, 0, true,
     );
 
     // The two branches must produce the same share for identical competitor
@@ -866,7 +866,7 @@ describe("computeMarketShareFactor", () => {
     const poolQ = Math.max(Math.min(bidQ, askQ), Math.max(bidQ, askQ) / 3);
     const expected = ourQMin / (poolQ + ourQMin);
 
-    const actual = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, capital, 0);
+    const actual = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, 0, capital, 0);
     expect(actual).toBeCloseTo(expected, 8);
   });
 
@@ -899,7 +899,7 @@ describe("computeMarketShareFactor", () => {
     const ourQMin = ourYesQ / 3; // one-sided penalty
     const expected = ourQMin / (poolQ + ourQMin);
 
-    const actual = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, capital, 0);
+    const actual = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, 0, capital, 0);
     expect(actual).toBeCloseTo(expected, 8);
 
     // Our share must still be higher than a naive bid+ask denominator
@@ -922,8 +922,8 @@ describe("computeMarketShareFactor", () => {
     const bids = [{ price: 0.71, size: 1000 }];
     const asks = [{ price: 0.75, size: 99999 }]; // huge depth but outside zone
 
-    const shareWithOutOfZoneAsk = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, 1000, 0);
-    const shareNoAsks = computeMarketShareFactor(bids, noAsks, 0.71, 0.73, tick, v, 0, 1000, 0);
+    const shareWithOutOfZoneAsk = computeMarketShareFactor(bids, asks, 0.71, 0.73, tick, v, 0, 0, 1000, 0);
+    const shareNoAsks = computeMarketShareFactor(bids, noAsks, 0.71, 0.73, tick, v, 0, 0, 1000, 0);
 
     // Ask at 0.75 is outside the zone — should be ignored
     expect(shareWithOutOfZoneAsk).toBeCloseTo(shareNoAsks, 10);

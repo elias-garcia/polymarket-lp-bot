@@ -202,10 +202,19 @@ export const marketConfigs = pgTable("market_configs", {
   makerFeeRate: integer("maker_fee_rate").notNull().default(0),
   /**
    * 12-hour bid-consuming notional in USDC, derived from public trades.
-   * The base metric for depth-shield computation and fill-risk scoring.
+   * The base metric for the YES-side depth-shield and fill-risk scoring.
    * Refreshed every scanner cycle; 0 when unknown (pre-first-scan or legacy rows).
    */
   bidVol12h: numeric("bid_vol_12h").notNull().default("0"),
+  /**
+   * 12-hour ASK-consuming notional in NO-side USDC, derived from public
+   * trades. Mirror of `bidVol12h` for the NO BUY leg under two-sided
+   * quoting — it scales the NO-side depth-shield independently of the
+   * YES side. Notional is summed in NO prices (1 − YES price), consistent
+   * with how the order-manager evaluates the NO leg's shield. Refreshed
+   * every scanner cycle; 0 when unknown.
+   */
+  askVol12h: numeric("ask_vol_12h").notNull().default("0"),
   /**
    * Estimated fraction of the reward pool our capital will capture,
    * based on S(v,s) scoring at the shielded tick. ∈ [0, 1].
@@ -465,10 +474,17 @@ export const scannerCandidates = pgTable(
     // "we didn't look" from "we looked and it was zero".
     /**
      * 12-hour bid-consuming notional in USDC, derived from public trades.
-     * This is the base for the depth-shield threshold and the flow metric
-     * that actually threatens a resting BUY order. NULL when unknown.
+     * Threatens a resting YES BUY (taker SELL on YES + complementary NO BUY).
+     * NULL when unknown.
      */
     bidVol12h: numeric("bid_vol_12h"),
+    /**
+     * 12-hour ASK-consuming notional in NO-side USDC. Threatens a resting
+     * NO BUY (taker SELL on NO + complementary YES BUY). Surfaced
+     * separately so heavily-skewed markets (where only one side has flow)
+     * are visible at a glance in the dashboard. NULL when unknown.
+     */
+    askVol12h: numeric("ask_vol_12h"),
     /** USDC depth at best bid level. NULL when unknown. */
     depthBidUsdc: numeric("depth_bid_usdc"),
     /** USDC depth at best ask level. NULL when unknown. */
@@ -480,6 +496,13 @@ export const scannerCandidates = pgTable(
      * NULL when unknown.
      */
     queueAheadUsdc: numeric("queue_ahead_usdc"),
+    /**
+     * Mirror of queueAheadUsdc for the NO BUY leg, in NO-side USDC.
+     * Computed on the mirrored book using the NO-side shield. Lets the
+     * dashboard show NO-leg FIFO protection alongside the YES leg.
+     * NULL when unknown.
+     */
+    noQueueAheadUsdc: numeric("no_queue_ahead_usdc"),
     /**
      * Fill risk in queue-eats/hour, computed from the bid-consuming
      * notional of paginated public trades over the last 24 h. 1 queue-eat/h
@@ -506,13 +529,28 @@ export const scannerCandidates = pgTable(
     /** Composite score in USDC/day: expectedDailyReward − dumpCostPerDay − feeCostPerDay. May be negative. NULL when unknown. */
     compositeScore: numeric("composite_score"),
     /**
-     * Depth shield threshold in USDC — the bot-computed value of
-     * `max(volume24h × depthShieldMultiplier, depthShieldMinUsdc)`.
+     * YES-leg depth shield threshold in YES USDC — the bot-computed value of
+     * `max(bidVol12h × depthShieldMultiplier, depthShieldMinUsdc)`.
      * Stored here so the dashboard can display the correct value without
      * needing to know the bot's config (which is not available to the dashboard process).
      * NULL when unknown.
      */
     shieldUsdc: numeric("shield_usdc"),
+    /**
+     * NO-leg depth shield threshold in NO USDC — mirror of `shieldUsdc`,
+     * sized off `askVol12h × depthShieldMultiplier`. Stored separately
+     * because the same physical level prices very differently in YES vs NO
+     * USDC space, so a single shared shield diverges from the runtime
+     * placement on every asymmetric market. NULL when unknown.
+     */
+    shieldUsdcNo: numeric("shield_usdc_no"),
+    /**
+     * For `shield_unsatisfiable` skips: which leg(s) failed the in-zone
+     * depth walk ("bid" = YES BUY, "ask" = NO BUY, "both"). NULL for
+     * non-shield skip outcomes. Lets the dashboard surface the specific
+     * cause without re-deriving from raw depth/shield columns.
+     */
+    shieldFailedSide: text("shield_failed_side"),
   },
   (table) => [
     index("idx_scanner_candidates_scanned_at").on(table.scannedAt),

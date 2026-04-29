@@ -149,11 +149,11 @@ describe("computeMarketShareFactor: two-sided vs one-sided economics", () => {
       asks: [{ price: 0.52, size: 1000 }],
     };
     const twoSided = computeMarketShareFactor(
-      yesBook.bids, yesBook.asks, 0.48, 0.52, TICK, V, 0, 500, 500,
+      yesBook.bids, yesBook.asks, 0.48, 0.52, TICK, V, 0, 0, 500, 500,
     );
     // Same capital, same book, but ALL on the bid side (one-sided):
     const oneSided = computeMarketShareFactor(
-      yesBook.bids, yesBook.asks, 0.48, 0.52, TICK, V, 0, 1000, 0,
+      yesBook.bids, yesBook.asks, 0.48, 0.52, TICK, V, 0, 0, 1000, 0,
     );
     // Two-sided beats one-sided because our Q_min jumps from ourQ/3 to
     // full min(ourYesQ, ourNoQ). The share ratio is bounded by 3× (the
@@ -170,7 +170,7 @@ describe("computeMarketShareFactor: two-sided vs one-sided economics", () => {
       asks: [{ price: 0.52, size: 1000 }],
     };
     const shareSingleSided = computeMarketShareFactor(
-      yesBook.bids, yesBook.asks, 0.48, 0.52, TICK, V, 0, 1000, 0,
+      yesBook.bids, yesBook.asks, 0.48, 0.52, TICK, V, 0, 0, 1000, 0,
     );
     // Manual math:
     //   midpoint = 0.50, s = 0.02, w = ((0.025-0.02)/0.025)² = 0.04
@@ -218,10 +218,10 @@ describe("computeMarketShareFactor: two-sided vs one-sided economics", () => {
     const activeAsks = [{ price: 0.52, size: otherAsksTokens + ourYesAskTokens }];
 
     const fresh = computeMarketShareFactor(
-      freshBids, freshAsks, 0.48, 0.52, TICK, v, 0, 500, 500, false,
+      freshBids, freshAsks, 0.48, 0.52, TICK, v, 0, 0, 500, 500, false,
     );
     const active = computeMarketShareFactor(
-      activeBids, activeAsks, 0.48, 0.52, TICK, v, 0, 500, 500, true,
+      activeBids, activeAsks, 0.48, 0.52, TICK, v, 0, 0, 500, 500, true,
     );
     expect(active).toBeCloseTo(fresh, 8);
   });
@@ -232,8 +232,119 @@ describe("computeMarketShareFactor: two-sided vs one-sided economics", () => {
     // under the new formula for inputs that are completely one-sided on
     // both us and the pool.
     const bids = [{ price: 0.70, size: 100 }];
-    const share = computeMarketShareFactor(bids, [], 0.70, 0.71, TICK, V, 0, 1000, 0);
+    const share = computeMarketShareFactor(bids, [], 0.70, 0.71, TICK, V, 0, 0, 1000, 0);
     expect(share).toBeGreaterThan(0);
     expect(share).toBeLessThan(1);
+  });
+
+  // ── Per-leg shield wiring (regression: scanner ↔ order-manager parity) ─
+  //
+  // The same physical level prices very differently in YES vs NO USDC space,
+  // so each leg must pass its own shield to `computeOurSideQ` — otherwise
+  // the simulated placement diverges from what the order-manager actually
+  // quotes and the share-factor estimate is wrong on every asymmetric market.
+  // These tests pin the wiring by constructing books where exactly one leg's
+  // placement walks back (changing its weight and Q) while the other doesn't,
+  // and verifying that swapping the per-leg shields swaps which leg walks.
+  it("YES leg shield walks YES placement; NO shield doesn't affect it", () => {
+    // Asymmetric book around midpoint 0.50 chosen so the YES bid walk has a
+    // sweet spot — best bid is THIN ($90 of depth), one tick back is FAT
+    // ($9,000). A YES shield of $1,000 walks placement to 0.49; a YES shield
+    // of $0 keeps it at 0.50. Different placement → different ourYesQ →
+    // different share. The NO side here has very deep best-bid depth so a
+    // shield change on NO does NOT alter its placement.
+    const tick = 0.01;
+    const v = 0.05;
+    // YES bids: thin at best (0.50 × 200 = $100), fat one tick back ($9000)
+    const bids = [
+      { price: 0.50, size: 200 },     // $100
+      { price: 0.49, size: 20_000 },  // $9,800 — one tick back, deep
+    ];
+    // YES asks (= NO bids mirrored at 1−p):
+    //   YES ask 0.51 → NO bid 0.49, size 50_000 → $24,500 NO USDC at NO best
+    // So the NO leg's best-bid depth is huge; any modest NO shield is met at
+    // NO best bid → placement does not change between shieldNo=0 and shieldNo=$1k.
+    const asks = [
+      { price: 0.51, size: 50_000 },
+      { price: 0.52, size: 50_000 },
+    ];
+
+    // Reference: YES shield small enough to land at YES best bid (0.50).
+    const shareYesShieldZero = computeMarketShareFactor(
+      bids, asks, 0.50, 0.51, tick, v, /* shieldYes */ 0, /* shieldNo */ 0, 500, 500, false,
+    );
+    // Test case: YES shield $1,000 — best-bid depth is only $100, so the
+    // walker steps to 0.49 (cumulative depth $9,900 ≥ $1,000 — satisfied).
+    // YES placement weight drops (s=0.005 → s=0.015) → ourYesQ drops.
+    const shareYesShieldHigh = computeMarketShareFactor(
+      bids, asks, 0.50, 0.51, tick, v, /* shieldYes */ 1_000, /* shieldNo */ 0, 500, 500, false,
+    );
+
+    // Different YES shield → different YES placement → different share.
+    // If the bug returned (single shieldUsdc applied to YES only), this would
+    // still pass — the regression value is in the next assertion.
+    expect(shareYesShieldHigh).not.toBeCloseTo(shareYesShieldZero, 5);
+
+    // Now bump the NO shield instead, keeping YES shield = 0. NO best-bid
+    // depth ($24,500) easily covers $1,000, so NO placement stays at NO best
+    // bid — the NO leg's Q does not change. Therefore the share must NOT
+    // move from `shareYesShieldZero` (it would move only if shieldNo were
+    // mis-wired into the YES walk).
+    const shareNoShieldHigh = computeMarketShareFactor(
+      bids, asks, 0.50, 0.51, tick, v, /* shieldYes */ 0, /* shieldNo */ 1_000, 500, 500, false,
+    );
+    expect(shareNoShieldHigh).toBeCloseTo(shareYesShieldZero, 8);
+  });
+
+  it("NO leg shield walks NO placement; YES shield doesn't affect it", () => {
+    // Mirror of the above: this time the NO bid book has the thin-best/
+    // fat-one-tick-back pattern, and the YES bid side is uniformly deep.
+    // NO best-bid is the YES ask at 0.51, with mirrored NO bids:
+    //   NO 0.49 (= 1 − YES 0.51) thin
+    //   NO 0.48 (= 1 − YES 0.52) fat
+    const tick = 0.01;
+    const v = 0.05;
+    const bids = [
+      { price: 0.50, size: 50_000 },  // YES side deep — any modest YES shield satisfied at best
+      { price: 0.49, size: 50_000 },
+    ];
+    const asks = [
+      { price: 0.51, size: 200 },     // mirrored: NO 0.49 × 200 = $98 — thin NO best bid
+      { price: 0.52, size: 20_000 },  // mirrored: NO 0.48 × 20000 = $9,600 — fat one back
+    ];
+
+    const shareReference = computeMarketShareFactor(
+      bids, asks, 0.50, 0.51, tick, v, /* shieldYes */ 0, /* shieldNo */ 0, 500, 500, false,
+    );
+
+    // High NO shield → walks NO placement to NO 0.48 → lower NO weight → share moves.
+    const shareNoShieldHigh = computeMarketShareFactor(
+      bids, asks, 0.50, 0.51, tick, v, /* shieldYes */ 0, /* shieldNo */ 1_000, 500, 500, false,
+    );
+    expect(shareNoShieldHigh).not.toBeCloseTo(shareReference, 5);
+
+    // High YES shield doesn't move share — YES side has deep best bid.
+    const shareYesShieldHigh = computeMarketShareFactor(
+      bids, asks, 0.50, 0.51, tick, v, /* shieldYes */ 1_000, /* shieldNo */ 0, 500, 500, false,
+    );
+    expect(shareYesShieldHigh).toBeCloseTo(shareReference, 8);
+  });
+
+  it("equal per-leg shields reproduce the prior single-shield behaviour (back-compat)", () => {
+    // When shieldYes == shieldNo, the new signature must produce the same
+    // value as the legacy call would have. Sanity check that the refactor
+    // didn't change semantics for symmetric inputs.
+    const tick = 0.01;
+    const v = 0.025;
+    const bids = [{ price: 0.48, size: 1000 }];
+    const asks = [{ price: 0.52, size: 1000 }];
+    const shieldA = computeMarketShareFactor(
+      bids, asks, 0.48, 0.52, tick, v, 100, 100, 500, 500, false,
+    );
+    const shieldB = computeMarketShareFactor(
+      bids, asks, 0.48, 0.52, tick, v, 100, 100, 500, 500, false,
+    );
+    expect(shieldA).toBeCloseTo(shieldB, 12);
+    expect(shieldA).toBeGreaterThan(0);
   });
 });

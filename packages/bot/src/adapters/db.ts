@@ -213,9 +213,11 @@ export type DbAdapter = {
       // Trade-derived metrics — null when the market was pre-filtered before
       // fetchTrades12h ran, so we genuinely don't know the value (not 0).
       bidVol12h?: number | null;
+      askVol12h?: number | null;
       depthBidUsdc?: number | null;
       depthAskUsdc?: number | null;
       queueAheadUsdc?: number | null;
+      noQueueAheadUsdc?: number | null;
       fillRisk?: number | null;
       marketShareFactor?: number | null;
       expectedDailyReward?: number | null;
@@ -224,6 +226,8 @@ export type DbAdapter = {
       feeCostPerDay?: number | null;
       compositeScore?: number | null;
       shieldUsdc?: number | null;
+      shieldUsdcNo?: number | null;
+      shieldFailedSide?: "bid" | "ask" | "both" | null;
     }>,
     scannedAt: Date,
   ): Promise<void>;
@@ -311,9 +315,11 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           makerFeeRate: row.makerFeeRate ?? 0,
           volume24h: 0, // two-sided, diagnostic only — not persisted
           bidVol12h: Number(row.bidVol12h ?? 0),
+          askVol12h: Number(row.askVol12h ?? 0),
           depthBidUsdc: 0, // live book state — refreshed on next tick
           depthAskUsdc: 0,
           queueAheadUsdc: 0,
+          noQueueAheadUsdc: 0, // mirror — refreshed on next tick
           fillRisk: 0, // derived from live trades — refreshed on next scan
           marketShareFactor: Number(row.marketShareFactor ?? 0),
           expectedDailyReward: 0, // derived — recomputed on next scan
@@ -322,6 +328,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           feeCostPerDay: 0,
           compositeScore: Number(row.compositeScore ?? row.rewardScore),
           shieldUsdc: 0, // derived from bidVol12h — recomputed on next tick
+          shieldUsdcNo: 0, // derived from askVol12h — recomputed on next tick
           allocatedCapital: 0, // runtime-only — NOT stored in DB.
           // Zero here is intentional: on boot the order manager reads 0,
           // computes buySize = floor(0 / price) = 0, and produces no desired
@@ -362,6 +369,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         eventSlug: config.eventSlug ?? null,
         makerFeeRate: config.makerFeeRate,
         bidVol12h: String(config.bidVol12h),
+        askVol12h: String(config.askVol12h),
         marketShareFactor: String(config.marketShareFactor),
         compositeScore: String(config.compositeScore),
         negRisk: config.negRisk,
@@ -712,9 +720,11 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         // Trade-derived metrics — null when the market was pre-filtered before
         // fetchTrades12h ran, so we genuinely don't know the value (not 0).
         bidVol12h?: number | null;
+        askVol12h?: number | null;
         depthBidUsdc?: number | null;
         depthAskUsdc?: number | null;
         queueAheadUsdc?: number | null;
+        noQueueAheadUsdc?: number | null;
         fillRisk?: number | null;
         marketShareFactor?: number | null;
         expectedDailyReward?: number | null;
@@ -723,6 +733,8 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         feeCostPerDay?: number | null;
         compositeScore?: number | null;
         shieldUsdc?: number | null;
+        shieldUsdcNo?: number | null;
+        shieldFailedSide?: "bid" | "ask" | "both" | null;
       }>,
       scannedAt: Date,
     ): Promise<void> {
@@ -748,9 +760,11 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           // Preserve "unknown" as null so the dashboard can render "—" for
           // preFilter skips that never fetched trades.
           bidVol12h: toNumeric(c.bidVol12h),
+          askVol12h: toNumeric(c.askVol12h),
           depthBidUsdc: toNumeric(c.depthBidUsdc),
           depthAskUsdc: toNumeric(c.depthAskUsdc),
           queueAheadUsdc: toNumeric(c.queueAheadUsdc),
+          noQueueAheadUsdc: toNumeric(c.noQueueAheadUsdc),
           fillRisk: toNumeric(c.fillRisk),
           marketShareFactor: toNumeric(c.marketShareFactor),
           expectedDailyReward: toNumeric(c.expectedDailyReward),
@@ -759,6 +773,8 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           feeCostPerDay: toNumeric(c.feeCostPerDay),
           compositeScore: toNumeric(c.compositeScore),
           shieldUsdc: toNumeric(c.shieldUsdc),
+          shieldUsdcNo: toNumeric(c.shieldUsdcNo),
+          shieldFailedSide: c.shieldFailedSide ?? null,
         })),
       );
     },

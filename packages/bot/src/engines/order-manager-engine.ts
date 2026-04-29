@@ -181,7 +181,14 @@ export function createOrderManagerEngine({
     const rewardsMaxSpread = marketCfg?.rewardsMaxSpread ?? 0.05;
 
     const bidVol12h = marketCfg?.bidVol12h ?? 0;
-    const shield = computeShieldThreshold(bidVol12h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
+    const askVol12h = marketCfg?.askVol12h ?? 0;
+    // Per-leg shields: the same physical depth has different USDC values in
+    // YES vs NO price space (a 3,100-token level prices to $2,697 at YES=$0.87
+    // and $403 at NO=$0.13). Sizing each leg's shield off its own side's
+    // 12h flow keeps the gate symmetric on asymmetric markets and matches
+    // the scanner's per-leg shield computation in http-rewards.
+    const shieldYes = computeShieldThreshold(bidVol12h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
+    const shieldNo = computeShieldThreshold(askVol12h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
 
     // ── Two-sided quoting ─────────────────────────────────────────────
     //
@@ -238,7 +245,7 @@ export function createOrderManagerEngine({
       return Math.max(0, raw - ours);
     };
     const yesBidPrice = shieldedBidPrice(
-      spread.bidPrice, liveBestBid, liveBestAsk, tickSize, rewardsMaxSpread, shield, yesBidLookup,
+      spread.bidPrice, liveBestBid, liveBestAsk, tickSize, rewardsMaxSpread, shieldYes, yesBidLookup,
     );
 
     // ── NO BUY (mirrored book, same bid-side logic) ─────────────────────
@@ -251,19 +258,38 @@ export function createOrderManagerEngine({
     //
     // The spread engine already computed `spread.askPrice` = YES best ask;
     // the NO BUY target is `1 − askPrice` (snapped).
-    const noBook = mirrorBookMap({ bids: book.bids, asks: book.asks }, tickSize);
-    const noBestBid = snapPrice(1 - liveBestAsk, tickSize);
-    const noBestAsk = snapPrice(1 - liveBestBid, tickSize);
-    const noBidTarget = snapPrice(1 - spread.askPrice, tickSize);
-    const rawNoBidLookup = lookupFromMap(noBook.bids, tickSize);
-    const noBidLookup = (price: number): number => {
-      const raw = rawNoBidLookup(price);
-      const ours = ourNoBuyTokensByPrice.get(snapPrice(price, tickSize)) ?? 0;
-      return Math.max(0, raw - ours);
-    };
-    const noBidPrice = shieldedBidPrice(
-      noBidTarget, noBestBid, noBestAsk, tickSize, rewardsMaxSpread, shield, noBidLookup,
-    );
+    //
+    // Short-circuit when capitalNo == 0 (single-sided mode, e.g.
+    // askSideCapitalRatio = 0): no NO order will be sized regardless of
+    // placement, so skip the mirror + shield walk entirely. Saves
+    // O(levels) book mirroring and one shield walk per market per tick
+    // — meaningful at scan-wide cadence with deep books.
+    //
+    // The default values (noBestBid/noBestAsk = 0, noBidPrice = null) are
+    // deliberately unused downstream when capitalNo == 0:
+    //   • Self-cross guard short-circuits on `noBidPrice !== null`.
+    //   • pushOrder("no", ...) returns at its `price === null` guard
+    //     before reading `noBestAsk`.
+    //   • classify("no") is gated on `capitalNo > 0`.
+    // Treat them as sentinels, not real values.
+    let noBidPrice: number | null = null;
+    let noBestBid: number = 0;
+    let noBestAsk: number = 0;
+    if (capitalNo > 0) {
+      const noBook = mirrorBookMap({ bids: book.bids, asks: book.asks }, tickSize);
+      noBestBid = snapPrice(1 - liveBestAsk, tickSize);
+      noBestAsk = snapPrice(1 - liveBestBid, tickSize);
+      const noBidTarget = snapPrice(1 - spread.askPrice, tickSize);
+      const rawNoBidLookup = lookupFromMap(noBook.bids, tickSize);
+      const noBidLookup = (price: number): number => {
+        const raw = rawNoBidLookup(price);
+        const ours = ourNoBuyTokensByPrice.get(snapPrice(price, tickSize)) ?? 0;
+        return Math.max(0, raw - ours);
+      };
+      noBidPrice = shieldedBidPrice(
+        noBidTarget, noBestBid, noBestAsk, tickSize, rewardsMaxSpread, shieldNo, noBidLookup,
+      );
+    }
 
     // ── Classify shield/zone failures for diagnostics ───────────────────
     const classify = (
@@ -278,6 +304,8 @@ export function createOrderManagerEngine({
       const maxSpreadTicks = Math.floor(rewardsMaxSpread * inv);
       const slackTicks = Math.max(0, Math.floor((2 * maxSpreadTicks - spreadTicks) / 2));
       const reason = slackTicks === 0 ? "zone_too_narrow" : "shield_unsatisfied";
+      const sideShield = side === "yes" ? shieldYes : shieldNo;
+      const sideVol = side === "yes" ? bidVol12h : askVol12h;
       log.warn(
         {
           marketId: spread.marketId,
@@ -286,15 +314,20 @@ export function createOrderManagerEngine({
           bestBid: bBid,
           bestAsk: bAsk,
           slackTicks,
-          depthShield: Math.round(shield),
-          bidVol12h: Math.round(bidVol12h),
+          depthShield: Math.round(sideShield),
+          vol12h: Math.round(sideVol),
           rewardsMaxSpread,
         },
         `${side.toUpperCase()} BUY placement suppressed — no valid shield-safe price in reward zone`,
       );
     };
     classify("yes", yesBidPrice, liveBestBid, liveBestAsk);
-    classify("no", noBidPrice, noBestBid, noBestAsk);
+    // Skip the NO classifier when the leg was short-circuited (capitalNo=0).
+    // It would log a spurious "placement suppressed" warning even though
+    // single-sided mode is the operator's intent, not a market problem.
+    if (capitalNo > 0) {
+      classify("no", noBidPrice, noBestBid, noBestAsk);
+    }
 
     // ── Self-cross guard ────────────────────────────────────────────────
     //

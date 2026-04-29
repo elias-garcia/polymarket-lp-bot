@@ -81,6 +81,90 @@ describe("computeDumpCostPerDay", () => {
   });
 });
 
+// ── Per-leg dump cost (two-sided regression) ────────────────────────────────
+//
+// Under two-sided quoting, each fill consumes only its leg's allocated
+// capital — capitalYes for a YES BUY fill, capitalNo for a NO BUY fill.
+// Multiplying combined fillRisk × capitalPerMarket double-counts exposure
+// on every two-sided market (~2× at the default 50/50 split), biasing
+// compositeScore against active markets. The fix in http-rewards/evaluate()
+// computes per-leg dump cost and sums them. These tests pin that the math
+// matches the principled formula and that the old single-call form
+// over-counts when capitalYes + capitalNo == capitalPerMarket.
+describe("two-sided dump cost: per-leg sum vs combined-fill misuse", () => {
+  it("per-leg sum matches the principled formula", () => {
+    // bidLeg = 0.5 fills/h, askLeg = 0.3 fills/h
+    // capitalYes = $600, capitalNo = $400 (60/40 split, $1k total)
+    // stopLoss = 5%
+    //
+    // True cost = bidLeg×24×capYes×stop + askLeg×24×capNo×stop
+    //           = 0.5×24×600×0.05 + 0.3×24×400×0.05
+    //           = $360 + $144 = $504/day
+    const fillRiskBid = 0.5, fillRiskAsk = 0.3;
+    const capYes = 600, capNo = 400, stop = 0.05;
+
+    const perLegSum =
+      computeDumpCostPerDay(computeExpectedFillsPerDay(fillRiskBid), capYes, stop) +
+      computeDumpCostPerDay(computeExpectedFillsPerDay(fillRiskAsk), capNo, stop);
+
+    // Closed-form principled value:
+    const principled =
+      fillRiskBid * 24 * capYes * stop + fillRiskAsk * 24 * capNo * stop;
+
+    expect(perLegSum).toBeCloseTo(principled, 8);
+  });
+
+  it("regression: combined-fill × full capital over-counts by 2× at 50/50 split", () => {
+    // The previous (buggy) formula:
+    //   dumpCost = (bidLeg + askLeg) × 24 × capitalPerMarket × stopLoss
+    // Demonstrably wrong: at 50/50 split the principled formula is half.
+    const fillRiskBid = 0.4, fillRiskAsk = 0.4;
+    const capYes = 500, capNo = 500, capTotal = capYes + capNo, stop = 0.05;
+
+    const principled =
+      fillRiskBid * 24 * capYes * stop + fillRiskAsk * 24 * capNo * stop;
+    const buggyOldFormula =
+      (fillRiskBid + fillRiskAsk) * 24 * capTotal * stop;
+
+    expect(buggyOldFormula).toBeCloseTo(principled * 2, 8);
+
+    // The fix produces the principled value exactly.
+    const fixed =
+      computeDumpCostPerDay(computeExpectedFillsPerDay(fillRiskBid), capYes, stop) +
+      computeDumpCostPerDay(computeExpectedFillsPerDay(fillRiskAsk), capNo, stop);
+    expect(fixed).toBeCloseTo(principled, 8);
+    expect(fixed).toBeLessThan(buggyOldFormula);
+  });
+
+  it("single-sided (askRatio=0) reduces to the original single-side cost", () => {
+    // Sanity: when askLeg = 0 and capNo = 0, the per-leg sum collapses to
+    // the single-leg cost — no behavioural change for legacy single-sided
+    // configurations.
+    const fillRiskBid = 0.4;
+    const capYes = 1000, capNo = 0, stop = 0.05;
+    const perLegSum =
+      computeDumpCostPerDay(computeExpectedFillsPerDay(fillRiskBid), capYes, stop) +
+      computeDumpCostPerDay(0, capNo, stop);
+    const expected = fillRiskBid * 24 * capYes * stop;
+    expect(perLegSum).toBeCloseTo(expected, 10);
+  });
+
+  it("matches the same logic for fee cost", () => {
+    // The fee-cost formula has the same shape, so the fix applies identically.
+    // 100 bps maker fee on each leg — verify per-leg sum vs combined.
+    const fillRiskBid = 0.5, fillRiskAsk = 0.5;
+    const capYes = 500, capNo = 500, makerBps = 100;
+
+    const perLegSum =
+      computeFeeCostPerDay(computeExpectedFillsPerDay(fillRiskBid), capYes, makerBps) +
+      computeFeeCostPerDay(computeExpectedFillsPerDay(fillRiskAsk), capNo, makerBps);
+    const principled =
+      fillRiskBid * 24 * capYes * (makerBps / 10_000) +
+      fillRiskAsk * 24 * capNo * (makerBps / 10_000);
+    expect(perLegSum).toBeCloseTo(principled, 8);
+  });
+});
+
 // ── computeFeeCostPerDay ─────────────────────────────────────────────────────
 
 describe("computeFeeCostPerDay", () => {

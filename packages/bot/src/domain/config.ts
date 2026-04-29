@@ -275,15 +275,22 @@ type LpMarketConfigBase = {
   /** 24-hour trading volume in USDC (from rewards API). Two-sided, diagnostic only. */
   volume24h: number;
   /**
-   * 24-hour bid-consuming notional in USDC, derived from public trades:
+   * 12-hour bid-consuming notional in YES-side USDC, derived from public trades:
    *   Σ (yesPrice × size) over YES taker-SELL + NO taker-BUY (merged-book).
-   * This is the base used for the depth-shield threshold and the flow
-   * metric that actually threatens a resting BUY order. Falls back to
-   * `volume24h / 2` when the /trades fetch is unavailable.
-   *
-   * Computed over the last 12h (`FILL_RISK_WINDOW_SEC` in http-rewards).
+   * The base for the YES-side depth-shield and the flow metric that
+   * threatens our resting YES BUY.  Falls back to `volume24h / 2` when
+   * the /trades fetch is unavailable.
    */
   bidVol12h: number;
+  /**
+   * 12-hour ASK-consuming notional in NO-side USDC. Mirror of `bidVol12h`
+   * for the NO BUY leg under two-sided quoting:
+   *   Σ (noPrice × size) over NO taker-SELL + YES taker-BUY (merged-book).
+   * Threatens our resting NO BUY. Notional is summed in NO prices so the
+   * value is comparable to the NO-side shield (also denominated in NO USDC).
+   * Falls back to `volume24h / 2` when /trades is unavailable.
+   */
+  askVol12h: number;
   /**
    * USDC depth at the best bid level (sum of tokens × price for all orders at best bid).
    * Measures how much capital shields our BUY order from being filled.
@@ -308,22 +315,31 @@ type LpMarketConfigBase = {
    */
   queueAheadUsdc: number;
   /**
-   * Fill risk in queue-eats per hour, computed from the bid-consuming
-   * notional of paginated public trades over the last 24 h:
+   * Mirror of `queueAheadUsdc` for the NO BUY leg under two-sided quoting.
+   * Computed on the mirrored book (NO bids = YES asks at 1−p) using the
+   * NO-side shield (`shieldUsdcNo`), denominated in NO-side USDC so it's
+   * directly comparable to the NO-side flow (`askVol12h`).
    *
-   *   bidConsumingNotional = Σ (yesPrice × size)  for trades on YES-SELL
-   *                         + Σ (yesPrice × size) for trades on NO-BUY (merged-book)
-   *   fillRisk             = (bidConsumingNotional / effectiveWindowHours) / queueAheadUsdc
+   * Falls back to 0 when the live book is unavailable.
+   */
+  noQueueAheadUsdc: number;
+  /**
+   * Combined fill risk in queue-eats per hour across both legs of two-sided
+   * quoting (YES BUY + NO BUY). Each leg is computed from the side-specific
+   * trade flow and queue-ahead, then summed because either leg filling counts
+   * as a fill in our dump-cost accounting:
    *
-   * Where `effectiveWindowHours` is the actual time span covered by the trade
-   * sample (clipped when pagination hits the 10k-trade cap inside the 24h window).
+   *   bidLeg = (bidConsumingNotional / effectiveWindowH) / queueAheadUsdc
+   *   askLeg = (askConsumingNotional / effectiveWindowH) / noQueueAheadUsdc
+   *   fillRisk = bidLeg + askLeg
    *
-   * 1 queue-eat/hour ≈ 1 fill/hour — once a queueAhead's worth of bid-consuming
-   * flow has passed through the book, every order in front of us is gone and
-   * we're next. Directly drives the expected dump-cost calculation in
-   * `compositeScore`.
+   * Where bid-consuming notional is denominated in YES USDC and ask-consuming
+   * notional in NO USDC, each divided by their own queue (also in their
+   * native USDC), so the rates are unitless queue-eats/h and additive.
    *
-   * Falls back to 0 when trade data or book data is unavailable.
+   * 1 queue-eat/hour ≈ 1 fill/hour. Drives expectedFillsPerDay and the
+   * downstream dump-cost in `compositeScore`. Falls back to 0 when trade or
+   * book data is unavailable on either side.
    */
   fillRisk: number;
   /**
@@ -375,11 +391,21 @@ type LpMarketConfigBase = {
    */
   compositeScore: number;
   /**
-   * Depth shield threshold in USDC — max(volume24h × depthShieldMultiplier, depthShieldMinUsdc).
-   * Stored alongside the config so the dashboard can display the correct value without
-   * needing to know the bot's depthShieldMultiplier/depthShieldMinUsdc config.
+   * YES-leg depth shield threshold in YES USDC —
+   *   max(bidVol12h × depthShieldMultiplier, depthShieldMinUsdc).
+   * Drives the YES BUY's `shieldedBidPrice` placement walk.
    */
   shieldUsdc: number;
+  /**
+   * NO-leg depth shield threshold in NO USDC —
+   *   max(askVol12h × depthShieldMultiplier, depthShieldMinUsdc).
+   * Mirror of `shieldUsdc` for the NO BUY leg. Must be a separate value
+   * because the same physical level prices very differently in YES vs NO
+   * USDC space (e.g. 3,100 tokens × $0.87 = $2,697 vs × $0.13 = $403),
+   * so a single shield across both legs would diverge from the runtime
+   * placement on every asymmetric market.
+   */
+  shieldUsdcNo: number;
   /**
    * USDC capital allocated to this market at the time the scanner last ran.
    * Computed as: totalCapital / activeMarketCount (at scan time).

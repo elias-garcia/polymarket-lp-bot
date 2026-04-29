@@ -72,6 +72,9 @@ function makeMarketConfig(allocatedCapital: number) {
     eventSlug: null,
     volume24h: 10_000,
     bidVol12h: 0,      // shield = depthShieldMinUsdc (100) only
+    askVol12h: 0,      // ask shield = depthShieldMinUsdc (100) only
+    noQueueAheadUsdc: 0,
+    shieldUsdcNo: 100,
     depthBidUsdc: 50_000,
     depthAskUsdc: 50_000,
     queueAheadUsdc: 0,
