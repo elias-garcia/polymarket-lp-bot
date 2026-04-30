@@ -1123,3 +1123,144 @@ describe("fill-handler — production payload regressions (Ostrava: Raul Brancac
     expect(dumpSum).toBeCloseTo(DUMP_PAYLOAD.size, 9);
   });
 });
+
+// Regression suite for the MATCHED-after-cancel race. The add-no-quoting
+// branch's fill-handler uses the "Never pruned on cancel" semantic
+// (placedOrders is never deleted on order:cancelled — only cleared on
+// stop()). Production incident 2026-04-30 (Sandro Kopp): the bot received
+// 3 partial fills against passive ASK 0xcb53fc69, decided to cancel +
+// repost. The matcher had ALREADY paired a 4th fill against that resting
+// order BEFORE our cancel arrived, but Polymarket's WS event ordering
+// emitted `order:cancelled` BEFORE the 4th trade's MATCHED. With
+// "Never pruned on cancel" the 4th trade's MINED still resolves Case 1
+// via placedOrders. These tests lock that property down so a future
+// change that prunes on cancel cannot silently re-introduce the bug.
+describe("fill-handler — MATCHED/MINED-after-cancel race (Never pruned on cancel)", () => {
+  it("MINED arriving AFTER order:cancelled still attributes via Case 1 (placedOrders)", async () => {
+    const { bus, store, ws, fillHandler, placeOrder } = setupEngine();
+    await fillHandler.start();
+    placeOrder("0xour_resting_sell", "SELL", YES_TOKEN_ID);
+
+    // Bot cancels its resting SELL (e.g. unwind_repost): on the
+    // add-no-quoting branch, placedOrders is intentionally NOT pruned
+    // on cancel — fills can race in afterwards.
+    bus.emit("order:cancelled", {
+      orderId: "0xour_resting_sell" as OrderId,
+      marketId: MARKET_ID as MarketId,
+      reason: "unwind_repost",
+      timestamp: new Date(),
+    });
+
+    // Position is needed for the SELL "complete the dump" path so the
+    // spread-cost calc finds an avgFillPrice. Seed via a prior BUY.
+    placeOrder("0xprior_buy", "BUY", YES_TOKEN_ID);
+    ws.deliver({
+      event_type: "trade", type: "TRADE", id: "t_seed", status: "MINED",
+      market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+      side: "SELL", size: 100, price: 0.59,
+      owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+      taker_order_id: "0xtaker_seed",
+      transaction_hash: "0xtx_seed", timestamp: String(Date.now()),
+      maker_orders: [
+        { order_id: "0xprior_buy", asset_id: YES_TOKEN_ID, matched_amount: 100, outcome: "YES", owner: OUR_UUID, price: 0.59 },
+      ],
+    });
+    expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(100);
+
+    const dumped = vi.fn();
+    const dumpCompleted = vi.fn();
+    bus.on("position:dumped", dumped);
+    bus.on("lp:dump-completed", dumpCompleted);
+
+    // The race: a taker BUY hits our cancelled-but-not-pruned resting
+    // SELL. MINED arrives AFTER order:cancelled. Case 1 must still
+    // resolve via placedOrders.
+    ws.deliver({
+      event_type: "trade", type: "TRADE", id: "t_race", status: "MINED",
+      market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+      side: "BUY", size: 1.694914, price: 0.59,
+      owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+      taker_order_id: "0xtaker_external_race",
+      transaction_hash: "0xtx_race", timestamp: String(Date.now()),
+      maker_orders: [
+        { order_id: "0xour_resting_sell", asset_id: YES_TOKEN_ID, matched_amount: 1.694914, outcome: "YES", owner: OUR_UUID, price: 0.59 },
+      ],
+    });
+
+    // The fill is recorded as a SELL (our placedOrders side), NOT a
+    // BUY (msg.side / taker's perspective). And the dump is registered
+    // — a "Dump done" telegram would fire downstream.
+    expect(dumped).toHaveBeenCalledOnce();
+    expect(dumpCompleted).toHaveBeenCalledOnce();
+    const e = dumped.mock.calls[0]![0] as BotEvents["position:dumped"][0];
+    expect(e.tokenId).toBe(YES_TOKEN_ID);
+    expect(e.size).toBeCloseTo(1.694914, 10);
+    expect(e.dumpPrice).toBeCloseTo(0.59, 10);
+
+    // Position drained by 1.694914 from the 100-share seed.
+    expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBeCloseTo(98.305086, 6);
+
+    await fillHandler.stop();
+  });
+
+  it("multiple post-cancel partial fills all attribute correctly (prod scenario, 4 fills)", async () => {
+    // Reproducer of the prod incident's broader pattern: bot posts a
+    // SELL, gets several partial fills, the matcher keeps pairing more
+    // partials against the resting order even after our cancel WS
+    // event lands. ALL partials must be processed via Case 1.
+    const { bus, store, ws, fillHandler, placeOrder } = setupEngine();
+    await fillHandler.start();
+    placeOrder("0xpassive_sell", "SELL", YES_TOKEN_ID);
+
+    // Seed a position with 2230 YES at $0.59.
+    placeOrder("0xseed_buy", "BUY", YES_TOKEN_ID);
+    ws.deliver({
+      event_type: "trade", type: "TRADE", id: "t_seed", status: "MINED",
+      market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+      side: "SELL", size: 2230, price: 0.59,
+      owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+      taker_order_id: "0xtaker_seed",
+      transaction_hash: "0xtx_seed", timestamp: String(Date.now()),
+      maker_orders: [
+        { order_id: "0xseed_buy", asset_id: YES_TOKEN_ID, matched_amount: 2230, outcome: "YES", owner: OUR_UUID, price: 0.59 },
+      ],
+    });
+    expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(2230);
+
+    function deliverFill(id: string, size: number): void {
+      ws.deliver({
+        event_type: "trade", type: "TRADE", id, status: "MINED",
+        market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+        side: "BUY", size, price: 0.59,
+        owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+        taker_order_id: `0xtaker_${id}`,
+        transaction_hash: `0xtx_${id}`, timestamp: String(Date.now()),
+        maker_orders: [
+          { order_id: "0xpassive_sell", asset_id: YES_TOKEN_ID, matched_amount: size, outcome: "YES", owner: OUR_UUID, price: 0.59 },
+        ],
+      });
+    }
+
+    // First 3 fills land normally.
+    deliverFill("t1", 5);
+    deliverFill("t2", 1.694914);
+    deliverFill("t3", 7.7);
+
+    // Bot cancels the passive SELL between fill #3 and fill #4.
+    bus.emit("order:cancelled", {
+      orderId: "0xpassive_sell" as OrderId,
+      marketId: MARKET_ID as MarketId,
+      reason: "unwind_repost",
+      timestamp: new Date(),
+    });
+
+    // The 4th fill lands AFTER the cancel — the matcher had already
+    // paired it. With "Never pruned on cancel" Case 1 still resolves.
+    deliverFill("t4", 1.694914);
+
+    // 5 + 1.694914 + 7.7 + 1.694914 = 16.089828 drained from 2230.
+    expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBeCloseTo(2213.910172, 6);
+
+    await fillHandler.stop();
+  });
+});
