@@ -109,8 +109,17 @@ type MarketRow = {
   dumpCount: number;
   totalDumpCost: number;
   recentTrades: MarketTrade[];
+  /**
+   * Per-leg shields + queue-ahead. The shield value sized off
+   * `bidVol12h × multiplier` (or floor) lives in YES USDC for the YES
+   * BUY leg; the NO leg's shield is sized off `askVol12h` and lives
+   * in NO USDC. We surface both so the cockpit can show the protection
+   * each leg actually has, instead of collapsing them into one number.
+   */
   shieldUsdc: number;
+  shieldUsdcNo: number;
   queueAheadUsdc: number;
+  noQueueAheadUsdc: number;
   fillRisk: number;
   expectedDailyReward: number;
   expectedFillsPerDay: number;
@@ -317,6 +326,7 @@ function DepthLadder({
   midpoint,
   rewardsMaxSpread,
   queueAheadUsdc,
+  noQueueAheadUsdc,
 }: {
   liveBook: LiveBook;
   openOrders: OpenOrder[];
@@ -325,6 +335,8 @@ function DepthLadder({
   midpoint: number | null;
   rewardsMaxSpread: number;
   queueAheadUsdc: number;
+  /** USDC queued ahead of our BUY NO at its shielded placement tick, in NO USDC. */
+  noQueueAheadUsdc: number;
 }): React.JSX.Element {
   if (!liveBook) {
     return (
@@ -536,11 +548,14 @@ function DepthLadder({
             the hover tooltip exposes the native-token + native-price for
             NO orders so the operator can still map a displayed ask-side
             level back to the BUY NO they actually signed.
-            $ value uses the order's NATIVE price (not the merged-book display
-            price). For a NO BUY at NO $0.18 displayed as YES ask $0.82, the
-            real capital deployed is 27 × $0.18 = $4.86, not 27 × $0.82 = $22.
-            Using level.price for both legs over-states NO BUY notional on
-            asymmetric markets where YES and NO prices diverge. */}
+            $ value uses the order's NATIVE price (= real capital committed).
+            For a NO BUY at NO $0.68 displayed as YES ask $0.32, the real
+            capital deployed is 7 × $0.68 = $4.76 — but the cumulative
+            depth shown for the same level uses the YES price (level.price ×
+            tokens), so the two USDC values on this row are in DIFFERENT
+            units. Labelling the order's value with 'cap' makes the unit
+            mismatch visible: 'ours 7 · $5 cap' (real capital, native-leg
+            USDC) next to '2.7k · $858' (level cumulative, YES USDC). */}
         {isOurs && (
           <span
             className={cn(
@@ -551,14 +566,15 @@ function DepthLadder({
             )}
             title={
               nativeToken === "NO" && nativePrice !== undefined
-                ? `Native order: BUY NO @ ${fmtCents(nativePrice)} (rendered here as YES ${side} via merged-book complement)`
-                : undefined
+                ? `Native order: BUY NO @ ${fmtCents(nativePrice)} (rendered here as YES ${side} via merged-book complement). $ shown is real capital committed (native-leg USDC).`
+                : "Real capital committed (size × placement price)."
             }
           >
             ours&nbsp;{fmtTokenSize(ourSize)}
             <span className="hidden sm:inline">
               &nbsp;<span className="opacity-50 font-normal text-[10px]">·</span>&nbsp;
               <span className="opacity-75 font-normal">{fmtBookUsdc(ourSize * (nativePrice ?? level.price))}</span>
+              <span className="opacity-50 font-normal text-[10px] ml-0.5">cap</span>
             </span>
           </span>
         )}
@@ -598,16 +614,36 @@ function DepthLadder({
         ))}
       </div>
 
-      {/* Midpoint separator */}
-      <div className="flex items-center gap-2 pl-7 pr-4 py-[3px] bg-secondary/50 border-y border-border">
+      {/*
+        Midpoint separator — also surfaces per-leg queue-ahead so the
+        operator can see at a glance how much FIFO protection each
+        BUY leg actually has.
+        - 'y $X' = USDC queued ahead of our YES BUY, in YES USDC (matches
+          the level cumulative shown above on the bid side).
+        - 'n $X' = USDC queued ahead of our NO BUY, in NO USDC (the
+          unit the bot's NO-leg shield is measured in).
+        Mobile: wrap is allowed so the per-leg pair drops to a second
+        line on narrow screens; the 'zone ±' badge always sticks to the
+        right via ml-auto.
+      */}
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-7 pr-4 py-[3px] bg-secondary/50 border-y border-border">
         <span className="text-xs text-muted-foreground font-medium">mid</span>
         <span className="font-mono text-xs font-semibold">{fmtCents(mid)}</span>
-        {queueAheadUsdc > 0 && (
+        {(queueAheadUsdc > 0 || noQueueAheadUsdc > 0) && (
           <span
-            className="text-xs font-mono text-cyan-600 dark:text-cyan-400"
-            title="USDC queued ahead of our BUY at the shielded tick — the actual FIFO protection. Denominator of fill risk."
+            className="text-xs font-mono text-cyan-600 dark:text-cyan-400 inline-flex items-baseline gap-0.5"
+            title={
+              "USDC queued ahead of each BUY leg at its shielded placement tick — " +
+              "the actual FIFO protection. yes leg in YES USDC, no leg in NO USDC " +
+              "(each compared against its own per-leg shield)."
+            }
           >
-            {fmtBookUsdc(queueAheadUsdc)}&nbsp;ahead
+            <span className="text-[10px] opacity-60">y</span>
+            <span>{fmtBookUsdc(queueAheadUsdc)}</span>
+            <span className="opacity-40">·</span>
+            <span className="text-[10px] opacity-60">n</span>
+            <span>{fmtBookUsdc(noQueueAheadUsdc)}</span>
+            <span className="ml-0.5 opacity-75">ahead</span>
           </span>
         )}
         <span className="text-xs text-amber-500 ml-auto">zone ±{fmtPct(v)}</span>
@@ -1210,6 +1246,7 @@ function UnwindCard({
               // metric is about FIFO protection of a resting BUY, which
               // doesn't apply here. Pass 0 to hide the "$Xk ahead" chip.
               queueAheadUsdc={0}
+              noQueueAheadUsdc={0}
             />
           </div>
 
@@ -1278,7 +1315,9 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
     openOrders,
     recentTrades,
     shieldUsdc,
+    shieldUsdcNo,
     queueAheadUsdc,
+    noQueueAheadUsdc,
   } = row;
 
 
@@ -1329,17 +1368,22 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
             <MarketTitleLink title={config.title} eventSlug={config.eventSlug} />
           </CardTitle>
           <div className="flex items-center gap-1.5 shrink-0">
-            {shieldUsdc > 0 && (
+            {(shieldUsdc > 0 || shieldUsdcNo > 0) && (
               <span
                 className={cn(
-                  "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-semibold",
+                  "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-semibold whitespace-nowrap",
                   shieldMaxPct >= 100 ? "bg-rose-100 dark:bg-rose-900/40 text-rose-600 dark:text-rose-400"
                     : shieldMaxPct >= 50 ? "bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400"
                     : "bg-secondary text-muted-foreground",
                 )}
-                title="Depth shield — minimum queue ahead required before placing"
+                title="Depth shield — minimum queue ahead required before placing each leg. yes = YES BUY in YES USDC; no = NO BUY in NO USDC."
               >
-                🛡 {fmtUsdc(shieldUsdc)}
+                🛡
+                <span className="text-[10px] opacity-60 ml-0.5">y</span>
+                {fmtUsdc(shieldUsdc)}
+                <span className="opacity-30 mx-0.5">·</span>
+                <span className="text-[10px] opacity-60">n</span>
+                {fmtUsdc(shieldUsdcNo)}
               </span>
             )}
             {config.eventStartTime !== null && (
@@ -1373,6 +1417,7 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
               midpoint={state?.midpoint ?? null}
               rewardsMaxSpread={config.rewardsMaxSpread}
               queueAheadUsdc={queueAheadUsdc}
+              noQueueAheadUsdc={noQueueAheadUsdc}
             />
 
             <div className="flex items-center justify-between text-xs text-muted-foreground">
