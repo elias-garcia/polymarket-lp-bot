@@ -5,22 +5,8 @@
     {
       "idx": 0,
       "version": "7",
-      "when": 1777461226001,
-      "tag": "0000_confused_dreaming_celestial",
-      "breakpoints": true
-    },
-    {
-      "idx": 1,
-      "version": "7",
-      "when": 1777527032537,
-      "tag": "0001_demonic_expediter",
-      "breakpoints": true
-    },
-    {
-      "idx": 2,
-      "version": "7",
-      "when": 1777527314948,
-      "tag": "0002_lucky_famine",
+      "when": 1777527743251,
+      "tag": "0000_married_wilson_fisk",
       "breakpoints": true
     }
   ]

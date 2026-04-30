@@ -1,5 +1,5 @@
 {
-  "id": "a9182133-982a-436f-b52f-a15f2542dbc4",
+  "id": "15ac3b7d-b31b-4e9b-8ecb-b321e17f9bfd",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -644,6 +644,20 @@
         },
         "market_share_factor": {
           "name": "market_share_factor",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'0'"
+        },
+        "yes_share_factor": {
+          "name": "yes_share_factor",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'0'"
+        },
+        "no_share_factor": {
+          "name": "no_share_factor",
           "type": "numeric",
           "primaryKey": false,
           "notNull": true,
@@ -1549,6 +1563,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "yes_share_factor": {
+          "name": "yes_share_factor",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "no_share_factor": {
+          "name": "no_share_factor",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": false
+        },
         "expected_daily_reward": {
           "name": "expected_daily_reward",
           "type": "numeric",
@@ -1593,6 +1619,12 @@
         },
         "shield_failed_side": {
           "name": "shield_failed_side",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "dump_book_failed_side": {
+          "name": "dump_book_failed_side",
           "type": "text",
           "primaryKey": false,
           "notNull": false
