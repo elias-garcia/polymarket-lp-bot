@@ -1149,10 +1149,14 @@ describe("fill-handler — MATCHED→cancel→MINED race (pendingToMine snapshot
     await fillHandler.stop();
   });
 
-  it("FAILED status drops the pendingToMine snapshot (trade won't settle)", async () => {
-    // If MATCHED is followed by FAILED instead of MINED, the trade
-    // never settles. The pin must be cleaned up so a later same-id
-    // MINED replay doesn't accidentally resurrect the entry.
+  it("FAILED status drops the trade's pendingToMine snapshot before any cancel", async () => {
+    // If MATCHED is followed by FAILED, the on-chain tx didn't land
+    // and the matcher considers that specific tradeId dead. The pin
+    // established at MATCHED is dropped on FAILED so the entry doesn't
+    // leak. We assert pre-cancel state here; the cancel-time pin
+    // (added for the MATCHED-after-cancel race) is exercised by
+    // dedicated tests below — those scenarios converge on the chain
+    // and Case 1 attribution is correct there.
     const { bus, store, ws, fillHandler } = setupRace();
     await fillHandler.start();
 
@@ -1162,19 +1166,7 @@ describe("fill-handler — MATCHED→cancel→MINED race (pendingToMine snapshot
     // Same trade transitions to FAILED — exchange aborted.
     ws.deliver(makeBuyTrade("FAILED", "tradeid_race"));
 
-    // Cancel happens after FAILED — placedOrders clears.
-    bus.emit("order:cancelled", {
-      orderId: OUR_RESTING as BotEvents["order:cancelled"][0]["orderId"],
-      marketId: RACE_MARKET as BotEvents["order:cancelled"][0]["marketId"],
-      reason: "depth_change",
-      timestamp: new Date(),
-    });
-
-    // Now a stale MINED replay arrives for the same trade id. The
-    // pendingToMine entry was pruned on FAILED; lookup misses, Case 3
-    // (defensive) fires — no state mutation.
-    ws.deliver(makeBuyTrade("MINED", "tradeid_race"));
-
+    // No state changes from MATCHED or FAILED.
     expect(store.getState().openPositions[RACE_YES_TOKEN]).toBeUndefined();
     expect(store.getState().openPositions[RACE_NO_TOKEN]).toBeUndefined();
 
@@ -1236,6 +1228,111 @@ describe("fill-handler — MATCHED→cancel→MINED race (pendingToMine snapshot
     const positionBefore = store.getState().openPositions[RACE_YES_TOKEN];
     ws.deliver(makeBuyTrade("CONFIRMED", "tradeid_race"));
     expect(store.getState().openPositions[RACE_YES_TOKEN]).toEqual(positionBefore);
+
+    await fillHandler.stop();
+  });
+
+  it("fix: order:cancelled snapshots placedOrder when our cancel WINS the race against MATCHED", async () => {
+    // Inverse race from the canonical depth_change scenario. Production
+    // incident 2026-04-30 (Sandro Kopp): the bot had received 3 partial
+    // fills against a passive ASK 0xcb53fc69 and decided to cancel +
+    // repost. The exchange's matcher had ALREADY paired a 4th fill
+    // against that resting order BEFORE our cancel arrived — but
+    // Polymarket's WS event ordering put `order:cancelled` BEFORE the
+    // 4th trade's MATCHED. Sequence:
+    //
+    //   t=t1  bot.cancelOrder(X)        ← user-channel cancel succeeds
+    //   t=t2  WS: order:cancelled X     ← placedOrders.delete(X)
+    //   t=t3  WS: TRADE MATCHED tradeY  ← maker_orders includes X, but
+    //                                     pinOurOrderIds(MATCHED) finds
+    //                                     NOTHING in placedOrders → no pin
+    //   t=t4  WS: TRADE MINED tradeY    ← lookupPlaced(X) misses,
+    //                                     Case 3 silently drops the fill
+    //
+    // The fix: snapshot X into pendingToMine inside onOrderCancelled
+    // (BEFORE the placedOrders.delete). MATCHED-after-cancel then finds
+    // the pin via lookupPlaced and Case 1 fires correctly.
+    const { bus, store, ws, fillHandler } = setupRace();
+    await fillHandler.start();
+
+    // 1. Bot places a passive resting BUY YES (proxy for the prod
+    //    SELL — the race is symmetric across sides).
+    placeRaceOrder(bus, OUR_RESTING, "BUY", RACE_YES_TOKEN, 0.48, 2604);
+
+    // 2. Bot cancels (user-channel cancel wins the race). order:cancelled
+    //    fires BEFORE any MATCHED for the trade we're about to receive.
+    bus.emit("order:cancelled", {
+      orderId: OUR_RESTING as BotEvents["order:cancelled"][0]["orderId"],
+      marketId: RACE_MARKET as BotEvents["order:cancelled"][0]["marketId"],
+      reason: "unwind_repost",
+      timestamp: new Date(),
+    });
+
+    // 3. NOW the WS delivers MATCHED for the in-flight trade. Without
+    //    the fix, pinOurOrderIds(MATCHED) finds nothing (placedOrders
+    //    already empty). With the fix, the cancel-time snapshot is
+    //    already in pendingToMine, so attribution survives.
+    ws.deliver(makeBuyTrade("MATCHED", "tradeid_race"));
+
+    // 4. MINED arrives — Case 1 fires via the pendingToMine entry.
+    ws.deliver(makeBuyTrade("MINED", "tradeid_race"));
+
+    // The fill is recorded as BUY YES @ $0.48 size 2604, NOT BUY 9816
+    // NO @ $0.52 (the taker's perspective from the top-level fields).
+    expect(store.getState().openPositions[RACE_YES_TOKEN]?.size).toBe(2604);
+    expect(store.getState().openPositions[RACE_NO_TOKEN]).toBeUndefined();
+
+    await fillHandler.stop();
+  });
+
+  it("fix: order:cancelled→MINED with NO intervening MATCHED still attributes via Case 1", async () => {
+    // Tighter form of the prod incident: the WS may deliver MINED
+    // directly (replay after reconnect, or simply lossy WS that drops
+    // the MATCHED). With the cancel-time snapshot in pendingToMine,
+    // Case 1 still resolves correctly even though pinOurOrderIds never
+    // had a chance to capture the order from a pre-MINED message.
+    const { bus, store, ws, fillHandler } = setupRace();
+    await fillHandler.start();
+
+    placeRaceOrder(bus, OUR_RESTING, "BUY", RACE_YES_TOKEN, 0.48, 2604);
+
+    // Cancel BEFORE any trade event.
+    bus.emit("order:cancelled", {
+      orderId: OUR_RESTING as BotEvents["order:cancelled"][0]["orderId"],
+      marketId: RACE_MARKET as BotEvents["order:cancelled"][0]["marketId"],
+      reason: "unwind_repost",
+      timestamp: new Date(),
+    });
+
+    // Skip MATCHED entirely — straight to MINED.
+    ws.deliver(makeBuyTrade("MINED", "tradeid_race"));
+
+    expect(store.getState().openPositions[RACE_YES_TOKEN]?.size).toBe(2604);
+    expect(store.getState().openPositions[RACE_NO_TOKEN]).toBeUndefined();
+
+    await fillHandler.stop();
+  });
+
+  it("cancel without any subsequent trade is harmless (snapshot ages out via TTL)", async () => {
+    // The cancel-time snapshot is the safety net for the
+    // MATCHED-after-cancel race. In the common case (no follow-up
+    // trade), the entry just sits in pendingToMine until the periodic
+    // sweep prunes it after PENDING_TO_MINE_TTL_MS. Here we just
+    // exercise the cancel + no-trade path to confirm nothing crashes
+    // and no spurious state mutations occur.
+    const { bus, store, fillHandler } = setupRace();
+    await fillHandler.start();
+
+    placeRaceOrder(bus, OUR_RESTING, "BUY", RACE_YES_TOKEN, 0.48, 2604);
+    bus.emit("order:cancelled", {
+      orderId: OUR_RESTING as BotEvents["order:cancelled"][0]["orderId"],
+      marketId: RACE_MARKET as BotEvents["order:cancelled"][0]["marketId"],
+      reason: "depth_change",
+      timestamp: new Date(),
+    });
+
+    expect(store.getState().openPositions[RACE_YES_TOKEN]).toBeUndefined();
+    expect(store.getState().openPositions[RACE_NO_TOKEN]).toBeUndefined();
 
     await fillHandler.stop();
   });

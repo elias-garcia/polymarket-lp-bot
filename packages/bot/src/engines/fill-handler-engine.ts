@@ -168,22 +168,28 @@ export function createFillHandlerEngine({
   const placedOrders = new Map<string, PlacedOrder>();
 
   /**
-   * orderId → {side, tokenId, pinnedAt} for every order that has been
-   * MATCHED on the exchange but not yet processed via MINED. Critical
-   * to fill attribution: the order-manager's reconcile loop can fire a
-   * cancel on an already-matched order ("depth_change" — the book
-   * shifted because of the match), the exchange returns success on
-   * that cancel, `order:cancelled` fires, and `placedOrders` evicts the
-   * orderId — all BEFORE the MINED settlement event arrives. The
-   * MATCHED snapshot survives that eviction so the eventual MINED
-   * lookup still resolves to a placed order (Case 1) instead of
-   * falling through to Case 3 (external taker — taker's perspective)
-   * which would record a phantom position from the taker's fields.
+   * orderId → {side, tokenId, pinnedAt} for every order whose maker
+   * metadata must outlive its presence in `placedOrders`. Pinned via two
+   * paths, both bridging the MATCHED ↔ cancel ↔ MINED race window:
+   *
+   *   • `pinOurOrderIds(msg)` — on the FIRST trade event we see for an
+   *     orderId (typically status=MATCHED). Handles the canonical
+   *     depth_change race: trade MATCHED → book shifts → reconcile
+   *     cancels the already-matched order → MINED arrives. The pin
+   *     survives the cancel-time eviction.
+   *
+   *   • `onOrderCancelled(event)` — when our cancel WINS the race
+   *     against the matcher and `pinOurOrderIds(MATCHED)` hasn't run
+   *     yet. The matcher has already paired our resting order against
+   *     a taker, but the MATCHED message arrives AFTER our cancel WS
+   *     event. Without a cancel-time snapshot the trade would fall
+   *     through to Case 3 on MINED. See the prod incident in
+   *     `onOrderCancelled` for the concrete scenario.
    *
    * Naturally bounded: entries are pruned at the end of MINED handling
-   * (or on RETRYING/FAILED). A periodic cleanup sweeps any leak from
-   * trades that never reach MINED (WS disconnect mid-flight) using
-   * `PENDING_TO_MINE_TTL_MS`.
+   * (and on FAILED). A periodic cleanup sweeps any leak from trades
+   * that never reach MINED (WS disconnect mid-flight, or cancels that
+   * never see a follow-up trade) using `PENDING_TO_MINE_TTL_MS`.
    */
   const pendingToMine = new Map<string, PendingToMineEntry>();
 
@@ -290,12 +296,42 @@ export function createFillHandlerEngine({
   }
 
   function onOrderCancelled(event: OrderCancelledEvent): void {
-    if (placedOrders.delete(event.orderId)) {
-      log.debug(
-        { orderId: event.orderId, placedOrdersSize: placedOrders.size },
-        "Fill handler: untracking cancelled order",
-      );
+    const placed = placedOrders.get(event.orderId);
+    if (placed === undefined) return;
+    // Snapshot the cancelled order into `pendingToMine` BEFORE removing
+    // it from `placedOrders`. Two races converge here:
+    //
+    //   1. MATCHED-before-cancel: a trade was MATCHED, the resulting
+    //      depth_change kicked the reconcile loop, and our cancel won
+    //      the WS-emit race against the matcher's MINED event. The
+    //      snapshot from pinOurOrderIds(MATCHED) already lives in
+    //      pendingToMine, so this branch is just defensive idempotency.
+    //
+    //   2. MATCHED-AFTER-cancel: the matcher had already paired our
+    //      resting order against an incoming taker BEFORE our cancel
+    //      reached the matcher (the cancel was racing trade #N's
+    //      MATCHED, not following it). The order is gone from our
+    //      open-orders book by the time MATCHED arrives — so
+    //      pinOurOrderIds(MATCHED) finds NOTHING in placedOrders and
+    //      doesn't snapshot. Without this cancel-time snapshot the
+    //      eventual MINED would route to Case 3 (defensive silent skip)
+    //      and the fill would be lost — the exact prod incident this
+    //      patch fixes (Sandro Kopp 4th partial fill, 2026-04-30).
+    //
+    // Idempotent: skip if already pinned (e.g. by a MATCHED that
+    // arrived before this cancel).
+    if (!pendingToMine.has(event.orderId)) {
+      pendingToMine.set(event.orderId, { placed, pinnedAt: Date.now() });
     }
+    placedOrders.delete(event.orderId);
+    log.debug(
+      {
+        orderId: event.orderId,
+        placedOrdersSize: placedOrders.size,
+        pendingToMineSize: pendingToMine.size,
+      },
+      "Fill handler: untracking cancelled order (pinned to pendingToMine for MATCHED-after-cancel race)",
+    );
   }
 
   /** Forward a raw WS payload to telegram for operator audit. */
