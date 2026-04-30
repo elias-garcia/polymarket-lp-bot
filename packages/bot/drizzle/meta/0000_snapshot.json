@@ -1,5 +1,5 @@
 {
-  "id": "8282419e-ef65-42ee-a171-adda7ec8f0ce",
+  "id": "76f5df23-3eba-4e79-bcf9-b99ed19cb914",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -604,6 +604,18 @@
         },
         "event_slug": {
           "name": "event_slug",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "outcome_yes": {
+          "name": "outcome_yes",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "outcome_no": {
+          "name": "outcome_no",
           "type": "text",
           "primaryKey": false,
           "notNull": false

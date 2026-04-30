@@ -81,6 +81,8 @@ CREATE TABLE "market_configs" (
 	"max_position" integer NOT NULL,
 	"event_start_time" text,
 	"event_slug" text,
+	"outcome_yes" text,
+	"outcome_no" text,
 	"neg_risk" boolean DEFAULT false NOT NULL,
 	"neg_risk_market_id" text,
 	"maker_fee_rate" integer DEFAULT 0 NOT NULL,
