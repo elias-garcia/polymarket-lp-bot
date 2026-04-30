@@ -1,5 +1,6 @@
 "use client";
 
+import type * as React from "react";
 import { useState, useCallback, useEffect } from "react";
 import { createPortal } from "react-dom";
 import useSWR from "swr";
@@ -156,6 +157,19 @@ function _fmtEstEarnings(ratePerDay: number, marketShareFactor: number): string 
   if (daily === 0) return "—";
   if (daily < 0.01) return "<$0.01";
   return `$${daily.toFixed(2)}`;
+}
+
+/**
+ * Inline leg tag rendered before each value in a paired cell (Vol 12h,
+ * Depth, Queue). Three columns all show "$X / $Y" for two legs of the
+ * same market, but the operator's mental model is YES BUY vs NO BUY —
+ * not bid vs ask. Prefix the value with a muted "Y" or "N" so the
+ * column doesn't require a column-header tooltip to read.
+ */
+function LegTag({ leg }: { leg: "Y" | "N" }): React.ReactElement {
+  return (
+    <span className="text-muted-foreground/50 text-[10px] mr-0.5">{leg}</span>
+  );
 }
 
 const fetcher = (url: string) => fetch(url).then((r) => r.json()) as Promise<ScanData>;
@@ -393,11 +407,11 @@ export function MarketsView() {
                   <Th col="fillRisk"         label="Fill Risk"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="marketShareFactor" label="Share · Reward $/d" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="bidVol12h"        label="Vol 12h"     sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
-                      title="12h consuming notional, bid / ask. Bid = YES BUY threat (YES SELL + NO BUY); ask = NO BUY threat (NO SELL + YES BUY). Sorts by bid." />
+                      title="12h consuming notional per leg, YES · NO. YES = threats to our BUY YES (YES SELL + NO BUY); NO = threats to our BUY NO (NO SELL + YES BUY). Sorts by YES." />
                   <Th col="depthBidUsdc"     label="Depth"       sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
-                      title="In-zone depth, bid / ask. Each side measured in its own USDC space (YES bids in YES USDC, NO bids in NO USDC). Sorts by bid." />
+                      title="In-zone depth per leg, YES · NO. Each leg measured in its own USDC space (YES bids in YES USDC, NO bids in NO USDC). Sorts by YES." />
                   <Th col="queueAheadUsdc"   label="Queue"       sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
-                      title="USDC queued ahead of our BUY at the shielded placement tick, bid / ask. The FIFO protection on each leg. Sorts by bid." />
+                      title="USDC queued ahead of our BUY at the shielded placement tick, YES · NO. The FIFO protection on each leg. Sorts by YES." />
                   <th className="px-4 py-3 text-right text-sm font-medium text-muted-foreground w-28">Starts In</th>
                   <th className="px-4 py-3 text-left text-sm font-medium text-muted-foreground w-36 pl-6">Outcome</th>
                 </tr>
@@ -530,11 +544,12 @@ export function MarketsView() {
                         </span>
                       </td>
 
-                      {/* 12h consuming notional, split bid (YES BUY threat) /
-                          ask (NO BUY threat). Each leg sizes its own shield;
+                      {/* 12h consuming notional, split YES (BUY YES threat) ·
+                          NO (BUY NO threat). Each leg sizes its own shield;
                           we display them side-by-side so operators can spot
                           asymmetric markets at a glance. */}
                       <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
+                        <LegTag leg="Y" />
                         <span className={cn(
                           c.bidVol12h === null ? "text-muted-foreground/40" :
                           c.bidVol12h === 0 ? "text-muted-foreground/40" :
@@ -544,7 +559,8 @@ export function MarketsView() {
                         )}>
                           {fmtVolume(c.bidVol12h)}
                         </span>
-                        <span className="text-muted-foreground/60 mx-1">/</span>
+                        <span className="text-muted-foreground/40 mx-1.5">·</span>
+                        <LegTag leg="N" />
                         <span className={cn(
                           c.askVol12h === null ? "text-muted-foreground/40" :
                           c.askVol12h === 0 ? "text-muted-foreground/40" :
@@ -556,10 +572,11 @@ export function MarketsView() {
                         </span>
                       </td>
 
-                      {/* In-zone depth, split bid (USDC ahead of YES BUY) /
-                          ask (USDC ahead of NO BUY). Shows whether either
+                      {/* In-zone depth, split YES (USDC ahead of YES BUY) ·
+                          NO (USDC ahead of NO BUY). Shows whether either
                           leg has thin protection. */}
                       <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
+                        <LegTag leg="Y" />
                         <span className={cn(
                           c.depthBidUsdc === null ? "text-muted-foreground/40" :
                           c.depthBidUsdc === 0 ? "text-muted-foreground" :
@@ -568,7 +585,8 @@ export function MarketsView() {
                         )}>
                           {fmtDepth(c.depthBidUsdc)}
                         </span>
-                        <span className="text-muted-foreground/60 mx-1">/</span>
+                        <span className="text-muted-foreground/40 mx-1.5">·</span>
+                        <LegTag leg="N" />
                         <span className={cn(
                           c.depthAskUsdc === null ? "text-muted-foreground/40" :
                           c.depthAskUsdc === 0 ? "text-muted-foreground" :
@@ -579,11 +597,12 @@ export function MarketsView() {
                         </span>
                       </td>
 
-                      {/* Queue ahead, split bid (USDC ahead of YES BUY) /
-                          ask (USDC ahead of NO BUY). The FIFO protection
+                      {/* Queue ahead, split YES (USDC ahead of YES BUY) ·
+                          NO (USDC ahead of NO BUY). The FIFO protection
                           on each leg and the denominator of each leg's
                           fill-risk component. */}
                       <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
+                        <LegTag leg="Y" />
                         <span className={cn(
                           c.queueAheadUsdc === null ? "text-muted-foreground/40" :
                           c.queueAheadUsdc === 0 ? "text-muted-foreground" :
@@ -592,7 +611,8 @@ export function MarketsView() {
                         )}>
                           {fmtDepth(c.queueAheadUsdc)}
                         </span>
-                        <span className="text-muted-foreground/60 mx-1">/</span>
+                        <span className="text-muted-foreground/40 mx-1.5">·</span>
+                        <LegTag leg="N" />
                         <span className={cn(
                           c.noQueueAheadUsdc === null ? "text-muted-foreground/40" :
                           c.noQueueAheadUsdc === 0 ? "text-muted-foreground" :
@@ -643,16 +663,19 @@ export function MarketsView() {
                               : null);
                           // Refine per-leg-failure badge labels so the failing
                           // leg is visible at a glance — the tooltip still
-                          // carries the full message. The same convention is
-                          // used for both shield and thin-dump skips:
-                          //   "(BID)"  = YES BUY / YES leg failed
-                          //   "(ASK)"  = NO BUY / NO leg failed
-                          //   "(BOTH)" = both legs failed
+                          // carries the full message. The DB stores the leg
+                          // as "bid" / "ask" / "both" (orderbook-side
+                          // terminology), but we render it as YES / NO /
+                          // both because that matches the operator's mental
+                          // model: the bot places BUY YES (bid leg) and
+                          // BUY NO (ask leg via complement).
+                          const legLabel = (s: "bid" | "ask" | "both"): string =>
+                            s === "bid" ? "YES" : s === "ask" ? "NO" : "both";
                           let badgeLabel = style.label;
                           if (c.outcome === "skipped_shield_unsatisfiable" && c.shieldFailedSide) {
-                            badgeLabel = `Shield (${c.shieldFailedSide.toUpperCase()})`;
+                            badgeLabel = `Shield (${legLabel(c.shieldFailedSide)})`;
                           } else if (c.outcome === "skipped_thin_dump_book" && c.dumpBookFailedSide) {
-                            badgeLabel = `Thin Dump (${c.dumpBookFailedSide.toUpperCase()})`;
+                            badgeLabel = `Thin Dump (${legLabel(c.dumpBookFailedSide)})`;
                           }
                           return tooltipDetail !== null ? (
                             <DetailTooltip detail={tooltipDetail}>
