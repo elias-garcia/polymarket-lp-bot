@@ -1266,3 +1266,388 @@ describe("fill-handler — MATCHED/MINED-after-cancel race (Never pruned on canc
     await fillHandler.stop();
   });
 });
+
+// ─── TTL sweep tests ───────────────────────────────────────────────
+//
+// `placedOrders` and `processedTradeIds` cannot be pruned eagerly on
+// `order:cancelled` because fills can MINE after the cancel WS event
+// (Sandro Kopp 2026-04-30). Instead the engine stamps `cancelledAt`
+// on cancel and a periodic sweep evicts entries older than
+// `POST_CANCEL_TTL_MS`. These tests pin down four properties:
+//
+//   1. A cancelled entry survives the sweep window long enough for a
+//      racing fill to attribute via Case 1.
+//   2. Once the TTL elapses, the sweep evicts the entry — fills
+//      arriving past the window fall through (no false attribution).
+//   3. Active (uncancelled) entries are NEVER swept, regardless of
+//      age. Resting orders can sit on the book for days.
+//   4. `processedTradeIds` follows the same TTL: dedup works inside
+//      the window and is dropped past it (so reconnect replays after
+//      a long gap don't infinitely retain trade IDs in memory).
+//
+// We use vitest's fake timers to advance virtual time past the TTL
+// without sleeping. `setInterval` under fake timers does not actually
+// fire; we trigger sweeps by calling `vi.advanceTimersByTime` past
+// `TTL_SWEEP_INTERVAL_MS`.
+describe("fill-handler — TTL-bounded placedOrders + processedTradeIds", () => {
+  it("placedOrders entry survives within TTL window after cancel — Case 1 still attributes", async () => {
+    vi.useFakeTimers();
+    try {
+      const { bus, store, ws, fillHandler, placeOrder } = setupEngine();
+      await fillHandler.start();
+      placeOrder("0xresting_sell", "SELL", YES_TOKEN_ID);
+
+      // Seed a position so the SELL has an avgFillPrice to compute spread cost.
+      placeOrder("0xseed_buy", "BUY", YES_TOKEN_ID);
+      ws.deliver({
+        event_type: "trade", type: "TRADE", id: "t_seed", status: "MINED",
+        market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+        side: "SELL", size: 100, price: 0.59,
+        owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+        taker_order_id: "0xtaker_seed",
+        transaction_hash: "0xtx_seed", timestamp: String(Date.now()),
+        maker_orders: [{ order_id: "0xseed_buy", asset_id: YES_TOKEN_ID, matched_amount: 100, outcome: "YES", owner: OUR_UUID, price: 0.59 }],
+      });
+
+      bus.emit("order:cancelled", {
+        orderId: "0xresting_sell" as OrderId,
+        marketId: MARKET_ID as MarketId,
+        reason: "unwind_repost",
+        timestamp: new Date(),
+      });
+
+      // Advance ALMOST to the TTL boundary, then sweep — entry should still be there.
+      const POST_CANCEL_TTL_MS = 10 * 60 * 1000;
+      vi.advanceTimersByTime(POST_CANCEL_TTL_MS - 60 * 1000);
+
+      // Racing fill arrives 9 minutes after cancel. Case 1 still resolves.
+      ws.deliver({
+        event_type: "trade", type: "TRADE", id: "t_race", status: "MINED",
+        market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+        side: "BUY", size: 5, price: 0.59,
+        owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+        taker_order_id: "0xtaker_late",
+        transaction_hash: "0xtx_race", timestamp: String(Date.now()),
+        maker_orders: [{ order_id: "0xresting_sell", asset_id: YES_TOKEN_ID, matched_amount: 5, outcome: "YES", owner: OUR_UUID, price: 0.59 }],
+      });
+
+      // 100 - 5 = 95 (Case 1 SELL → position drained).
+      expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBeCloseTo(95, 6);
+
+      await fillHandler.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("placedOrders entry is swept after TTL elapses — late fill no longer attributes via Case 1", async () => {
+    vi.useFakeTimers();
+    try {
+      const { bus, ws, fillHandler, placeOrder } = setupEngine();
+      await fillHandler.start();
+      placeOrder("0xresting_sell", "SELL", YES_TOKEN_ID);
+
+      // Seed a 100-share position for the spread-cost path.
+      placeOrder("0xseed_buy", "BUY", YES_TOKEN_ID);
+      ws.deliver({
+        event_type: "trade", type: "TRADE", id: "t_seed", status: "MINED",
+        market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+        side: "SELL", size: 100, price: 0.59,
+        owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+        taker_order_id: "0xtaker_seed",
+        transaction_hash: "0xtx_seed", timestamp: String(Date.now()),
+        maker_orders: [{ order_id: "0xseed_buy", asset_id: YES_TOKEN_ID, matched_amount: 100, outcome: "YES", owner: OUR_UUID, price: 0.59 }],
+      });
+
+      bus.emit("order:cancelled", {
+        orderId: "0xresting_sell" as OrderId,
+        marketId: MARKET_ID as MarketId,
+        reason: "unwind_repost",
+        timestamp: new Date(),
+      });
+
+      // Advance well past the TTL — sweeps in between will evict the entry.
+      const POST_CANCEL_TTL_MS = 10 * 60 * 1000;
+      vi.advanceTimersByTime(POST_CANCEL_TTL_MS + 5 * 60 * 1000);
+
+      // ourUuid is already cached from the seed BUY (Case 1 attribution).
+      // A "late" fill where our own wallet is the taker would route to
+      // Case 3 (external_taker), where msg.side is the taker's perspective
+      // (BUY) and asset_id is YES — so it would record as a BUY YES, NOT
+      // as a SELL of our resting order. The semantic difference between
+      // "Case 1 with placedOrders alive" and "Case 3 fall-through" is what
+      // the TTL eviction turns on.
+      const opened = vi.fn();
+      const dumped = vi.fn();
+      bus.on("position:opened", opened);
+      bus.on("position:dumped", dumped);
+
+      ws.deliver({
+        event_type: "trade", type: "TRADE", id: "t_late", status: "MINED",
+        market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+        side: "BUY", size: 5, price: 0.59,
+        owner: OUR_UUID, trade_owner: OUR_UUID,
+        taker_order_id: "0xtaker_late",
+        transaction_hash: "0xtx_late", timestamp: String(Date.now()),
+        maker_orders: [{ order_id: "0xresting_sell", asset_id: YES_TOKEN_ID, matched_amount: 5, outcome: "YES", owner: SOMEONE_ELSE, price: 0.59 }],
+      });
+
+      // After eviction Case 1 is impossible (placedOrders empty for that
+      // orderId). Case 3 fires instead — recording a BUY, not a SELL.
+      // The maker is no longer "ours" because placedOrders no longer holds
+      // the resting orderId, so the SELL/dump path is not taken.
+      expect(dumped).not.toHaveBeenCalled();
+      expect(opened).toHaveBeenCalledOnce();
+      const op = opened.mock.calls[0]![0] as BotEvents["position:opened"][0];
+      expect(op.tokenId).toBe(YES_TOKEN_ID);
+      expect(op.size).toBe(5);
+
+      await fillHandler.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("active (uncancelled) placedOrders entry is NEVER swept, even after TTL elapses", async () => {
+    vi.useFakeTimers();
+    try {
+      const { bus, store, ws, fillHandler, placeOrder } = setupEngine();
+      await fillHandler.start();
+      placeOrder("0xlong_resting", "BUY", YES_TOKEN_ID);
+
+      // Advance time well past the TTL without cancelling. Resting
+      // orders frequently sit on the book for hours/days.
+      const POST_CANCEL_TTL_MS = 10 * 60 * 1000;
+      vi.advanceTimersByTime(POST_CANCEL_TTL_MS * 100); // ~16+ hours
+
+      // Fill arrives. Case 1 must still attribute via placedOrders —
+      // the entry was never cancelled so it's immune to the sweep.
+      const opened = vi.fn();
+      bus.on("position:opened", opened);
+      ws.deliver({
+        event_type: "trade", type: "TRADE", id: "t_fill", status: "MINED",
+        market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+        side: "SELL", size: 50, price: 0.40,
+        owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+        taker_order_id: "0xtaker",
+        transaction_hash: "0xtx", timestamp: String(Date.now()),
+        maker_orders: [{ order_id: "0xlong_resting", asset_id: YES_TOKEN_ID, matched_amount: 50, outcome: "YES", owner: OUR_UUID, price: 0.40 }],
+      });
+
+      expect(opened).toHaveBeenCalledOnce();
+      const op = opened.mock.calls[0]![0] as BotEvents["position:opened"][0];
+      expect(op.tokenId).toBe(YES_TOKEN_ID);
+      expect(op.size).toBe(50);
+      expect(op.price).toBeCloseTo(0.40, 6);
+      expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(50);
+
+      await fillHandler.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("processedTradeIds dedup works inside the TTL window, is released past it", async () => {
+    vi.useFakeTimers();
+    try {
+      const { store, ws, fillHandler, placeOrder } = setupEngine();
+      await fillHandler.start();
+      placeOrder("0xresting_buy", "BUY", YES_TOKEN_ID);
+
+      // First delivery — accepted.
+      ws.deliver({
+        event_type: "trade", type: "TRADE", id: "t_dup", status: "MINED",
+        market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+        side: "SELL", size: 10, price: 0.40,
+        owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+        taker_order_id: "0xtaker",
+        transaction_hash: "0xtx", timestamp: String(Date.now()),
+        maker_orders: [{ order_id: "0xresting_buy", asset_id: YES_TOKEN_ID, matched_amount: 10, outcome: "YES", owner: OUR_UUID, price: 0.40 }],
+      });
+      expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(10);
+
+      // Replay the same trade within the TTL — must be deduped.
+      ws.deliver({
+        event_type: "trade", type: "TRADE", id: "t_dup", status: "MINED",
+        market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+        side: "SELL", size: 10, price: 0.40,
+        owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+        taker_order_id: "0xtaker",
+        transaction_hash: "0xtx", timestamp: String(Date.now()),
+        maker_orders: [{ order_id: "0xresting_buy", asset_id: YES_TOKEN_ID, matched_amount: 10, outcome: "YES", owner: OUR_UUID, price: 0.40 }],
+      });
+      // No double-counting.
+      expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(10);
+
+      // Past the TTL, processedTradeIds entry is evicted. Same tradeId
+      // is no longer recognised as a duplicate. (We don't care that the
+      // bot would re-process it — what matters is that the dedup map
+      // doesn't grow unboundedly. Place another order so a re-delivery
+      // would be processable, then verify it actually IS processed.)
+      const POST_CANCEL_TTL_MS = 10 * 60 * 1000;
+      vi.advanceTimersByTime(POST_CANCEL_TTL_MS + 5 * 60 * 1000);
+
+      // Re-deliver the SAME tradeId — past TTL, dedup is gone, so it
+      // re-runs Case 1 and adds another 10 to the position. (This
+      // proves the eviction; in practice tradeIds are globally unique
+      // so a real re-delivery this far apart would be a Polymarket
+      // bug, not a routine WS replay.)
+      ws.deliver({
+        event_type: "trade", type: "TRADE", id: "t_dup", status: "MINED",
+        market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+        side: "SELL", size: 10, price: 0.40,
+        owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+        taker_order_id: "0xtaker",
+        transaction_hash: "0xtx", timestamp: String(Date.now()),
+        maker_orders: [{ order_id: "0xresting_buy", asset_id: YES_TOKEN_ID, matched_amount: 10, outcome: "YES", owner: OUR_UUID, price: 0.40 }],
+      });
+      expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(20);
+
+      await fillHandler.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("idempotent: a second order:cancelled does not extend the eviction window", async () => {
+    vi.useFakeTimers();
+    try {
+      const { bus, store, ws, fillHandler, placeOrder } = setupEngine();
+      await fillHandler.start();
+      placeOrder("0xresting", "SELL", YES_TOKEN_ID);
+
+      // Seed a position.
+      placeOrder("0xseed_buy", "BUY", YES_TOKEN_ID);
+      ws.deliver({
+        event_type: "trade", type: "TRADE", id: "t_seed", status: "MINED",
+        market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+        side: "SELL", size: 100, price: 0.59,
+        owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+        taker_order_id: "0xtaker_seed",
+        transaction_hash: "0xtx_seed", timestamp: String(Date.now()),
+        maker_orders: [{ order_id: "0xseed_buy", asset_id: YES_TOKEN_ID, matched_amount: 100, outcome: "YES", owner: OUR_UUID, price: 0.59 }],
+      });
+
+      // Cancel at t=0.
+      bus.emit("order:cancelled", {
+        orderId: "0xresting" as OrderId,
+        marketId: MARKET_ID as MarketId,
+        reason: "depth_change",
+        timestamp: new Date(),
+      });
+
+      // 5 minutes later, a redundant cancel fires (e.g. shutdown sweep).
+      vi.advanceTimersByTime(5 * 60 * 1000);
+      bus.emit("order:cancelled", {
+        orderId: "0xresting" as OrderId,
+        marketId: MARKET_ID as MarketId,
+        reason: "shutdown",
+        timestamp: new Date(),
+      });
+
+      // Original cancel was at t=0. With idempotent stamping, eviction
+      // happens at t = TTL (10min). With non-idempotent stamping it
+      // would happen at t = 5 + TTL (15min). Advance to t = 11 minutes
+      // (past TTL from FIRST cancel, before TTL from SECOND if it
+      // overwrote). Sweep should have evicted by now.
+      vi.advanceTimersByTime(6 * 60 * 1000); // total t = 11 minutes
+
+      // ourUuid is now cached from the seed fill; a same-orderId fill
+      // arriving past the TTL routes through Case 3 (external taker)
+      // because placedOrders no longer has the entry. We assert the
+      // SELL/dump path is NOT taken — proving the entry is gone.
+      const dumped = vi.fn();
+      bus.on("position:dumped", dumped);
+      ws.deliver({
+        event_type: "trade", type: "TRADE", id: "t_late", status: "MINED",
+        market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+        side: "BUY", size: 5, price: 0.59,
+        owner: OUR_UUID, trade_owner: OUR_UUID,
+        taker_order_id: "0xtaker_late",
+        transaction_hash: "0xtx_late", timestamp: String(Date.now()),
+        maker_orders: [{ order_id: "0xresting", asset_id: YES_TOKEN_ID, matched_amount: 5, outcome: "YES", owner: SOMEONE_ELSE, price: 0.59 }],
+      });
+      expect(dumped).not.toHaveBeenCalled();
+      // (If the second cancel had reset the timer, placedOrders would
+      // still have "0xresting" and the dump path WOULD have fired.)
+      expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBe(105); // 100 seed + 5 BUY YES via Case 3
+
+      await fillHandler.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stop() clears the sweep timer (no leaked interval after shutdown)", async () => {
+    vi.useFakeTimers();
+    try {
+      const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+      const clearIntervalSpy = vi.spyOn(globalThis, "clearInterval");
+
+      const { fillHandler } = setupEngine();
+      await fillHandler.start();
+      // start() schedules exactly one interval for the sweep.
+      const sweepCalls = setIntervalSpy.mock.calls.filter((c) => c[1] === 60 * 1000);
+      expect(sweepCalls.length).toBe(1);
+
+      await fillHandler.stop();
+      // stop() clears it, so we don't leak timers across shutdowns.
+      expect(clearIntervalSpy).toHaveBeenCalled();
+
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("regression: Sandro Kopp scenario still works post-TTL refactor (cancel-WINS-race)", async () => {
+    // Pin the original race-fix property: a fill MINED moments after
+    // order:cancelled must still attribute via Case 1. This test does
+    // NOT advance fake time — it's the canonical race window where the
+    // cancel-time stamp has just been set and the entry is still in
+    // placedOrders.
+    const { bus, store, ws, fillHandler, placeOrder } = setupEngine();
+    await fillHandler.start();
+    placeOrder("0xpassive_sell", "SELL", YES_TOKEN_ID);
+
+    // Seed a position.
+    placeOrder("0xseed", "BUY", YES_TOKEN_ID);
+    ws.deliver({
+      event_type: "trade", type: "TRADE", id: "t_seed", status: "MINED",
+      market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+      side: "SELL", size: 50, price: 0.59,
+      owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+      taker_order_id: "0xt_seed",
+      transaction_hash: "0xtx_seed", timestamp: String(Date.now()),
+      maker_orders: [{ order_id: "0xseed", asset_id: YES_TOKEN_ID, matched_amount: 50, outcome: "YES", owner: OUR_UUID, price: 0.59 }],
+    });
+
+    // Cancel arrives BEFORE the trailing fill (the actual race).
+    bus.emit("order:cancelled", {
+      orderId: "0xpassive_sell" as OrderId,
+      marketId: MARKET_ID as MarketId,
+      reason: "unwind_repost",
+      timestamp: new Date(),
+    });
+
+    const dumped = vi.fn();
+    bus.on("position:dumped", dumped);
+
+    // The trailing fill — Case 1 must still resolve.
+    ws.deliver({
+      event_type: "trade", type: "TRADE", id: "t_race", status: "MINED",
+      market: MARKET_ID, asset_id: YES_TOKEN_ID, outcome: "YES",
+      side: "BUY", size: 7, price: 0.59,
+      owner: SOMEONE_ELSE, trade_owner: SOMEONE_ELSE,
+      taker_order_id: "0xtaker_late",
+      transaction_hash: "0xtx_race", timestamp: String(Date.now()),
+      maker_orders: [{ order_id: "0xpassive_sell", asset_id: YES_TOKEN_ID, matched_amount: 7, outcome: "YES", owner: OUR_UUID, price: 0.59 }],
+    });
+
+    expect(dumped).toHaveBeenCalledOnce();
+    expect(store.getState().openPositions[YES_TOKEN_ID]?.size).toBeCloseTo(43, 6);
+
+    await fillHandler.stop();
+  });
+});

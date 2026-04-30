@@ -1,5 +1,5 @@
 import type EventEmitter from "eventemitter3";
-import type { BotEvents, OrderPlacedEvent } from "../domain/events";
+import type { BotEvents, OrderPlacedEvent, OrderCancelledEvent } from "../domain/events";
 import type { StateStore } from "../core/state";
 import type { WsClobUserAdapter, WsClobUserAuth, UserMessage } from "../adapters/ws-clob";
 import type { HttpClobAdapter } from "../adapters/http-clob";
@@ -11,6 +11,18 @@ import type { OrderId } from "../domain/order";
 import { parseWsTimestamp } from "../pure/time";
 
 type TradeMessage = Extract<UserMessage, { event_type: "trade" }>;
+
+/**
+ * Time after `order:cancelled` past which a placedOrders entry is safe
+ * to evict. The actual race window between the matcher pairing a fill
+ * and our cancel reaching the matcher is on the order of seconds — 10
+ * minutes is wildly conservative but cheap, and avoids relying on
+ * exchange-internal timing assumptions for a memory bound. Same TTL
+ * applies to `processedTradeIds`: WS reconnect replay windows are
+ * minutes, not hours.
+ */
+export const POST_CANCEL_TTL_MS = 10 * 60 * 1_000;
+export const TTL_SWEEP_INTERVAL_MS = 60 * 1_000;
 
 /**
  * Fill Handler Engine — wallet-level, MINED-only, four-case routing.
@@ -96,21 +108,41 @@ export function createFillHandlerEngine({
   log,
 }: FillHandlerEngineDeps): Engine {
   /**
-   * orderId → {side, tokenId, marketId} for every order this bot has
-   * placed. Populated on `order:placed` and via `getOpenOrders()` at
-   * boot. Used to attach our recorded side+token+market to a maker
-   * fill (the WS event doesn't carry a `side` on each `maker_orders[i]`
-   * entry, and on negRisk `msg.market`/`msg.asset_id` are the taker's,
-   * not ours) and to recognise our taker orders.
+   * orderId → {side, tokenId, marketId, cancelledAt?} for every order
+   * this bot has placed. Populated on `order:placed` and via
+   * `getOpenOrders()` at boot. Used to attach our recorded
+   * side+token+market to a maker fill (the WS event doesn't carry a
+   * `side` on each `maker_orders[i]` entry, and on negRisk
+   * `msg.market`/`msg.asset_id` are the taker's, not ours) and to
+   * recognise our taker orders.
    *
-   * Never pruned on cancel — fills can race in after the cancel WS event.
-   * Cleared on `stop()`.
+   * Cancellation handling: on `order:cancelled` we DO NOT delete the
+   * entry — fills can race in after the cancel WS event (Sandro Kopp
+   * 2026-04-30 incident). Instead we stamp `cancelledAt` and let the
+   * periodic sweep evict entries older than `POST_CANCEL_TTL_MS`.
+   * Active (uncancelled) entries have `cancelledAt === undefined` and
+   * are never swept — the only way they leave the map is `stop()` or
+   * a successful re-cancel after their fill arrives.
    */
-  type PlacedOrder = { side: Side; tokenId: TokenId; marketId: MarketId };
+  type PlacedOrder = {
+    side: Side;
+    tokenId: TokenId;
+    marketId: MarketId;
+    cancelledAt?: number;
+  };
   const placedOrders = new Map<string, PlacedOrder>();
 
-  /** Trade IDs already processed — protects against duplicate WS deliveries. */
-  const processedTradeIds = new Set<string>();
+  /**
+   * tradeId → processedAt timestamp (ms). Protects against duplicate
+   * WS deliveries (e.g. reconnect replay). Periodic sweep drops
+   * entries older than `POST_CANCEL_TTL_MS` — WS replay windows are
+   * minutes, so a 10-minute TTL is comfortably safe while still
+   * bounding the map.
+   */
+  const processedTradeIds = new Map<string, number>();
+
+  /** Sweep handle so `stop()` can cancel it cleanly under fake timers. */
+  let sweepTimer: ReturnType<typeof setInterval> | undefined;
 
   /**
    * Our wallet's UUID, bootstrapped from the first event we successfully
@@ -125,6 +157,60 @@ export function createFillHandlerEngine({
       tokenId: event.tokenId,
       marketId: event.marketId,
     });
+  }
+
+  /**
+   * Stamp the entry with `cancelledAt` so the periodic sweep can
+   * evict it after `POST_CANCEL_TTL_MS`. We do NOT delete here: the
+   * Sandro Kopp 2026-04-30 incident proved fills can MINE after our
+   * cancel reaches the WS bus, and Case 1 attribution depends on the
+   * entry surviving that race.
+   *
+   * Idempotent: if `order:cancelled` fires twice (e.g. reconcile +
+   * shutdown), we keep the first stamp so a second cancel doesn't
+   * extend the eviction window. Unknown orderIds are ignored.
+   */
+  function onOrderCancelled(event: OrderCancelledEvent): void {
+    const placed = placedOrders.get(event.orderId);
+    if (placed === undefined) return;
+    if (placed.cancelledAt !== undefined) return;
+    placed.cancelledAt = Date.now();
+  }
+
+  /**
+   * Evict cancelled-and-aged entries from `placedOrders` and aged
+   * entries from `processedTradeIds`. Bounded by TTL — active orders
+   * are immune (no `cancelledAt` stamp). Runs on a timer so the cost
+   * is amortised across the bot's lifetime instead of paid on every
+   * cancel/trade event.
+   */
+  function sweepExpired(): void {
+    const cutoff = Date.now() - POST_CANCEL_TTL_MS;
+    let evictedOrders = 0;
+    for (const [orderId, placed] of placedOrders) {
+      if (placed.cancelledAt !== undefined && placed.cancelledAt <= cutoff) {
+        placedOrders.delete(orderId);
+        evictedOrders += 1;
+      }
+    }
+    let evictedTrades = 0;
+    for (const [tradeId, processedAt] of processedTradeIds) {
+      if (processedAt <= cutoff) {
+        processedTradeIds.delete(tradeId);
+        evictedTrades += 1;
+      }
+    }
+    if (evictedOrders > 0 || evictedTrades > 0) {
+      log.debug(
+        {
+          evictedOrders,
+          evictedTrades,
+          placedOrdersSize: placedOrders.size,
+          processedTradeIdsSize: processedTradeIds.size,
+        },
+        "Fill handler: TTL sweep evicted aged entries",
+      );
+    }
   }
 
   /**
@@ -201,7 +287,7 @@ export function createFillHandlerEngine({
       log.debug({ tradeId: msg.id }, "Fill handler: duplicate MINED — skipping");
       return;
     }
-    processedTradeIds.add(msg.id);
+    processedTradeIds.set(msg.id, Date.now());
 
     // Forward the raw payload AFTER MINED+dedup so the operator sees one
     // telegram per trade (not three across MATCHED → MINED → CONFIRMED,
@@ -437,6 +523,12 @@ export function createFillHandlerEngine({
   return {
     async start(): Promise<void> {
       bus.on("order:placed", onOrderPlaced);
+      bus.on("order:cancelled", onOrderCancelled);
+      sweepTimer = setInterval(sweepExpired, TTL_SWEEP_INTERVAL_MS);
+      // Don't keep the event loop alive just for this sweep — Node
+      // would refuse to exit otherwise. Tests using fake timers are
+      // unaffected (vitest's fake setInterval has no .unref).
+      sweepTimer.unref?.();
 
       // Restart rehydration: any orders the bot placed before a previous
       // shutdown that are still live on the exchange are unknown to our
@@ -478,6 +570,11 @@ export function createFillHandlerEngine({
 
     async stop(): Promise<void> {
       bus.removeListener("order:placed", onOrderPlaced);
+      bus.removeListener("order:cancelled", onOrderCancelled);
+      if (sweepTimer !== undefined) {
+        clearInterval(sweepTimer);
+        sweepTimer = undefined;
+      }
       await wsAdapter.disconnect();
       placedOrders.clear();
       processedTradeIds.clear();
