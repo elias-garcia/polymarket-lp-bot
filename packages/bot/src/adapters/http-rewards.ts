@@ -446,6 +446,16 @@ export type SkippedMarket = {
    * non-shield skip reasons.
    */
   shieldFailedSide?: "bid" | "ask" | "both";
+  /**
+   * For `thin_dump_book` skips: which leg's dump book is too thin to safely
+   * exit a fill. Same union as `shieldFailedSide` so the dashboard can use
+   * one consistent badge style for per-leg failure surfacing — "bid" = YES
+   * leg (after a YES BUY fill we dump YES tokens into YES bids); "ask" =
+   * NO leg (after a NO BUY fill we dump NO tokens into mirrored YES asks);
+   * "both" = neither leg has a usable next-level bid within
+   * stopLossThreshold. Undefined for non-dump-book skip reasons.
+   */
+  dumpBookFailedSide?: "bid" | "ask" | "both";
   reason:
     | "capital_too_low"
     | "starts_too_soon"
@@ -1522,20 +1532,42 @@ export function createHttpRewardsAdapter({
         return false;
       };
 
+      // Run BOTH side checks (no short-circuit) so we know whether the
+      // failure is one-sided or both-sided. Mirrors the two-sided shield
+      // check above which surfaces `shieldFailedSide` to the dashboard.
+      //
       // YES-side dump check: bot's YES BUY is stripped from YES bids.
       // Capital for the size estimate = yesCapital (half by default).
-      if (!dumpCheckOneSide("yes", bookData.yesBook.bids, activeBuyOrders.get(yesTokenId), yesCapital)) {
-        return { ok: false, skip: { ...clobBaseSkip, reason: "thin_dump_book" } };
-      }
+      const yesDumpOk = dumpCheckOneSide(
+        "yes",
+        bookData.yesBook.bids,
+        activeBuyOrders.get(yesTokenId),
+        yesCapital,
+      );
 
       // NO-side dump check: bot's NO BUY is stripped from NO bids (=
       // mirrored YES asks). Reuses the `noMirrored` array hoisted above
       // — same merged-book mirror, same tick size — so the scan does at
       // most one mirrorBook() call per market. Capital for the size
       // estimate = noCapital.
-      if (noMirrored !== undefined &&
-          !dumpCheckOneSide("no", noMirrored.bids, activeBuyOrders.get(noTokenId), noCapital)) {
-        return { ok: false, skip: { ...clobBaseSkip, reason: "thin_dump_book" } };
+      const noDumpOk = noMirrored === undefined
+        ? true
+        : dumpCheckOneSide(
+            "no",
+            noMirrored.bids,
+            activeBuyOrders.get(noTokenId),
+            noCapital,
+          );
+
+      if (!yesDumpOk || !noDumpOk) {
+        // Match the shieldFailedSide naming so the dashboard can route
+        // both per-leg-failure types through one badge style.
+        const dumpBookFailedSide: "bid" | "ask" | "both" =
+          !yesDumpOk && !noDumpOk ? "both" : !yesDumpOk ? "bid" : "ask";
+        return {
+          ok: false,
+          skip: { ...clobBaseSkip, reason: "thin_dump_book", dumpBookFailedSide },
+        };
       }
     }
 

@@ -551,6 +551,14 @@ export const scannerCandidates = pgTable(
      * cause without re-deriving from raw depth/shield columns.
      */
     shieldFailedSide: text("shield_failed_side"),
+    /**
+     * For `thin_dump_book` skips: which leg's dump book is too thin to
+     * safely exit a fill within `stopLossThreshold`. Same union as
+     * `shieldFailedSide` ("bid" = YES leg, "ask" = NO leg, "both") so the
+     * dashboard can route both per-leg failure types through one badge
+     * style. NULL for non-dump-book outcomes.
+     */
+    dumpBookFailedSide: text("dump_book_failed_side"),
   },
   (table) => [
     index("idx_scanner_candidates_scanned_at").on(table.scannedAt),

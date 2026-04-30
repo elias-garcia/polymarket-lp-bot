@@ -46,6 +46,7 @@ type Candidate = {
   shieldUsdc: number | null;
   shieldUsdcNo: number | null;
   shieldFailedSide: "bid" | "ask" | "both" | null;
+  dumpBookFailedSide: "bid" | "ask" | "both" | null;
 };
 
 type ScanData = {
@@ -640,15 +641,19 @@ export function MarketsView() {
                             (c.outcome === "skipped_starts_too_soon" && c.eventStartTime
                               ? fmtCountdown(c.eventStartTime)
                               : null);
-                          // Refine the shield_unsatisfiable badge label so the
-                          // failing leg is visible at a glance — the tooltip
-                          // still carries the full message. "Shield (BID)" =
-                          // YES BUY can't be shielded; "Shield (ASK)" = NO BUY;
-                          // "Shield (BOTH)" = both legs.
-                          const badgeLabel =
-                            c.outcome === "skipped_shield_unsatisfiable" && c.shieldFailedSide
-                              ? `Shield (${c.shieldFailedSide.toUpperCase()})`
-                              : style.label;
+                          // Refine per-leg-failure badge labels so the failing
+                          // leg is visible at a glance — the tooltip still
+                          // carries the full message. The same convention is
+                          // used for both shield and thin-dump skips:
+                          //   "(BID)"  = YES BUY / YES leg failed
+                          //   "(ASK)"  = NO BUY / NO leg failed
+                          //   "(BOTH)" = both legs failed
+                          let badgeLabel = style.label;
+                          if (c.outcome === "skipped_shield_unsatisfiable" && c.shieldFailedSide) {
+                            badgeLabel = `Shield (${c.shieldFailedSide.toUpperCase()})`;
+                          } else if (c.outcome === "skipped_thin_dump_book" && c.dumpBookFailedSide) {
+                            badgeLabel = `Thin Dump (${c.dumpBookFailedSide.toUpperCase()})`;
+                          }
                           return tooltipDetail !== null ? (
                             <DetailTooltip detail={tooltipDetail}>
                               <Badge

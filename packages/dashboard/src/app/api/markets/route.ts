@@ -54,6 +54,7 @@ export async function GET(): Promise<Response> {
       shield_usdc: string | null;
       shield_usdc_no: string | null;
       shield_failed_side: string | null;
+      dump_book_failed_side: string | null;
     }>(sql`
       SELECT
         sc.scanned_at,
@@ -91,7 +92,8 @@ export async function GET(): Promise<Response> {
         sc.composite_score,
         sc.shield_usdc,
         sc.shield_usdc_no,
-        sc.shield_failed_side
+        sc.shield_failed_side,
+        sc.dump_book_failed_side
       FROM scanner_candidates sc
       LEFT JOIN market_configs mc ON mc.market_id = sc.market_id
       WHERE sc.scanned_at = (SELECT MAX(scanned_at) FROM scanner_candidates)
@@ -106,11 +108,12 @@ export async function GET(): Promise<Response> {
 
     const toNum = (v: string | null): number | null => (v === null ? null : Number(v));
 
-    // Validate shield_failed_side against the known union to avoid leaking
-    // unexpected text values into the UI. The bot writes one of these four
-    // possibilities, but a manual DB edit (or a future writer that doesn't
-    // share the constraint) shouldn't break the dashboard. Anything else
-    // collapses to null — same as a row that pre-dates the column.
+    // Validate shield_failed_side / dump_book_failed_side against the known
+    // union to avoid leaking unexpected text values into the UI. The bot
+    // writes one of these four possibilities, but a manual DB edit (or a
+    // future writer that doesn't share the constraint) shouldn't break the
+    // dashboard. Anything else collapses to null — same as a row that
+    // pre-dates the column.
     const toFailedSide = (v: string | null): "bid" | "ask" | "both" | null => {
       if (v === "bid" || v === "ask" || v === "both") return v;
       return null;
@@ -146,6 +149,7 @@ export async function GET(): Promise<Response> {
       shieldUsdc: toNum(r.shield_usdc),
       shieldUsdcNo: toNum(r.shield_usdc_no),
       shieldFailedSide: toFailedSide(r.shield_failed_side),
+      dumpBookFailedSide: toFailedSide(r.dump_book_failed_side),
     }));
 
     return NextResponse.json({ scannedAt, candidates });

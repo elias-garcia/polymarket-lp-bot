@@ -150,6 +150,7 @@ export function createRewardScannerEngine({
       shieldUsdc: number | null;
       shieldUsdcNo: number | null;
       shieldFailedSide: "bid" | "ask" | "both" | null;
+      dumpBookFailedSide: "bid" | "ask" | "both" | null;
     };
 
     const rows: Row[] = [];
@@ -200,6 +201,7 @@ export function createRewardScannerEngine({
         shieldUsdc: cfg.shieldUsdc,
         shieldUsdcNo: cfg.shieldUsdcNo,
         shieldFailedSide: null, // active configs passed shield by definition
+        dumpBookFailedSide: null, // and they passed the dump-book check too
       });
     }
 
@@ -241,6 +243,7 @@ export function createRewardScannerEngine({
           shieldUsdc: cfg.shieldUsdc,
           shieldUsdcNo: cfg.shieldUsdcNo,
           shieldFailedSide: null,
+          dumpBookFailedSide: null,
         });
       }
     }
@@ -267,7 +270,19 @@ export function createRewardScannerEngine({
       } else if (sk.reason === "clob_failed" && sk.clobError !== undefined) {
         outcomeDetail = sk.clobError;
       } else if (sk.reason === "thin_dump_book") {
-        outcomeDetail = "bid book too thin to dump safely after a fill";
+        // Surface which leg's dump book is the bottleneck so the operator
+        // can see "YES BUY can't be safely unwound" vs "NO BUY can't" vs
+        // "both" without consulting bot logs. Mirrors the per-leg detail
+        // we already emit for shield_unsatisfiable.
+        if (sk.dumpBookFailedSide === "bid") {
+          outcomeDetail = "YES leg — bid book too thin to dump safely after a fill";
+        } else if (sk.dumpBookFailedSide === "ask") {
+          outcomeDetail = "NO leg — bid book too thin to dump safely after a fill";
+        } else if (sk.dumpBookFailedSide === "both") {
+          outcomeDetail = "both legs — bid book too thin to dump safely after a fill";
+        } else {
+          outcomeDetail = "bid book too thin to dump safely after a fill";
+        }
       } else if (sk.reason === "incomplete_volume_data") {
         outcomeDetail = "12h trade history truncated — cannot size shield safely";
       }
@@ -303,6 +318,7 @@ export function createRewardScannerEngine({
         shieldUsdc: sk.shieldUsdc ?? null,
         shieldUsdcNo: sk.shieldUsdcNo ?? null,
         shieldFailedSide: sk.shieldFailedSide ?? null,
+        dumpBookFailedSide: sk.dumpBookFailedSide ?? null,
       });
     }
 

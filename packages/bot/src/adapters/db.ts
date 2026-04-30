@@ -303,6 +303,7 @@ export type DbAdapter = {
       shieldUsdc?: number | null;
       shieldUsdcNo?: number | null;
       shieldFailedSide?: "bid" | "ask" | "both" | null;
+      dumpBookFailedSide?: "bid" | "ask" | "both" | null;
     }>,
     scannedAt: Date,
   ): Promise<void>;
@@ -796,6 +797,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         shieldUsdc?: number | null;
         shieldUsdcNo?: number | null;
         shieldFailedSide?: "bid" | "ask" | "both" | null;
+        dumpBookFailedSide?: "bid" | "ask" | "both" | null;
       }>,
       scannedAt: Date,
     ): Promise<void> {
@@ -836,6 +838,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           shieldUsdc: toNumeric(c.shieldUsdc),
           shieldUsdcNo: toNumeric(c.shieldUsdcNo),
           shieldFailedSide: c.shieldFailedSide ?? null,
+          dumpBookFailedSide: c.dumpBookFailedSide ?? null,
         })),
       );
     },

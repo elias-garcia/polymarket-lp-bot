@@ -1,0 +1,1 @@
+ALTER TABLE "scanner_candidates" ADD COLUMN "dump_book_failed_side" text;
