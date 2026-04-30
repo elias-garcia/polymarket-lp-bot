@@ -168,7 +168,7 @@ function _fmtEstEarnings(ratePerDay: number, marketShareFactor: number): string 
  */
 function LegTag({ leg }: { leg: "Y" | "N" }): React.ReactElement {
   return (
-    <span className="text-muted-foreground/50 text-[10px] mr-0.5">{leg}</span>
+    <span className="text-muted-foreground/50 mr-0.5">{leg}</span>
   );
 }
 
