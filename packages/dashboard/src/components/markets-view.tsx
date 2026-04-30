@@ -670,7 +670,7 @@ export function MarketsView() {
                           // model: the bot places BUY YES (bid leg) and
                           // BUY NO (ask leg via complement).
                           const legLabel = (s: "bid" | "ask" | "both"): string =>
-                            s === "bid" ? "YES" : s === "ask" ? "NO" : "both";
+                            s === "bid" ? "yes" : s === "ask" ? "no" : "both";
                           let badgeLabel = style.label;
                           if (c.outcome === "skipped_shield_unsatisfiable" && c.shieldFailedSide) {
                             badgeLabel = `Shield (${legLabel(c.shieldFailedSide)})`;
