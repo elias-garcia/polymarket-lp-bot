@@ -51,6 +51,14 @@ type MarketConfig = {
   eventStartTime: string | null;
   /** Polymarket event slug — used to build https://polymarket.com/event/{slug}. */
   eventSlug: string | null;
+  /**
+   * Human-readable outcome names. 'Yes'/'No' for binary markets, player
+   * or team names for negRisk match markets ('Antoine Ghibaudo' /
+   * 'Andrej Nedic'). Persisted by the bot at scanner time. Null on
+   * legacy rows that pre-date the column — the UI degrades to YES/NO.
+   */
+  outcomeYes: string | null;
+  outcomeNo: string | null;
   negRisk: boolean;
   minOrderSize: number;
   yesTokenId: string;
@@ -336,6 +344,8 @@ function DepthLadder({
   rewardsMaxSpread,
   queueAheadUsdc,
   noQueueAheadUsdc,
+  outcomeYes = null,
+  outcomeNo = null,
 }: {
   liveBook: LiveBook;
   openOrders: OpenOrder[];
@@ -344,6 +354,16 @@ function DepthLadder({
   midpoint: number | null;
   rewardsMaxSpread: number;
   queueAheadUsdc: number;
+  /**
+   * Human-readable outcome names — appended to the 'our bid' / 'our ask'
+   * legend entries when present and non-binary so the operator can see
+   * which player/team each leg represents (e.g. 'our bid · Ghibaudo').
+   * Suppressed for binary YES/NO markets where the labels would be
+   * redundant. Optional + null-default so the unwind card path doesn't
+   * have to plumb them through.
+   */
+  outcomeYes?: string | null;
+  outcomeNo?: string | null;
   /** USDC queued ahead of our BUY NO at its shielded placement tick, in NO USDC. */
   noQueueAheadUsdc: number;
 }): React.JSX.Element {
@@ -741,15 +761,29 @@ function DepthLadder({
         })}
       </div>
 
-      {/* Legend */}
+      {/*
+        Legend. The 'bid' and 'ask' entries get an outcome-name suffix
+        when the market has non-binary outcomes (negRisk match markets
+        with player/team names) — useful in match markets where a
+        glance at 'our bid · Ghibaudo' / 'our ask · Nedic' answers
+        'which side am I quoting on which player?' instantly. Hidden
+        on mobile to save horizontal space and for binary markets where
+        the suffix would just duplicate 'Yes'/'No'.
+      */}
       <div className="flex items-center gap-2 pl-7 pr-4 py-1 bg-secondary/30 text-xs text-muted-foreground border-t border-border">
         <span className="flex items-center gap-1 shrink-0">
           <span className="w-[7px] h-[7px] rounded-full bg-emerald-400 inline-block" />
           <span className="hidden sm:inline">our </span>bid
+          {outcomeYes !== null && outcomeYes.toLowerCase() !== "yes" && (
+            <span className="hidden sm:inline opacity-75">· {outcomeYes}</span>
+          )}
         </span>
         <span className="flex items-center gap-1 shrink-0">
           <span className="w-[7px] h-[7px] rounded-full bg-rose-400 inline-block" />
           <span className="hidden sm:inline">our </span>ask
+          {outcomeNo !== null && outcomeNo.toLowerCase() !== "no" && (
+            <span className="hidden sm:inline opacity-75">· {outcomeNo}</span>
+          )}
         </span>
         <span className="flex items-center gap-1 shrink-0">
           <span className="text-amber-500">●</span>
@@ -1526,6 +1560,8 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
               rewardsMaxSpread={config.rewardsMaxSpread}
               queueAheadUsdc={queueAheadUsdc}
               noQueueAheadUsdc={noQueueAheadUsdc}
+              outcomeYes={config.outcomeYes}
+              outcomeNo={config.outcomeNo}
             />
 
             {/*

@@ -66,6 +66,8 @@ function makeMarketConfig(allocatedCapital: number) {
     maxPosition: 100_000,
     eventStartTime: null,
     eventSlug: null,
+    outcomeYes: null,
+    outcomeNo: null,
     volume24h: 10_000,
     bidVol12h: 0,
     askVol12h: 0,

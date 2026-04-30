@@ -193,6 +193,20 @@ export const marketConfigs = pgTable("market_configs", {
    * pre-existing rows migrated into this column with NULL.
    */
   eventSlug: text("event_slug"),
+  /**
+   * Human-readable outcome names for the YES and NO legs. For binary
+   * markets these are literally 'Yes' / 'No'; for negRisk match markets
+   * they're the player/team names ('Antoine Ghibaudo' / 'Andrej Nedic').
+   * Stored so the cockpit can show outcome-named labels next to the
+   * generic YES/NO without doing title parsing or a sibling-market
+   * lookup at render time. NULL for legacy rows.
+   *   - outcomeYes: groupItemTitle (negRisk) or 'Yes' (binary).
+   *   - outcomeNo:  the OTHER name parsed from the 'X vs Y' title
+   *     pattern (negRisk match) or 'No' (binary). Falls back to NULL
+   *     when no parse is possible — the UI then drops to YES/NO.
+   */
+  outcomeYes: text("outcome_yes"),
+  outcomeNo: text("outcome_no"),
   negRisk: boolean("neg_risk").notNull().default(false),
   negRiskMarketId: text("neg_risk_market_id"),
   /**

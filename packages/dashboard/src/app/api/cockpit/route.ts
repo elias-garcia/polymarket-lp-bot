@@ -1050,6 +1050,15 @@ export async function GET(): Promise<Response> {
           rewardsMaxSpread: Number(c.rewardsMaxSpread),
           eventStartTime: c.eventStartTime,
           eventSlug: c.eventSlug,
+          /**
+           * Human-readable outcome names — for binary markets these are
+           * 'Yes'/'No'; for negRisk match markets they're the player or
+           * team names ('Antoine Ghibaudo' / 'Andrej Nedic'). Persisted
+           * by the bot at scanner time from the gamma feed; null on
+           * legacy rows that pre-date the column.
+           */
+          outcomeYes: c.outcomeYes,
+          outcomeNo: c.outcomeNo,
           negRisk: c.negRisk,
           minOrderSize: Number(c.minOrderSize),
           yesTokenId: c.yesTokenId,

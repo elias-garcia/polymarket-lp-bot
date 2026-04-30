@@ -51,6 +51,8 @@ function makeMarketConfig() {
     maxPosition: 10000,
     eventStartTime: null,
     eventSlug: null,
+    outcomeYes: null,
+    outcomeNo: null,
     volume24h: 1000,
     bidVol12h: 0,
     askVol12h: 0,

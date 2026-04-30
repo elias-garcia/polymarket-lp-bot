@@ -47,6 +47,8 @@ const MARKET_CONFIG = {
   maxPosition: 10_000,
   eventStartTime: null,
   eventSlug: null,
+  outcomeYes: null,
+  outcomeNo: null,
   volume24h: 10_000,
   bidVol12h: 5_000,
   askVol12h: 5_000,

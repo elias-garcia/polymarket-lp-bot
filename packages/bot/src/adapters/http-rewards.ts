@@ -1599,6 +1599,18 @@ export function createHttpRewardsAdapter({
       // over market_slug (only useful when an event has multiple markets).
       // For LP reward markets they're usually 1:1 anyway.
       eventSlug: market.eventSlug ?? market.marketSlug ?? null,
+      // Outcome names for cockpit display: 'Yes'/'No' for binary markets,
+      // player/team names for negRisk match markets. Resolved at gamma
+      // enrichment time (see deriveOutcomeNames). Null when the gamma
+      // adapter didn't supply them (e.g. CLOB-fallback path) — the UI
+      // degrades to YES/NO labels. Read via a Gamma-shaped narrow-cast
+      // because `clobMarket` is typed as `ClobMarket` (which lacks the
+      // fields) but is structurally `GammaClobLikeMarket` at runtime
+      // when it came from gamma — see enrichOne() for the cast site.
+      outcomeYes:
+        (clobMarket as unknown as Partial<GammaClobLikeMarket>).outcomeYes ?? null,
+      outcomeNo:
+        (clobMarket as unknown as Partial<GammaClobLikeMarket>).outcomeNo ?? null,
       // Maker fee rate in bps — must match the signed order or exchange rejects it.
       // LP reward markets are almost always 0; carry the real value from the CLOB.
       makerFeeRate: clobMarket.makerFeeRate,

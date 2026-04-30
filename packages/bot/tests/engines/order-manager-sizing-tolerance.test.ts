@@ -70,6 +70,8 @@ function makeMarketConfig(allocatedCapital: number) {
     maxPosition: 100_000,
     eventStartTime: null,
     eventSlug: null,
+    outcomeYes: null,
+    outcomeNo: null,
     volume24h: 10_000,
     bidVol12h: 0,      // shield = depthShieldMinUsdc (100) only
     askVol12h: 0,      // ask shield = depthShieldMinUsdc (100) only

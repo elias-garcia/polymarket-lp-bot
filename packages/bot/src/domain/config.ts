@@ -266,6 +266,18 @@ type LpMarketConfigBase = {
    */
   eventSlug: string | null;
   /**
+   * Human-readable outcome names for the YES and NO legs:
+   *   - Binary YES/NO market: 'Yes' / 'No'.
+   *   - negRisk match market: the player/team names (e.g. 'Antoine
+   *     Ghibaudo' / 'Andrej Nedic'), so the cockpit can show
+   *     'BUY (Ghibaudo)' alongside the generic YES label without
+   *     looking up the sibling market at render time.
+   * Null on legacy rows that pre-date this column — the UI degrades
+   * to YES/NO when missing.
+   */
+  outcomeYes: string | null;
+  outcomeNo: string | null;
+  /**
    * Maker fee rate in basis points for this market (from CLOB API `maker_base_fee`).
    * Must match the value embedded in the EIP-712 signed order struct, or the
    * exchange rejects the order with "invalid fee rate".

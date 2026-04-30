@@ -64,6 +64,8 @@ function rowToPersistedMarketConfig(row: MarketConfigRow): PersistedMarketConfig
     maxPosition: row.maxPosition,
     eventStartTime: row.eventStartTime ?? null,
     eventSlug: row.eventSlug ?? null,
+    outcomeYes: row.outcomeYes ?? null,
+    outcomeNo: row.outcomeNo ?? null,
     makerFeeRate: row.makerFeeRate ?? 0,
     volume24h: 0, // two-sided, diagnostic only — not persisted
     bidVol12h: Number(row.bidVol12h ?? 0),
@@ -417,6 +419,8 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         maxPosition: config.maxPosition,
         eventStartTime: config.eventStartTime ?? null,
         eventSlug: config.eventSlug ?? null,
+        outcomeYes: config.outcomeYes ?? null,
+        outcomeNo: config.outcomeNo ?? null,
         makerFeeRate: config.makerFeeRate,
         bidVol12h: String(config.bidVol12h),
         askVol12h: String(config.askVol12h),

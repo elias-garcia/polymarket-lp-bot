@@ -531,6 +531,8 @@ async function main(): Promise<void> {
             maxPosition: 100_000, // permissive; the position is already filled
             eventStartTime: g.gameStartTime,
             eventSlug: g.eventSlug || null,
+            outcomeYes: g.outcomeYes || null,
+            outcomeNo: g.outcomeNo || null,
             makerFeeRate: g.makerFeeRate,
             volume24h: 0,
             bidVol12h: 0,

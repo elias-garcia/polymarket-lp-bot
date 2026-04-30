@@ -86,6 +86,64 @@ function deriveTitle(raw: GammaRaw): string {
   return base;
 }
 
+/**
+ * Human-readable outcome names for the YES and NO legs.
+ *
+ *   • Binary YES/NO market (e.g. "Will rates be cut in March?"):
+ *       outcomeYes = "Yes", outcomeNo = "No". The bot's enrich path only
+ *       admits markets with these outcomes, so this is the common case.
+ *
+ *   • negRisk match market (Polymarket's "X vs Y" group, e.g. "Mauthausen:
+ *     Sandro Kopp vs David Jorda Sanchis — Sandro Kopp"):
+ *       outcomeYes = the YES side's player/team (`groupItemTitle`).
+ *       outcomeNo  = parsed from the "X vs Y" pattern in the question/title:
+ *         the OTHER name in the pair. Falls back to "No" if the pattern
+ *         doesn't match — the cockpit then degrades to YES/NO labels.
+ *
+ * Cheap to compute and stable: result depends only on the raw fields, so
+ * downstream callers can rely on a (yesTokenId, noTokenId) being paired
+ * with a (yesName, noName) without any extra Gamma lookup.
+ */
+function deriveOutcomeNames(raw: GammaRaw): { yes: string; no: string } {
+  // Binary path: the gamma `outcomes` array is ["Yes", "No"] (or some
+  // case-variant). Use whichever string matches; defaults pin both to
+  // "Yes"/"No" for any market that slipped through resolveTokenIds.
+  const yesIdx = raw.outcomes.findIndex((o) => o.toLowerCase() === "yes");
+  const noIdx = raw.outcomes.findIndex((o) => o.toLowerCase() === "no");
+  const binYes = yesIdx !== -1 ? raw.outcomes[yesIdx]! : "Yes";
+  const binNo = noIdx !== -1 ? raw.outcomes[noIdx]! : "No";
+
+  // negRisk match: groupItemTitle is the YES-side player/team. We
+  // surface that and try to extract the opponent from the question
+  // (which on Polymarket negRisk match markets typically reads
+  // "X vs Y" or "X: A vs B"). The two sides of "vs" are the two
+  // outcomes; whichever DOESN'T match groupItemTitle is the NO name.
+  if (raw.negRisk && raw.groupItemTitle !== undefined && raw.groupItemTitle !== null && raw.groupItemTitle !== "") {
+    const yes = raw.groupItemTitle.trim();
+    const question = raw.question ?? "";
+    // Match " A vs B" — the trailing pair after any prefix. Tolerates
+    // " vs " in any case ("VS", " Vs ", etc.) and trims punctuation.
+    const m = question.match(/(?:^|:\s*)(.+?)\s+vs\s+(.+?)(?:\?|$)/i);
+    if (m !== null) {
+      const a = m[1]!.trim();
+      const b = m[2]!.trim();
+      // Prefer the side that doesn't match groupItemTitle. Compare
+      // case-insensitively to absorb "Sandro Kopp" vs "Sandro Kopp."
+      // and similar trivial variants.
+      const yesLower = yes.toLowerCase();
+      if (a.toLowerCase() === yesLower) return { yes, no: b };
+      if (b.toLowerCase() === yesLower) return { yes, no: a };
+      // groupItemTitle didn't match either side cleanly — surface the
+      // YES name we know and leave the NO side generic. Better than
+      // mislabelling.
+      return { yes, no: binNo };
+    }
+    return { yes, no: binNo };
+  }
+
+  return { yes: binYes, no: binNo };
+}
+
 function resolveTokenIds(
   raw: GammaRaw,
 ): { yesTokenId: string; noTokenId: string } | null {
@@ -228,6 +286,16 @@ export type GammaClobLikeMarket = {
    * links). Empty string if absent.
    */
   eventSlug: string;
+  /**
+   * Human-readable outcome names. For binary markets these are
+   * "Yes"/"No"; for negRisk match markets they're the player/team
+   * names (e.g. "Antoine Ghibaudo" / "Andrej Nedic"). Surfaced so
+   * downstream consumers (DB persistence + cockpit) can show
+   * outcome-named labels without a sibling-market lookup at render
+   * time. See `deriveOutcomeNames` for the resolution rules.
+   */
+  outcomeYes: string;
+  outcomeNo: string;
 };
 
 export type HttpGammaAdapterDeps = {
@@ -341,6 +409,7 @@ export function createHttpGammaAdapter({
             const noTokenId =
               (noIdx !== -1 ? m.clobTokenIds[noIdx] : m.clobTokenIds[1]) ?? undefined;
 
+            const names = deriveOutcomeNames(m);
             result.set(m.conditionId, {
               conditionId: m.conditionId,
               gameStartTime: m.gameStartTime ?? null,
@@ -357,6 +426,8 @@ export function createHttpGammaAdapter({
               minOrderSize: m.orderMinSize ?? 5,
               title: deriveTitle(m),
               eventSlug: m.slug ?? "",
+              outcomeYes: names.yes,
+              outcomeNo: names.no,
             });
           }
           if (page.nextCursor === undefined) break;
