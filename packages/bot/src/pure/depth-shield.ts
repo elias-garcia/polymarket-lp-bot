@@ -659,42 +659,7 @@ export function computeZoneAskDepthUsdc(
  *   Pass `false` (default) for markets where we have not yet placed an order;
  *   `ourQ` is then added to the denominator as a fresh entrant.
  */
-/**
- * Per-leg breakdown of the market-share computation. The composite
- * `marketShareFactor` is what actually drives the reward (it accounts for
- * the Q_min two-sided crediting formula), but the per-leg
- * `yesShareFactor` / `noShareFactor` are useful for the dashboard so the
- * operator can see WHICH leg is the bottleneck without having to read
- * the raw Q values.
- *
- * Definitions:
- *   • `yesShareFactor = ourYesQ / (bidPoolOther + ourYesQ)` — fraction of
- *     YES-side bid-leg Q this LP contributes (ignoring the Q_min penalty).
- *   • `noShareFactor` — same for the NO leg.
- *   • `marketShareFactor = ourQMin / (poolQMin + ourQMin)` — the actual
- *     reward fraction; always ≤ min(yesShareFactor, noShareFactor) when
- *     both legs are positive (Q_min is the limiter).
- *
- * Ranges: all three values ∈ [0, 1]. A market with no bids returns 1 for
- * all three (degenerate empty-book case where any liquidity wins).
- */
-export type MarketShareBreakdown = Readonly<{
-  marketShareFactor: number;
-  yesShareFactor: number;
-  noShareFactor: number;
-  /** Our raw YES-leg Q contribution (in midpoint-distance × USDC units). */
-  ourYesQ: number;
-  /** Our raw NO-leg Q contribution. */
-  ourNoQ: number;
-}>;
-
-/**
- * Compute the per-market reward share factor along with the per-leg
- * breakdown. `computeMarketShareFactor` is a thin wrapper that returns
- * just the composite — kept for backwards compatibility with existing
- * callers that don't need the breakdown.
- */
-export function computeMarketShareBreakdown(
+export function computeMarketShareFactor(
   bids: ReadonlyArray<{ price: number; size: number }>,
   asks: ReadonlyArray<{ price: number; size: number }>,
   liveBestBid: number,
@@ -706,14 +671,10 @@ export function computeMarketShareBreakdown(
   yesCapitalUsdc: number,
   noCapitalUsdc: number,
   orderAlreadyInBook = false,
-): MarketShareBreakdown {
-  if (bids.length === 0) {
-    return { marketShareFactor: 1, yesShareFactor: 1, noShareFactor: 1, ourYesQ: 0, ourNoQ: 0 };
-  }
+): number {
+  if (bids.length === 0) return 1;
   const v = rewardsMaxSpread;
-  if (v <= 0) {
-    return { marketShareFactor: 1, yesShareFactor: 1, noShareFactor: 1, ourYesQ: 0, ourNoQ: 0 };
-  }
+  if (v <= 0) return 1;
 
   const midpoint = (liveBestBid + liveBestAsk) / 2;
 
@@ -737,6 +698,7 @@ export function computeMarketShareBreakdown(
   // returns the full min(Q_bid, Q_ask); a one-sided entry is penalised by
   // the single-sided factor (1/3).
   const ourQMin = qMin(ourYesQ.q, ourNoQ.q);
+  if (ourQMin <= 0) return 0;
 
   // ── Pool Q from existing LPs (aggregate approximation) ─────────────
   //
@@ -764,54 +726,11 @@ export function computeMarketShareBreakdown(
     ? Math.max(0, askExistingQ - ourNoQ.q)
     : askExistingQ;
 
-  // Per-leg shares — what we'd capture on each side IGNORING the Q_min
-  // two-sided crediting penalty. Useful for the dashboard to surface
-  // "YES leg captures 8%, NO leg captures 2%" so operators can see which
-  // side is dragging the composite share down.
-  const yesShareFactor = bidExistingQOther + ourYesQ.q > 0
-    ? ourYesQ.q / (bidExistingQOther + ourYesQ.q)
-    : 0;
-  const noShareFactor = askExistingQOther + ourNoQ.q > 0
-    ? ourNoQ.q / (askExistingQOther + ourNoQ.q)
-    : 0;
-
-  // Composite share — the actual reward fraction. ourQMin captures the
-  // Q_min two-sided crediting formula; one-sided entries get the 1/3
-  // penalty applied inside qMin() itself.
   const poolQOther = qMin(bidExistingQOther, askExistingQOther);
-  const marketShareFactor = ourQMin <= 0
-    ? 0
-    : ourQMin / (poolQOther + ourQMin);
 
-  return {
-    marketShareFactor,
-    yesShareFactor,
-    noShareFactor,
-    ourYesQ: ourYesQ.q,
-    ourNoQ: ourNoQ.q,
-  };
-}
-
-/**
- * Backwards-compatible wrapper around `computeMarketShareBreakdown` that
- * returns only the composite share factor. Use the breakdown variant when
- * the per-leg shares are needed for dashboard surfacing.
- */
-export function computeMarketShareFactor(
-  bids: ReadonlyArray<{ price: number; size: number }>,
-  asks: ReadonlyArray<{ price: number; size: number }>,
-  liveBestBid: number,
-  liveBestAsk: number,
-  tickSize: number,
-  rewardsMaxSpread: number,
-  shieldUsdcYes: number,
-  shieldUsdcNo: number,
-  yesCapitalUsdc: number,
-  noCapitalUsdc: number,
-  orderAlreadyInBook = false,
-): number {
-  return computeMarketShareBreakdown(
-    bids, asks, liveBestBid, liveBestAsk, tickSize, rewardsMaxSpread,
-    shieldUsdcYes, shieldUsdcNo, yesCapitalUsdc, noCapitalUsdc, orderAlreadyInBook,
-  ).marketShareFactor;
+  //   share = our_Q_min / (pool_Q_other + our_Q_min)
+  //
+  // Algebraically consistent whether we're a fresh entrant or already in
+  // the book — the subtraction above normalises the two cases.
+  return ourQMin / (poolQOther + ourQMin);
 }

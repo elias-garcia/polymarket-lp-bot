@@ -86,8 +86,6 @@ function makeMarketConfig(opts: {
     shieldUsdc: 100,
     shieldUsdcNo: 100,
     marketShareFactor: 1,
-    yesShareFactor: 1,
-    noShareFactor: 1,
     expectedDailyReward: 100,
     expectedFillsPerDay: 0,
     dumpCostPerDay: 0,

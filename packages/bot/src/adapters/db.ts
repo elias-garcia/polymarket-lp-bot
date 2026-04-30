@@ -74,8 +74,6 @@ function rowToPersistedMarketConfig(row: MarketConfigRow): PersistedMarketConfig
     noQueueAheadUsdc: 0, // mirror — refreshed on next tick
     fillRisk: 0, // derived from live trades — refreshed on next scan
     marketShareFactor: Number(row.marketShareFactor ?? 0),
-    yesShareFactor: Number(row.yesShareFactor ?? 0),
-    noShareFactor: Number(row.noShareFactor ?? 0),
     expectedDailyReward: 0, // derived — recomputed on next scan
     expectedFillsPerDay: 0,
     dumpCostPerDay: 0,
@@ -297,8 +295,6 @@ export type DbAdapter = {
       noQueueAheadUsdc?: number | null;
       fillRisk?: number | null;
       marketShareFactor?: number | null;
-      yesShareFactor?: number | null;
-      noShareFactor?: number | null;
       expectedDailyReward?: number | null;
       expectedFillsPerDay?: number | null;
       dumpCostPerDay?: number | null;
@@ -425,8 +421,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         bidVol12h: String(config.bidVol12h),
         askVol12h: String(config.askVol12h),
         marketShareFactor: String(config.marketShareFactor),
-        yesShareFactor: String(config.yesShareFactor),
-        noShareFactor: String(config.noShareFactor),
         compositeScore: String(config.compositeScore),
         negRisk: config.negRisk,
         negRiskMarketId,
@@ -795,8 +789,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         noQueueAheadUsdc?: number | null;
         fillRisk?: number | null;
         marketShareFactor?: number | null;
-        yesShareFactor?: number | null;
-        noShareFactor?: number | null;
         expectedDailyReward?: number | null;
         expectedFillsPerDay?: number | null;
         dumpCostPerDay?: number | null;
@@ -838,8 +830,6 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           noQueueAheadUsdc: toNumeric(c.noQueueAheadUsdc),
           fillRisk: toNumeric(c.fillRisk),
           marketShareFactor: toNumeric(c.marketShareFactor),
-          yesShareFactor: toNumeric(c.yesShareFactor),
-          noShareFactor: toNumeric(c.noShareFactor),
           expectedDailyReward: toNumeric(c.expectedDailyReward),
           expectedFillsPerDay: toNumeric(c.expectedFillsPerDay),
           dumpCostPerDay: toNumeric(c.dumpCostPerDay),

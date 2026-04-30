@@ -13,7 +13,6 @@ import {
   computeZoneBidDepthUsdc,
   computeZoneAskDepthUsdc,
   computeMarketShareFactor,
-  computeMarketShareBreakdown,
   rewardsBoundaryTicks,
   mirrorBook,
   snapPrice,
@@ -1190,9 +1189,9 @@ export function createHttpRewardsAdapter({
     // function subtracts our own contribution so FRESH and ACTIVE paths are
     // algebraically consistent — see the computeMarketShareFactor doc block.
     const orderAlreadyInBook = activeMarketIds?.has(market.conditionId) ?? false;
-    const shareBreakdown =
+    const marketShareFactor =
       bidsForShare && liveBestBid !== undefined && liveBestAsk !== undefined
-        ? computeMarketShareBreakdown(
+        ? computeMarketShareFactor(
             bidsForShare,
             asksForShare,
             liveBestBid,
@@ -1205,12 +1204,7 @@ export function createHttpRewardsAdapter({
             noCapital,
             orderAlreadyInBook,
           )
-        : { marketShareFactor: 1, yesShareFactor: 1, noShareFactor: 1, ourYesQ: 0, ourNoQ: 0 };
-    // no book → shield_unsatisfiable will catch unworkable markets later;
-    // we still need a non-null share factor for the upstream cost math.
-    const marketShareFactor = shareBreakdown.marketShareFactor;
-    const yesShareFactor = shareBreakdown.yesShareFactor;
-    const noShareFactor = shareBreakdown.noShareFactor;
+        : 1; // no book — shield_unsatisfiable will catch unworkable markets
 
     const expectedDailyReward = computeExpectedDailyReward(market.ratePerDay, marketShareFactor);
     const expectedFillsPerDay = computeExpectedFillsPerDay(fillRisk);
@@ -1617,8 +1611,6 @@ export function createHttpRewardsAdapter({
       noQueueAheadUsdc,
       fillRisk,
       marketShareFactor,
-      yesShareFactor,
-      noShareFactor,
       expectedDailyReward,
       expectedFillsPerDay,
       dumpCostPerDay,

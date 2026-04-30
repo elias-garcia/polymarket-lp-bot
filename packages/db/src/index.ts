@@ -222,16 +222,6 @@ export const marketConfigs = pgTable("market_configs", {
    */
   marketShareFactor: numeric("market_share_factor").notNull().default("0"),
   /**
-   * Per-leg breakdown of the share computation. Each is the fraction of
-   * that leg's reward Q the bot captures ignoring the Q_min two-sided
-   * crediting penalty (which is reflected in `marketShareFactor`).
-   * Useful for the dashboard cockpit to display "YES leg captures 8% /
-   * NO leg captures 2%" so operators can spot leg imbalance at a glance.
-   * Default 0 when unknown (legacy rows pre-dating two-sided quoting).
-   */
-  yesShareFactor: numeric("yes_share_factor").notNull().default("0"),
-  noShareFactor: numeric("no_share_factor").notNull().default("0"),
-  /**
    * Net composite ranking score in USDC/day:
    *   compositeScore = expectedDailyReward − dumpCostPerDay − feeCostPerDay
    * Can be negative for negative-EV markets. Refreshed every scanner cycle.
@@ -528,15 +518,6 @@ export const scannerCandidates = pgTable(
      * NULL when unknown.
      */
     marketShareFactor: numeric("market_share_factor"),
-    /**
-     * Per-leg share breakdown — what fraction of each leg's Q the bot
-     * captures ignoring the Q_min two-sided crediting penalty (the penalty
-     * is in `marketShareFactor`). Useful for the dashboard to display "YES
-     * 8% / NO 2%" so operators can see which leg is the bottleneck.
-     * NULL when unknown.
-     */
-    yesShareFactor: numeric("yes_share_factor"),
-    noShareFactor: numeric("no_share_factor"),
     /** Expected daily LP reward in USDC: ratePerDay × marketShareFactor. NULL when unknown. */
     expectedDailyReward: numeric("expected_daily_reward"),
     /** Expected fills per day: 24 × fillRisk. NULL when unknown. */

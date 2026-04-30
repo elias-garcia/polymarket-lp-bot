@@ -64,8 +64,6 @@ function makeConfig(overrides = {}) {
     shieldUsdcNo: 1_000,
     fillRisk: 0.1,
     marketShareFactor: 1,
-    yesShareFactor: 1,
-    noShareFactor: 1,
     expectedDailyReward: 100,
     expectedFillsPerDay: 2.4,
     dumpCostPerDay: 0,
