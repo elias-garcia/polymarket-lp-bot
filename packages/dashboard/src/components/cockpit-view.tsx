@@ -120,6 +120,15 @@ type MarketRow = {
   shieldUsdcNo: number;
   queueAheadUsdc: number;
   noQueueAheadUsdc: number;
+  /**
+   * Whether the floor (`depthShieldMinUsdc`) is binding for each leg's
+   * shield, vs. the vol-scaled term (`vol12h × multiplier`). true when
+   * vol-scaled would be smaller than the floor — i.e. the market is
+   * thin enough that minimum protection takes over. null when bot
+   * config wasn't loaded.
+   */
+  shieldYesIsFloor: boolean | null;
+  shieldNoIsFloor: boolean | null;
   fillRisk: number;
   expectedDailyReward: number;
   expectedFillsPerDay: number;
@@ -483,7 +492,22 @@ function DepthLadder({
   }
 
   // ── Row renderer ───────────────────────────────────────────────
-  function LevelRow({ level, side }: { level: LevelWithCum; side: "bid" | "ask" }): React.JSX.Element {
+  function LevelRow({
+    level,
+    side,
+    isZoneEdge = false,
+  }: {
+    level: LevelWithCum;
+    side: "bid" | "ask";
+    /**
+     * True when this row crosses the reward-zone boundary relative to the
+     * previously-rendered level on the same side. Adds a thin amber accent
+     * line so the operator can see at a glance where the reward zone ends —
+     * cheaper than a separate boundary row and survives the divide-y
+     * default. Computed in the parent ladder loop where row order is known.
+     */
+    isZoneEdge?: boolean;
+  }): React.JSX.Element {
     const ourEntry = side === "bid" ? ourBids.get(level.price) : ourAsks.get(level.price);
     const isOurBid = side === "bid" && ourEntry !== undefined;
     const isOurAsk = side === "ask" && ourEntry !== undefined;
@@ -506,6 +530,11 @@ function DepthLadder({
           isOurBid && "bg-emerald-50 dark:bg-emerald-950/40",
           isOurAsk && "bg-rose-50 dark:bg-rose-950/40",
           !isOurs && "hover:bg-secondary/60",
+          // Zone-edge accent: the row that crosses the reward-zone boundary
+          // gets a thin amber top-border. Subtle enough to not crowd the
+          // book, distinct enough that the operator can spot the edge of
+          // the rewards-eligible price band without counting orange dots.
+          isZoneEdge && "border-t border-amber-400/70 dark:border-amber-500/60",
         )}
       >
         {/* Cumulative depth bar — starts after the 3px accent border */}
@@ -605,13 +634,35 @@ function DepthLadder({
         <span>SIZE<span className="hidden sm:inline"> / $</span></span>
       </div>
 
-      {/* Asks — reversed so best ask (lowest) is closest to mid.
-          Bars grow upward: bottom row has smallest bar (best ask only),
-          top row has the largest (all ask levels summed). */}
+      {/*
+        Asks — reversed so best ask (lowest) is closest to mid.
+        Bars grow upward: bottom row has smallest bar (best ask only),
+        top row has the largest (all ask levels summed).
+
+        Zone-edge detection: walking top-to-bottom (highest price → mid)
+        the first row whose price crosses INTO the reward zone gets a
+        thin amber top-border via isZoneEdge. That visually marks where
+        ask-side rewards start — every level below it (toward mid) is
+        rewards-eligible.
+      */}
       <div className="divide-y divide-border/50">
-        {[...asks].reverse().map((level) => (
-          <LevelRow key={`ask-${level.price.toString()}`} level={level} side="ask" />
-        ))}
+        {(() => {
+          const reversedAsks = [...asks].reverse();
+          return reversedAsks.map((level, i) => {
+            const inZone = level.price > zoneLo && level.price < zoneHi;
+            const prev = i > 0 ? reversedAsks[i - 1] : undefined;
+            const prevInZone = prev !== undefined && prev.price > zoneLo && prev.price < zoneHi;
+            const isZoneEdge = i > 0 && inZone !== prevInZone;
+            return (
+              <LevelRow
+                key={`ask-${level.price.toString()}`}
+                level={level}
+                side="ask"
+                isZoneEdge={isZoneEdge}
+              />
+            );
+          });
+        })()}
       </div>
 
       {/*
@@ -649,11 +700,28 @@ function DepthLadder({
         <span className="text-xs text-amber-500 ml-auto">zone ±{fmtPct(v)}</span>
       </div>
 
-      {/* Bids — best bid at top, bars grow downward as liquidity accumulates */}
+      {/*
+        Bids — best bid at top, bars grow downward as liquidity accumulates.
+
+        Zone-edge detection: walking top-to-bottom (mid → lowest price)
+        the first row whose price crosses OUT of the reward zone gets a
+        thin amber top-border. Every level above it is rewards-eligible.
+      */}
       <div className="divide-y divide-border/50">
-        {bids.map((level) => (
-          <LevelRow key={`bid-${level.price.toString()}`} level={level} side="bid" />
-        ))}
+        {bids.map((level, i) => {
+          const inZone = level.price > zoneLo && level.price < zoneHi;
+          const prev = i > 0 ? bids[i - 1] : undefined;
+          const prevInZone = prev !== undefined && prev.price > zoneLo && prev.price < zoneHi;
+          const isZoneEdge = i > 0 && inZone !== prevInZone;
+          return (
+            <LevelRow
+              key={`bid-${level.price.toString()}`}
+              level={level}
+              side="bid"
+              isZoneEdge={isZoneEdge}
+            />
+          );
+        })}
       </div>
 
       {/* Legend */}
@@ -1318,6 +1386,8 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
     shieldUsdcNo,
     queueAheadUsdc,
     noQueueAheadUsdc,
+    shieldYesIsFloor,
+    shieldNoIsFloor,
   } = row;
 
 
@@ -1376,14 +1446,26 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
                     : shieldMaxPct >= 50 ? "bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400"
                     : "bg-secondary text-muted-foreground",
                 )}
-                title="Depth shield — minimum queue ahead required before placing each leg. yes = YES BUY in YES USDC; no = NO BUY in NO USDC."
+                title={
+                  "Depth shield — minimum queue ahead required before placing each leg. " +
+                  "yes = YES BUY in YES USDC; no = NO BUY in NO USDC. " +
+                  "shield = max(vol_12h × multiplier, depthShieldMinUsdc); " +
+                  "the dot after each value (˙) marks which leg is currently " +
+                  "on the floor (vol-scaled term too small) vs vol-scaled."
+                }
               >
                 🛡
                 <span className="text-[10px] opacity-60 ml-0.5">y</span>
                 {fmtUsdc(shieldUsdc)}
+                {shieldYesIsFloor === true && (
+                  <span className="text-[9px] opacity-50" title="floor binding (vol × multiplier &lt; minUsdc)">˙</span>
+                )}
                 <span className="opacity-30 mx-0.5">·</span>
                 <span className="text-[10px] opacity-60">n</span>
                 {fmtUsdc(shieldUsdcNo)}
+                {shieldNoIsFloor === true && (
+                  <span className="text-[9px] opacity-50" title="floor binding (vol × multiplier &lt; minUsdc)">˙</span>
+                )}
               </span>
             )}
             {config.eventStartTime !== null && (
@@ -1420,12 +1502,29 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
               noQueueAheadUsdc={noQueueAheadUsdc}
             />
 
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
-              {spread !== null ? (
-                <span>Spread {fmtPct(spread.totalSpread)} · zone {fmtPct(config.rewardsMaxSpread)}</span>
-              ) : (
-                <span>Zone ±{fmtPct(config.rewardsMaxSpread)}</span>
-              )}
+            {/*
+              Below-ladder summary line. Mirrors what Polymarket's UI shows
+              under its book ('Last: 31¢ · Spread: 1¢') so the operator gets
+              best-bid / best-ask / spread / zone at a glance without having
+              to read the ladder rows. flex-wrap so on narrow screens the
+              right-hand trigger+timestamp drops to a second line cleanly.
+            */}
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+              <span className="tabular-nums">
+                {spread !== null ? (
+                  <>
+                    <span className="text-emerald-600 dark:text-emerald-400">{fmtCents(spread.bidPrice)}</span>
+                    <span className="opacity-40 mx-0.5">/</span>
+                    <span className="text-rose-600 dark:text-rose-400">{fmtCents(spread.askPrice)}</span>
+                    <span className="opacity-40 mx-1">·</span>
+                    <span>sp {fmtPct(spread.totalSpread)}</span>
+                    <span className="opacity-40 mx-1">·</span>
+                    <span>zone {fmtPct(config.rewardsMaxSpread)}</span>
+                  </>
+                ) : (
+                  <span>zone ±{fmtPct(config.rewardsMaxSpread)}</span>
+                )}
+              </span>
               <span className="tabular-nums">
                 {spread !== null && (
                   <span className="mr-1.5">
