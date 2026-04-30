@@ -15,6 +15,13 @@
       "when": 1777527032537,
       "tag": "0001_demonic_expediter",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1777527314948,
+      "tag": "0002_lucky_famine",
+      "breakpoints": true
     }
   ]
 }

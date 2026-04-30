@@ -717,6 +717,8 @@ export async function GET(): Promise<Response> {
         bid_vol_12h: string;
         fill_risk: string;
         market_share_factor: string;
+        yes_share_factor: string;
+        no_share_factor: string;
         expected_daily_reward: string;
         expected_fills_per_day: string;
         dump_cost_per_day: string;
@@ -729,6 +731,8 @@ export async function GET(): Promise<Response> {
                COALESCE(bid_vol_12h, 0) AS bid_vol_12h,
                fill_risk,
                COALESCE(market_share_factor, 0) AS market_share_factor,
+               COALESCE(yes_share_factor, 0) AS yes_share_factor,
+               COALESCE(no_share_factor, 0) AS no_share_factor,
                COALESCE(expected_daily_reward, 0) AS expected_daily_reward,
                COALESCE(expected_fills_per_day, 0) AS expected_fills_per_day,
                COALESCE(dump_cost_per_day, 0) AS dump_cost_per_day,
@@ -884,6 +888,8 @@ export async function GET(): Promise<Response> {
     const bidVol12hMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.bid_vol_12h)]));
     const fillRiskMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.fill_risk)]));
     const marketShareFactorMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.market_share_factor)]));
+    const yesShareFactorMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.yes_share_factor)]));
+    const noShareFactorMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.no_share_factor)]));
     const expectedDailyRewardMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.expected_daily_reward)]));
     const expectedFillsPerDayMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.expected_fills_per_day)]));
     const dumpCostPerDayMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.dump_cost_per_day)]));
@@ -967,6 +973,8 @@ export async function GET(): Promise<Response> {
       const bidVol12h = bidVol12hMap.get(c.marketId) ?? 0;
       const fillRisk = fillRiskMap.get(c.marketId) ?? 0;
       const scannerShareFactor = marketShareFactorMap.get(c.marketId) ?? 0;
+      const yesShareFactor = yesShareFactorMap.get(c.marketId) ?? 0;
+      const noShareFactor = noShareFactorMap.get(c.marketId) ?? 0;
       const shieldUsdc = shieldUsdcMap.get(c.marketId) ?? 0;
       const queueAheadUsdc = queueAheadUsdcMap.get(c.marketId) ?? 0;
       const expectedDailyReward = expectedDailyRewardMap.get(c.marketId) ?? 0;
@@ -1018,6 +1026,15 @@ export async function GET(): Promise<Response> {
           marketShareFactor,
           /** Raw scanner estimate (stale, bid-side only). Kept for debug context. */
           scannerShareFactor,
+          /**
+           * Per-leg breakdown of the scanner share — what fraction of each
+           * leg's reward Q the bot captures IGNORING the Q_min two-sided
+           * crediting penalty (which lives in `marketShareFactor`). Lets
+           * the cockpit surface "YES 8% / NO 2%" so operators can see
+           * which leg is the bottleneck. Both ∈ [0, 1]; 0 when unknown.
+           */
+          yesShareFactor,
+          noShareFactor,
         },
         state: s
           ? {

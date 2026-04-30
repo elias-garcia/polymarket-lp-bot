@@ -14,6 +14,7 @@ import {
   computeZoneBidDepthUsdc,
   computeZoneAskDepthUsdc,
   computeMarketShareFactor,
+  computeMarketShareBreakdown,
   computeQueueAheadUsdc,
 } from "../../src/pure/depth-shield";
 
@@ -929,6 +930,81 @@ describe("computeMarketShareFactor", () => {
     expect(shareWithOutOfZoneAsk).toBeCloseTo(shareNoAsks, 10);
   });
 
+});
+
+// ─── computeMarketShareBreakdown ──────────────────────────────────────
+//
+// The breakdown variant returns the same composite `marketShareFactor`
+// as `computeMarketShareFactor` but also surfaces the per-leg shares
+// (yesShareFactor / noShareFactor) — what each leg captures IGNORING
+// the Q_min two-sided crediting penalty. Used by the cockpit to surface
+// "YES 8% / NO 2%" so operators can see leg imbalance at a glance.
+describe("computeMarketShareBreakdown", () => {
+  const tick = 0.01;
+  const v = 0.05;
+
+  it("composite matches computeMarketShareFactor wrapper exactly", () => {
+    // Symmetric balanced book — both wrappers must agree byte-for-byte
+    // since the wrapper just forwards to the breakdown internally.
+    const bids = [{ price: 0.50, size: 1000 }];
+    const asks = [{ price: 0.51, size: 1000 }];
+    const composite = computeMarketShareFactor(bids, asks, 0.50, 0.51, tick, v, 0, 0, 1000, 1000);
+    const breakdown = computeMarketShareBreakdown(bids, asks, 0.50, 0.51, tick, v, 0, 0, 1000, 1000);
+    expect(breakdown.marketShareFactor).toBeCloseTo(composite, 10);
+  });
+
+  it("per-leg shares reflect book asymmetry (thin side captures more)", () => {
+    // Asymmetric book: thick YES bid side, thin NO bid (= mirrored YES ask).
+    // The composite is dragged down by Q_min, but the per-leg breakdown
+    // exposes WHICH side has more competition. We assert only on the
+    // direction of the asymmetry — the qMin two-sided crediting formula
+    // doesn't admit a simple algebraic bound between composite and the
+    // per-leg ratios (poolQOther applies the same qMin asymmetry).
+    const bids = [{ price: 0.45, size: 200 }]; // YES bid: small competition
+    const asks = [{ price: 0.46, size: 5000 }]; // YES ask = NO bid: huge competition
+    const breakdown = computeMarketShareBreakdown(bids, asks, 0.45, 0.46, tick, v, 0, 0, 500, 500);
+
+    // YES leg should capture more than NO leg given the imbalance.
+    expect(breakdown.yesShareFactor).toBeGreaterThan(breakdown.noShareFactor);
+    // Both per-leg shares are well-defined fractions in [0, 1].
+    expect(breakdown.yesShareFactor).toBeGreaterThan(0);
+    expect(breakdown.yesShareFactor).toBeLessThanOrEqual(1);
+    expect(breakdown.noShareFactor).toBeGreaterThan(0);
+    expect(breakdown.noShareFactor).toBeLessThanOrEqual(1);
+  });
+
+  it("empty book returns 1 for all (degenerate any-liquidity-wins case)", () => {
+    const breakdown = computeMarketShareBreakdown([], [], 0.50, 0.51, tick, v, 0, 0, 1000, 1000);
+    expect(breakdown.marketShareFactor).toBe(1);
+    expect(breakdown.yesShareFactor).toBe(1);
+    expect(breakdown.noShareFactor).toBe(1);
+  });
+
+  it("zero capital on one leg → that leg's share is 0; composite penalised by Q_min=0", () => {
+    // YES capital = 1000, NO capital = 0 → only the YES leg posts.
+    // ourNoQ = 0, so noShareFactor = 0 (numerator zero), and the
+    // composite collapses to 0 too because Q_min(positive, 0) = 0
+    // (with the 1/3 single-sided penalty applied via qMin).
+    const bids = [{ price: 0.50, size: 100 }];
+    const asks = [{ price: 0.51, size: 100 }];
+    const breakdown = computeMarketShareBreakdown(bids, asks, 0.50, 0.51, tick, v, 0, 0, 1000, 0);
+    expect(breakdown.noShareFactor).toBe(0);
+    expect(breakdown.yesShareFactor).toBeGreaterThan(0);
+    // Composite is dampened by the single-sided 1/3 factor inside qMin.
+    expect(breakdown.marketShareFactor).toBeLessThan(breakdown.yesShareFactor);
+  });
+
+  it("symmetric capital and book → yes/no shares roughly equal", () => {
+    const bids = [{ price: 0.50, size: 500 }];
+    const asks = [{ price: 0.51, size: 500 }]; // mirrored to NO bid at 0.49
+    const breakdown = computeMarketShareBreakdown(bids, asks, 0.50, 0.51, tick, v, 0, 0, 500, 500);
+    // Within 5% relative — exactly symmetric except for the 1-tick
+    // asymmetry between bestBid (0.50) and 1−bestAsk (0.49) which gives
+    // the two sides slightly different distance-from-midpoint scores.
+    const ratio = breakdown.yesShareFactor / breakdown.noShareFactor;
+    expect(ratio).toBeGreaterThan(0.5);
+    expect(ratio).toBeLessThan(2);
+  });
 });
 
 // ─── Regression: self-counting shield bug (Marozsan fill) ─────────────

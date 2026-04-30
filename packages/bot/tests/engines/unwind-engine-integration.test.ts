@@ -60,6 +60,8 @@ const MARKET_CONFIG: LpMarketConfig = {
   shieldUsdc: 1_000,
   shieldUsdcNo: 1_000,
   marketShareFactor: 1,
+  yesShareFactor: 1,
+  noShareFactor: 1,
   expectedDailyReward: 100,
   expectedFillsPerDay: 2.4,
   dumpCostPerDay: 0,

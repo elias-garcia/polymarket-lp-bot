@@ -541,6 +541,8 @@ async function main(): Promise<void> {
             noQueueAheadUsdc: 0,
             fillRisk: 0,
             marketShareFactor: 0,
+            yesShareFactor: 0,
+            noShareFactor: 0,
             expectedDailyReward: 0,
             expectedFillsPerDay: 0,
             dumpCostPerDay: 0,

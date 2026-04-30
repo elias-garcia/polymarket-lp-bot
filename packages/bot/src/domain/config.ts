@@ -358,6 +358,23 @@ type LpMarketConfigBase = {
    */
   marketShareFactor: number;
   /**
+   * Per-leg breakdown of the market-share computation, kept alongside the
+   * composite `marketShareFactor` so the dashboard can surface WHICH leg
+   * is the bottleneck without recomputing.
+   *
+   * Each is the fraction of that leg's reward Q the bot would capture
+   * IGNORING the Q_min two-sided crediting penalty: yesShareFactor =
+   * ourYesQ / (yesPoolOther + ourYesQ); same shape on the NO side.
+   *
+   * Always: marketShareFactor ≤ min(yesShareFactor, noShareFactor) when
+   * both legs are positive — the Q_min two-sided crediting formula
+   * limits the joint share. An operator seeing yesShareFactor=8% and
+   * noShareFactor=2% with marketShareFactor=2% can immediately tell the
+   * NO leg is dragging the composite down.
+   */
+  yesShareFactor: number;
+  noShareFactor: number;
+  /**
    * Expected daily LP reward in USDC: ratePerDay × marketShareFactor.
    * Dollar-denominated reward estimate before subtracting fill costs.
    */

@@ -65,6 +65,15 @@ type MarketConfig = {
   marketShareFactor: number;
   /** Scanner estimate (stale, bid-side only). 0 when no scan data. */
   scannerShareFactor: number;
+  /**
+   * Per-leg shares from the scanner: fraction of each leg's reward Q the
+   * bot captures, ignoring the Q_min two-sided crediting penalty. Use to
+   * highlight which leg is the bottleneck on asymmetric markets ("YES
+   * 8% / NO 2%" → NO is dragging the composite share down). 0 when
+   * unknown. ∈ [0, 1].
+   */
+  yesShareFactor: number;
+  noShareFactor: number;
 };
 
 type MarketState = {
@@ -783,6 +792,19 @@ function ActivityPanel({
 // firstFilledAt ≥ timeoutMs`). postedAt is shown only as a cosmetic subtext
 // because cancel+repost resets it but does NOT reset the bot's timer.
 
+/**
+ * Format a per-leg share factor (0–1) as a compact percentage. Used in
+ * the cockpit's "↳ legs" line to show YES/NO breakdown alongside the
+ * composite Pool share. Stays terse — operators scan many cards at once.
+ */
+function fmtLegShare(share: number): string {
+  if (share <= 0) return "—";
+  const pct = share * 100;
+  if (pct < 0.01) return "<0.01%";
+  if (pct >= 10) return `${pct.toFixed(1)}%`;
+  return `${pct.toFixed(2)}%`;
+}
+
 /** Format an ms duration as "Nh Mm" / "Mm Ss" / "Ss". Negative → "Now". */
 function fmtDurationMs(ms: number): string {
   if (ms <= 0) return "Now";
@@ -1465,6 +1487,32 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
                   <span className="text-indigo-300 dark:text-white/40 font-mono">0%</span>
                 )}
               </div>
+
+              {/*
+                Per-leg pool share breakdown — only shown when at least one
+                leg has data, otherwise the row is suppressed to keep the
+                card compact for legacy markets that pre-date the field.
+                The composite `Pool share` above already reflects the
+                Q_min two-sided crediting penalty; these per-leg values
+                ignore that penalty so the operator can see WHICH leg is
+                the bottleneck (e.g. YES 8% / NO 2% → the NO leg is
+                dragging the composite down). When the two are very
+                different, the operator can decide whether to rebalance
+                capital via `askSideCapitalRatio`.
+              */}
+              {(config.yesShareFactor > 0 || config.noShareFactor > 0) && (
+                <div
+                  className="flex items-center justify-between text-xs pl-3"
+                  title="Per-leg shares ignoring the Q_min two-sided crediting penalty (which IS reflected in 'Pool share' above). The smaller of the two is the bottleneck dragging the composite down."
+                >
+                  <span className="text-indigo-300 dark:text-white/40">↳ legs</span>
+                  <span className="font-mono text-indigo-400 dark:text-white/50">
+                    YES <span className="font-semibold text-foreground">{fmtLegShare(config.yesShareFactor)}</span>
+                    <span className="px-1 opacity-40">·</span>
+                    NO <span className="font-semibold text-foreground">{fmtLegShare(config.noShareFactor)}</span>
+                  </span>
+                </div>
+              )}
             </div>
 
           </div>

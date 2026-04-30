@@ -142,6 +142,8 @@ export function createRewardScannerEngine({
       noQueueAheadUsdc: number | null;
       fillRisk: number | null;
       marketShareFactor: number | null;
+      yesShareFactor: number | null;
+      noShareFactor: number | null;
       expectedDailyReward: number | null;
       expectedFillsPerDay: number | null;
       dumpCostPerDay: number | null;
@@ -193,6 +195,8 @@ export function createRewardScannerEngine({
         noQueueAheadUsdc: cfg.noQueueAheadUsdc,
         fillRisk: cfg.fillRisk,
         marketShareFactor: cfg.marketShareFactor,
+        yesShareFactor: cfg.yesShareFactor,
+        noShareFactor: cfg.noShareFactor,
         expectedDailyReward: cfg.expectedDailyReward,
         expectedFillsPerDay: cfg.expectedFillsPerDay,
         dumpCostPerDay: cfg.dumpCostPerDay,
@@ -235,6 +239,8 @@ export function createRewardScannerEngine({
           noQueueAheadUsdc: cfg.noQueueAheadUsdc,
           fillRisk: cfg.fillRisk,
           marketShareFactor: cfg.marketShareFactor,
+          yesShareFactor: cfg.yesShareFactor,
+          noShareFactor: cfg.noShareFactor,
           expectedDailyReward: cfg.expectedDailyReward,
           expectedFillsPerDay: cfg.expectedFillsPerDay,
           dumpCostPerDay: cfg.dumpCostPerDay,
@@ -310,6 +316,11 @@ export function createRewardScannerEngine({
         noQueueAheadUsdc: sk.noQueueAheadUsdc ?? null,
         fillRisk: sk.fillRisk ?? null,
         marketShareFactor: sk.marketShareFactor ?? null,
+        // SkippedMarket doesn't carry per-leg breakdown today (the
+        // share-factor estimate for incomplete-volume skips uses the
+        // composite only). Persist as null so the column is nullable-safe.
+        yesShareFactor: null,
+        noShareFactor: null,
         expectedDailyReward: sk.expectedDailyReward ?? null,
         expectedFillsPerDay: sk.expectedFillsPerDay ?? null,
         dumpCostPerDay: sk.dumpCostPerDay ?? null,
