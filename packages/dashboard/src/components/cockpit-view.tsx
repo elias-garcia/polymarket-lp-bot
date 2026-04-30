@@ -614,12 +614,29 @@ function DepthLadder({
           {inZone ? "●" : ""}
         </span>
 
-        {/* cumulative size + USDC value — hide USDC column on mobile to prevent overflow */}
+        {/*
+          Per-level size + cumulative-from-best USDC. Matches Polymarket's
+          UI convention: the size on the left is THIS LEVEL only (what
+          users instinctively read next to a price), the dollar value on
+          the right is the running total walked from best to this level
+          (the at-a-glance answer to 'how much queue protection do I have
+          if an aggressor walks the book?'). Mobile drops the cumulative
+          \$ to save horizontal space — per-level size alone gives the
+          operator a sense of book shape without overflow.
+          The bar behind the row still encodes cumulative depth, so the
+          USDC label and the bar agree on what 'this far through the book'
+          means even when the displayed size is per-level.
+        */}
         <span className="relative z-10 shrink-0 text-sm text-right text-muted-foreground tabular-nums whitespace-nowrap">
-          {fmtTokenSize(level.cumulative)}
+          {fmtTokenSize(level.size)}
           <span className="hidden sm:inline">
             <span className="opacity-40 mx-0.5">·</span>
-            <span className="opacity-75">{fmtBookUsdc(level.cumulativeUsdc)}</span>
+            <span
+              className="opacity-75"
+              title="Cumulative USDC walked from best price to this level — matches the bar width behind the row."
+            >
+              {fmtBookUsdc(level.cumulativeUsdc)}
+            </span>
           </span>
         </span>
       </div>
@@ -738,7 +755,16 @@ function DepthLadder({
           <span className="text-amber-500">●</span>
           <span className="hidden sm:inline">reward </span>zone
         </span>
-        <span className="ml-auto italic shrink-0">cum. ↑</span>
+        {/*
+          Right-side legend: clarifies which number is which on the data
+          column. 'size · cum$' = per-level token size on the left,
+          cumulative-from-best USDC on the right. Mobile drops the '·
+          cum$' part since the cumulative \$ column is hidden on narrow
+          screens (the per-level size is what actually shows there).
+        */}
+        <span className="ml-auto italic shrink-0">
+          size<span className="hidden sm:inline"> · cum$</span>
+        </span>
       </div>
     </div>
   );
