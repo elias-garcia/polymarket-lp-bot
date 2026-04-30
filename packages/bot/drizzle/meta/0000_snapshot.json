@@ -1,5 +1,5 @@
 {
-  "id": "15ac3b7d-b31b-4e9b-8ecb-b321e17f9bfd",
+  "id": "8282419e-ef65-42ee-a171-adda7ec8f0ce",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -644,20 +644,6 @@
         },
         "market_share_factor": {
           "name": "market_share_factor",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
-        },
-        "yes_share_factor": {
-          "name": "yes_share_factor",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'0'"
-        },
-        "no_share_factor": {
-          "name": "no_share_factor",
           "type": "numeric",
           "primaryKey": false,
           "notNull": true,
@@ -1559,18 +1545,6 @@
         },
         "market_share_factor": {
           "name": "market_share_factor",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "yes_share_factor": {
-          "name": "yes_share_factor",
-          "type": "numeric",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "no_share_factor": {
-          "name": "no_share_factor",
           "type": "numeric",
           "primaryKey": false,
           "notNull": false
