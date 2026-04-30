@@ -51,6 +51,14 @@ type MarketConfig = {
   eventStartTime: string | null;
   /** Polymarket event slug — used to build https://polymarket.com/event/{slug}. */
   eventSlug: string | null;
+  /**
+   * Human-readable outcome names. 'Yes'/'No' for binary markets, player
+   * or team names for negRisk match markets ('Antoine Ghibaudo' /
+   * 'Andrej Nedic'). Persisted by the bot at scanner time. Null on
+   * legacy rows that pre-date the column — the UI degrades to YES/NO.
+   */
+  outcomeYes: string | null;
+  outcomeNo: string | null;
   negRisk: boolean;
   minOrderSize: number;
   yesTokenId: string;
@@ -109,8 +117,26 @@ type MarketRow = {
   dumpCount: number;
   totalDumpCost: number;
   recentTrades: MarketTrade[];
+  /**
+   * Per-leg shields + queue-ahead. The shield value sized off
+   * `bidVol12h × multiplier` (or floor) lives in YES USDC for the YES
+   * BUY leg; the NO leg's shield is sized off `askVol12h` and lives
+   * in NO USDC. We surface both so the cockpit can show the protection
+   * each leg actually has, instead of collapsing them into one number.
+   */
   shieldUsdc: number;
+  shieldUsdcNo: number;
   queueAheadUsdc: number;
+  noQueueAheadUsdc: number;
+  /**
+   * Whether the floor (`depthShieldMinUsdc`) is binding for each leg's
+   * shield, vs. the vol-scaled term (`vol12h × multiplier`). true when
+   * vol-scaled would be smaller than the floor — i.e. the market is
+   * thin enough that minimum protection takes over. null when bot
+   * config wasn't loaded.
+   */
+  shieldYesIsFloor: boolean | null;
+  shieldNoIsFloor: boolean | null;
   fillRisk: number;
   expectedDailyReward: number;
   expectedFillsPerDay: number;
@@ -317,6 +343,9 @@ function DepthLadder({
   midpoint,
   rewardsMaxSpread,
   queueAheadUsdc,
+  noQueueAheadUsdc,
+  outcomeYes = null,
+  outcomeNo = null,
 }: {
   liveBook: LiveBook;
   openOrders: OpenOrder[];
@@ -325,6 +354,18 @@ function DepthLadder({
   midpoint: number | null;
   rewardsMaxSpread: number;
   queueAheadUsdc: number;
+  /**
+   * Human-readable outcome names — appended to the 'our bid' / 'our ask'
+   * legend entries when present and non-binary so the operator can see
+   * which player/team each leg represents (e.g. 'our bid · Ghibaudo').
+   * Suppressed for binary YES/NO markets where the labels would be
+   * redundant. Optional + null-default so the unwind card path doesn't
+   * have to plumb them through.
+   */
+  outcomeYes?: string | null;
+  outcomeNo?: string | null;
+  /** USDC queued ahead of our BUY NO at its shielded placement tick, in NO USDC. */
+  noQueueAheadUsdc: number;
 }): React.JSX.Element {
   if (!liveBook) {
     return (
@@ -335,20 +376,75 @@ function DepthLadder({
   }
 
   // ── Index our orders by YES-equivalent price ───────────────────
-  // YES BUY  → bid side at order.price
-  // YES SELL → ask side at order.price
-  // NO  BUY  → ask side at (1 − order.price)   [NO bid = YES ask equiv]
-  // NO  SELL → bid side at (1 − order.price)   [NO ask = YES bid equiv]
-  const ourBids = new Map<number, number>(); // YES-equiv price → our size
-  const ourAsks = new Map<number, number>();
+  //
+  // Under two-sided LP quoting we hold BUY YES orders AND BUY NO orders
+  // on the same market. Polymarket's merged matching engine combines both
+  // into a single book: a BUY NO at price p appears as a YES ASK at
+  // (1 − p). We render the merged-YES view here, but preserve the native
+  // token + price of each order so the UI can tell the user whether the
+  // highlighted level is a YES BUY or a BUY NO shown in its complement.
+  //
+  //   YES BUY  → bid side at order.price             [token: YES]
+  //   YES SELL → ask side at order.price             [token: YES] (unwind)
+  //   NO  BUY  → ask side at (1 − order.price)       [token: NO]  (two-sided)
+  //   NO  SELL → bid side at (1 − order.price)       [token: NO]  (unwind)
+  type OurEntry = {
+    size: number;
+    /** Which token is the ORIGINAL order on (YES or NO). */
+    nativeToken: "YES" | "NO";
+    /** Price in the native token's own space (what we signed). */
+    nativePrice: number;
+  };
+  const ourBids = new Map<number, OurEntry>();
+  const ourAsks = new Map<number, OurEntry>();
+
+  // Tick-size-aware snap so prices like 0.483 (tickSize 0.001) round
+  // cleanly after the 1 − p flip. The book's tickSize is authoritative;
+  // derive it from the first level's price or fall back to 0.01.
+  const guessTick = (): number => {
+    const sample =
+      liveBook.bids[0]?.price ?? liveBook.asks[0]?.price ?? 0.5;
+    // Most Polymarket markets use 0.01; a few use 0.001. Round-trip via
+    // 1000 covers both; 0.01 prices still land on 0.01 grid.
+    return sample.toString().split(".")[1]?.length === 3 ? 0.001 : 0.01;
+  };
+  const tickSize = guessTick();
+  const snap = (p: number): number => {
+    const inv = Math.round(1 / tickSize);
+    return Math.round(p * inv) / inv;
+  };
+
+  const pushEntry = (
+    map: Map<number, OurEntry>,
+    displayPrice: number,
+    size: number,
+    nativeToken: "YES" | "NO",
+    nativePrice: number,
+  ): void => {
+    const existing = map.get(displayPrice);
+    if (existing === undefined) {
+      map.set(displayPrice, { size, nativeToken, nativePrice });
+    } else {
+      // Merge sizes. If the two entries have different native tokens we
+      // keep the first (YES takes priority for labeling since it's the
+      // book's primary token). This shouldn't normally happen but guards
+      // against stale-order overlap.
+      map.set(displayPrice, {
+        size: existing.size + size,
+        nativeToken: existing.nativeToken,
+        nativePrice: existing.nativePrice,
+      });
+    }
+  };
+
   for (const o of openOrders) {
     if (o.tokenId === yesTokenId) {
-      if (o.side === "BUY") ourBids.set(o.price, (ourBids.get(o.price) ?? 0) + o.sizeRemaining);
-      else                  ourAsks.set(o.price, (ourAsks.get(o.price) ?? 0) + o.sizeRemaining);
+      if (o.side === "BUY") pushEntry(ourBids, o.price, o.sizeRemaining, "YES", o.price);
+      else                  pushEntry(ourAsks, o.price, o.sizeRemaining, "YES", o.price);
     } else if (o.tokenId === noTokenId) {
-      const flipped = Math.round((1 - o.price) * 100) / 100;
-      if (o.side === "BUY") ourAsks.set(flipped, (ourAsks.get(flipped) ?? 0) + o.sizeRemaining);
-      else                  ourBids.set(flipped, (ourBids.get(flipped) ?? 0) + o.sizeRemaining);
+      const flipped = snap(1 - o.price);
+      if (o.side === "BUY") pushEntry(ourAsks, flipped, o.sizeRemaining, "NO", o.price);
+      else                  pushEntry(ourBids, flipped, o.sizeRemaining, "NO", o.price);
     }
   }
 
@@ -357,15 +453,15 @@ function DepthLadder({
   // prices not already in that slice. Guarantees our orders always show.
   function buildDisplayLevels(
     bookLevels: BookLevel[],
-    ourPrices: Map<number, number>,
+    ourEntries: Map<number, OurEntry>,
     sortDesc: boolean,
   ): BookLevel[] {
     const top = bookLevels.slice(0, MAX_LEVELS);
     const topPrices = new Set(top.map((l) => l.price));
-    for (const price of ourPrices.keys()) {
+    for (const [price, entry] of ourEntries) {
       if (!topPrices.has(price)) {
         const bookLevel = bookLevels.find((l) => l.price === price);
-        top.push(bookLevel ?? { price, size: ourPrices.get(price)! });
+        top.push(bookLevel ?? { price, size: entry.size });
       }
     }
     return top.sort((a, b) => sortDesc ? b.price - a.price : a.price - b.price);
@@ -416,12 +512,33 @@ function DepthLadder({
   }
 
   // ── Row renderer ───────────────────────────────────────────────
-  function LevelRow({ level, side }: { level: LevelWithCum; side: "bid" | "ask" }): React.JSX.Element {
-    const isOurBid = side === "bid" && ourBids.has(level.price);
-    const isOurAsk = side === "ask" && ourAsks.has(level.price);
+  function LevelRow({
+    level,
+    side,
+    isZoneEdge = false,
+  }: {
+    level: LevelWithCum;
+    side: "bid" | "ask";
+    /**
+     * True when this row crosses the reward-zone boundary relative to the
+     * previously-rendered level on the same side. Adds a thin amber accent
+     * line so the operator can see at a glance where the reward zone ends —
+     * cheaper than a separate boundary row and survives the divide-y
+     * default. Computed in the parent ladder loop where row order is known.
+     */
+    isZoneEdge?: boolean;
+  }): React.JSX.Element {
+    const ourEntry = side === "bid" ? ourBids.get(level.price) : ourAsks.get(level.price);
+    const isOurBid = side === "bid" && ourEntry !== undefined;
+    const isOurAsk = side === "ask" && ourEntry !== undefined;
     const isOurs   = isOurBid || isOurAsk;
-    const ourSize  = isOurBid ? (ourBids.get(level.price) ?? 0)
-                              : (ourAsks.get(level.price) ?? 0);
+    const ourSize  = ourEntry?.size ?? 0;
+    // Native token of our order at this level — "YES" for YES BUY/SELL
+    // placed directly, "NO" for NO BUY/SELL shown here via the merged-book
+    // complement. Surfacing it helps the operator recognise that e.g. "our
+    // ask at 48¢" is really their BUY NO at 52¢.
+    const nativeToken = ourEntry?.nativeToken;
+    const nativePrice = ourEntry?.nativePrice;
     const inZone   = level.price > zoneLo && level.price < zoneHi;
     // Bar width represents cumulative depth from mid to this price level
     const barPct   = Math.round((level.cumulative / maxCum) * 100);
@@ -429,10 +546,15 @@ function DepthLadder({
     return (
       <div
         className={cn(
-          "relative flex items-center gap-1.5 pl-4 pr-2 py-1 text-xs font-mono overflow-hidden",
+          "relative flex items-center gap-1.5 pl-4 pr-4 py-1 text-xs font-mono overflow-hidden",
           isOurBid && "bg-emerald-50 dark:bg-emerald-950/40",
           isOurAsk && "bg-rose-50 dark:bg-rose-950/40",
           !isOurs && "hover:bg-secondary/60",
+          // Zone-edge accent: the row that crosses the reward-zone boundary
+          // gets a thin amber top-border. Subtle enough to not crowd the
+          // book, distinct enough that the operator can spot the edge of
+          // the rewards-eligible price band without counting orange dots.
+          isZoneEdge && "border-t border-amber-400/70 dark:border-amber-500/60",
         )}
       >
         {/* Cumulative depth bar — starts after the 3px accent border */}
@@ -470,18 +592,38 @@ function DepthLadder({
 
         <div className="flex-1" />
 
-        {/* "ours X" badge — on mobile drop the $ value to save horizontal space */}
+        {/* "ours X" badge — on mobile drop the $ value to save horizontal space.
+            YES BUY and NO BUY render identically on the merged-book view;
+            the hover tooltip exposes the native-token + native-price for
+            NO orders so the operator can still map a displayed ask-side
+            level back to the BUY NO they actually signed.
+            $ value uses the order's NATIVE price (= real capital committed).
+            For a NO BUY at NO $0.68 displayed as YES ask $0.32, the real
+            capital deployed is 7 × $0.68 = $4.76 — but the cumulative
+            depth shown for the same level uses the YES price (level.price ×
+            tokens), so the two USDC values on this row are in DIFFERENT
+            units. Labelling the order's value with 'cap' makes the unit
+            mismatch visible: 'ours 7 · $5 cap' (real capital, native-leg
+            USDC) next to '2.7k · $858' (level cumulative, YES USDC). */}
         {isOurs && (
-          <span className={cn(
-            "relative z-10 shrink-0 text-xs font-semibold px-1.5 py-px rounded-sm",
-            isOurBid
-              ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
-              : "bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300",
-          )}>
+          <span
+            className={cn(
+              "relative z-10 shrink-0 text-xs font-semibold px-1.5 py-px rounded-sm",
+              isOurBid
+                ? "bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300"
+                : "bg-rose-100 text-rose-700 dark:bg-rose-500/20 dark:text-rose-300",
+            )}
+            title={
+              nativeToken === "NO" && nativePrice !== undefined
+                ? `Native order: BUY NO @ ${fmtCents(nativePrice)} (rendered here as YES ${side} via merged-book complement). $ shown is real capital committed (native-leg USDC).`
+                : "Real capital committed (size × placement price)."
+            }
+          >
             ours&nbsp;{fmtTokenSize(ourSize)}
             <span className="hidden sm:inline">
               &nbsp;<span className="opacity-50 font-normal text-[10px]">·</span>&nbsp;
-              <span className="opacity-75 font-normal">{fmtBookUsdc(ourSize * level.price)}</span>
+              <span className="opacity-75 font-normal">{fmtBookUsdc(ourSize * (nativePrice ?? level.price))}</span>
+              <span className="opacity-50 font-normal text-[10px] ml-0.5">cap</span>
             </span>
           </span>
         )}
@@ -492,12 +634,29 @@ function DepthLadder({
           {inZone ? "●" : ""}
         </span>
 
-        {/* cumulative size + USDC value — hide USDC column on mobile to prevent overflow */}
+        {/*
+          Per-level size + cumulative-from-best USDC. Matches Polymarket's
+          UI convention: the size on the left is THIS LEVEL only (what
+          users instinctively read next to a price), the dollar value on
+          the right is the running total walked from best to this level
+          (the at-a-glance answer to 'how much queue protection do I have
+          if an aggressor walks the book?'). Mobile drops the cumulative
+          \$ to save horizontal space — per-level size alone gives the
+          operator a sense of book shape without overflow.
+          The bar behind the row still encodes cumulative depth, so the
+          USDC label and the bar agree on what 'this far through the book'
+          means even when the displayed size is per-level.
+        */}
         <span className="relative z-10 shrink-0 text-sm text-right text-muted-foreground tabular-nums whitespace-nowrap">
-          {fmtTokenSize(level.cumulative)}
+          {fmtTokenSize(level.size)}
           <span className="hidden sm:inline">
             <span className="opacity-40 mx-0.5">·</span>
-            <span className="opacity-75">{fmtBookUsdc(level.cumulativeUsdc)}</span>
+            <span
+              className="opacity-75"
+              title="Cumulative USDC walked from best price to this level — matches the bar width behind the row."
+            >
+              {fmtBookUsdc(level.cumulativeUsdc)}
+            </span>
           </span>
         </span>
       </div>
@@ -507,57 +666,139 @@ function DepthLadder({
   return (
     <div className="rounded-md border border-border overflow-hidden text-sm">
       {/* Header — pl-7 = pl-4 row padding + w-3 dot, aligns PRICE with price text below */}
-      <div className="flex items-center justify-between pl-7 pr-2 py-1 bg-secondary/70 text-xs text-muted-foreground font-medium">
+      <div className="flex items-center justify-between pl-7 pr-4 py-1 bg-secondary/70 text-xs text-muted-foreground font-medium">
         <span>PRICE</span>
         <span>SIZE<span className="hidden sm:inline"> / $</span></span>
       </div>
 
-      {/* Asks — reversed so best ask (lowest) is closest to mid.
-          Bars grow upward: bottom row has smallest bar (best ask only),
-          top row has the largest (all ask levels summed). */}
+      {/*
+        Asks — reversed so best ask (lowest) is closest to mid.
+        Bars grow upward: bottom row has smallest bar (best ask only),
+        top row has the largest (all ask levels summed).
+
+        Zone-edge detection: walking top-to-bottom (highest price → mid)
+        the first row whose price crosses INTO the reward zone gets a
+        thin amber top-border via isZoneEdge. That visually marks where
+        ask-side rewards start — every level below it (toward mid) is
+        rewards-eligible.
+      */}
       <div className="divide-y divide-border/50">
-        {[...asks].reverse().map((level) => (
-          <LevelRow key={`ask-${level.price.toString()}`} level={level} side="ask" />
-        ))}
+        {(() => {
+          const reversedAsks = [...asks].reverse();
+          return reversedAsks.map((level, i) => {
+            const inZone = level.price > zoneLo && level.price < zoneHi;
+            const prev = i > 0 ? reversedAsks[i - 1] : undefined;
+            const prevInZone = prev !== undefined && prev.price > zoneLo && prev.price < zoneHi;
+            const isZoneEdge = i > 0 && inZone !== prevInZone;
+            return (
+              <LevelRow
+                key={`ask-${level.price.toString()}`}
+                level={level}
+                side="ask"
+                isZoneEdge={isZoneEdge}
+              />
+            );
+          });
+        })()}
       </div>
 
-      {/* Midpoint separator */}
-      <div className="flex items-center gap-2 pl-7 pr-2 py-[3px] bg-secondary/50 border-y border-border">
+      {/*
+        Midpoint separator — also surfaces per-leg queue-ahead so the
+        operator can see at a glance how much FIFO protection each
+        BUY leg actually has.
+        - 'y $X' = USDC queued ahead of our YES BUY, in YES USDC (matches
+          the level cumulative shown above on the bid side).
+        - 'n $X' = USDC queued ahead of our NO BUY, in NO USDC (the
+          unit the bot's NO-leg shield is measured in).
+        Mobile: wrap is allowed so the per-leg pair drops to a second
+        line on narrow screens; the 'zone ±' badge always sticks to the
+        right via ml-auto.
+      */}
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-7 pr-4 py-[3px] bg-secondary/50 border-y border-border">
         <span className="text-xs text-muted-foreground font-medium">mid</span>
         <span className="font-mono text-xs font-semibold">{fmtCents(mid)}</span>
-        {queueAheadUsdc > 0 && (
+        {(queueAheadUsdc > 0 || noQueueAheadUsdc > 0) && (
           <span
-            className="text-xs font-mono text-cyan-600 dark:text-cyan-400"
-            title="USDC queued ahead of our BUY at the shielded tick — the actual FIFO protection. Denominator of fill risk."
+            className="text-xs font-mono text-cyan-600 dark:text-cyan-400 inline-flex items-baseline gap-0.5"
+            title={
+              "USDC queued ahead of each BUY leg at its shielded placement tick — " +
+              "the actual FIFO protection. yes leg in YES USDC, no leg in NO USDC " +
+              "(each compared against its own per-leg shield)."
+            }
           >
-            {fmtBookUsdc(queueAheadUsdc)}&nbsp;ahead
+            <span className="text-[10px] opacity-60">y</span>
+            <span>{fmtBookUsdc(queueAheadUsdc)}</span>
+            <span className="opacity-40">·</span>
+            <span className="text-[10px] opacity-60">n</span>
+            <span>{fmtBookUsdc(noQueueAheadUsdc)}</span>
+            <span className="ml-0.5 opacity-75">ahead</span>
           </span>
         )}
         <span className="text-xs text-amber-500 ml-auto">zone ±{fmtPct(v)}</span>
       </div>
 
-      {/* Bids — best bid at top, bars grow downward as liquidity accumulates */}
+      {/*
+        Bids — best bid at top, bars grow downward as liquidity accumulates.
+
+        Zone-edge detection: walking top-to-bottom (mid → lowest price)
+        the first row whose price crosses OUT of the reward zone gets a
+        thin amber top-border. Every level above it is rewards-eligible.
+      */}
       <div className="divide-y divide-border/50">
-        {bids.map((level) => (
-          <LevelRow key={`bid-${level.price.toString()}`} level={level} side="bid" />
-        ))}
+        {bids.map((level, i) => {
+          const inZone = level.price > zoneLo && level.price < zoneHi;
+          const prev = i > 0 ? bids[i - 1] : undefined;
+          const prevInZone = prev !== undefined && prev.price > zoneLo && prev.price < zoneHi;
+          const isZoneEdge = i > 0 && inZone !== prevInZone;
+          return (
+            <LevelRow
+              key={`bid-${level.price.toString()}`}
+              level={level}
+              side="bid"
+              isZoneEdge={isZoneEdge}
+            />
+          );
+        })}
       </div>
 
-      {/* Legend */}
-      <div className="flex items-center gap-2 pl-7 pr-2 py-1 bg-secondary/30 text-xs text-muted-foreground border-t border-border">
+      {/*
+        Legend. The 'bid' and 'ask' entries get an outcome-name suffix
+        when the market has non-binary outcomes (negRisk match markets
+        with player/team names) — useful in match markets where a
+        glance at 'our bid · Ghibaudo' / 'our ask · Nedic' answers
+        'which side am I quoting on which player?' instantly. Hidden
+        on mobile to save horizontal space and for binary markets where
+        the suffix would just duplicate 'Yes'/'No'.
+      */}
+      <div className="flex items-center gap-2 pl-7 pr-4 py-1 bg-secondary/30 text-xs text-muted-foreground border-t border-border">
         <span className="flex items-center gap-1 shrink-0">
           <span className="w-[7px] h-[7px] rounded-full bg-emerald-400 inline-block" />
           <span className="hidden sm:inline">our </span>bid
+          {outcomeYes !== null && outcomeYes.toLowerCase() !== "yes" && (
+            <span className="hidden sm:inline opacity-75">· {outcomeYes}</span>
+          )}
         </span>
         <span className="flex items-center gap-1 shrink-0">
           <span className="w-[7px] h-[7px] rounded-full bg-rose-400 inline-block" />
           <span className="hidden sm:inline">our </span>ask
+          {outcomeNo !== null && outcomeNo.toLowerCase() !== "no" && (
+            <span className="hidden sm:inline opacity-75">· {outcomeNo}</span>
+          )}
         </span>
         <span className="flex items-center gap-1 shrink-0">
           <span className="text-amber-500">●</span>
           <span className="hidden sm:inline">reward </span>zone
         </span>
-        <span className="ml-auto italic shrink-0">cum. ↑</span>
+        {/*
+          Right-side legend: clarifies which number is which on the data
+          column. 'size · cum$' = per-level token size on the left,
+          cumulative-from-best USDC on the right. Mobile drops the '·
+          cum$' part since the cumulative \$ column is hidden on narrow
+          screens (the per-level size is what actually shows there).
+        */}
+        <span className="ml-auto italic shrink-0">
+          size<span className="hidden sm:inline"> · cum$</span>
+        </span>
       </div>
     </div>
   );
@@ -865,12 +1106,17 @@ function UnwindCard({
       ? Math.min(1, Math.max(0, elapsedMs / totalWindowMs))
       : null;
 
-  // Colour tone driven by time remaining. "imminent" = under 5m OR no ASK
-  // live (FAK will run on the next unwind tick regardless of the clock).
-  const noAskLive = passiveAsk === null;
+  // Colour tone driven by time remaining ONLY. The earlier rule also
+  // forced "imminent" when `passiveAsk === null`, on the (incorrect)
+  // assumption that a missing ASK meant FAK would fire on the next tick.
+  // It doesn't: the unwind engine escalates to Phase-2 only on
+  // `panic || timedOut || escalatedByEvent || subMinimumForceFak` — a
+  // transiently-missing ASK (just-filled position before the engine's
+  // first tick, mid-repost cycle, post-error retry) just gets re-posted.
+  // Painting hours-away countdowns red over that transient state was
+  // misleading; the time-budget is the real signal.
   const tone: "ok" | "warn" | "urgent" | "imminent" =
-    noAskLive ? "imminent"
-    : remainingMs < 5 * 60 * 1_000 ? "imminent"
+    remainingMs < 5 * 60 * 1_000 ? "imminent"
     : remainingMs < 15 * 60 * 1_000 ? "urgent"
     : remainingMs < 30 * 60 * 1_000 ? "warn"
     : "ok";
@@ -985,7 +1231,11 @@ function UnwindCard({
                 tone === "imminent" && "text-rose-600 dark:text-rose-400",
                 tone === "urgent"   && "text-amber-600 dark:text-amber-400",
                 tone === "warn"     && "text-amber-700 dark:text-amber-500",
-                tone === "ok"       && "text-foreground",
+                // "ok" = ≥ 30m of runway. Use the same emerald the progress
+                // bar fills to so the safe state reads as obviously safe at
+                // a glance (instead of theme-default text which can look
+                // alarming on a dark background sitting next to red labels).
+                tone === "ok"       && "text-emerald-700 dark:text-emerald-400",
               )}
             >
               {fmtDurationMs(remainingMs)}
@@ -1124,6 +1374,7 @@ function UnwindCard({
               // metric is about FIFO protection of a resting BUY, which
               // doesn't apply here. Pass 0 to hide the "$Xk ahead" chip.
               queueAheadUsdc={0}
+              noQueueAheadUsdc={0}
             />
           </div>
 
@@ -1192,7 +1443,11 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
     openOrders,
     recentTrades,
     shieldUsdc,
+    shieldUsdcNo,
     queueAheadUsdc,
+    noQueueAheadUsdc,
+    shieldYesIsFloor,
+    shieldNoIsFloor,
   } = row;
 
 
@@ -1243,17 +1498,34 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
             <MarketTitleLink title={config.title} eventSlug={config.eventSlug} />
           </CardTitle>
           <div className="flex items-center gap-1.5 shrink-0">
-            {shieldUsdc > 0 && (
+            {(shieldUsdc > 0 || shieldUsdcNo > 0) && (
               <span
                 className={cn(
-                  "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-semibold",
+                  "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-semibold whitespace-nowrap",
                   shieldMaxPct >= 100 ? "bg-rose-100 dark:bg-rose-900/40 text-rose-600 dark:text-rose-400"
                     : shieldMaxPct >= 50 ? "bg-amber-100 dark:bg-amber-900/40 text-amber-600 dark:text-amber-400"
                     : "bg-secondary text-muted-foreground",
                 )}
-                title="Depth shield — minimum queue ahead required before placing"
+                title={
+                  "Depth shield — minimum queue ahead required before placing each leg. " +
+                  "yes = YES BUY in YES USDC; no = NO BUY in NO USDC. " +
+                  "shield = max(vol_12h × multiplier, depthShieldMinUsdc); " +
+                  "the dot after each value (˙) marks which leg is currently " +
+                  "on the floor (vol-scaled term too small) vs vol-scaled."
+                }
               >
-                🛡 {fmtUsdc(shieldUsdc)}
+                🛡
+                <span className="text-[10px] opacity-60 ml-0.5">y</span>
+                {fmtUsdc(shieldUsdc)}
+                {shieldYesIsFloor === true && (
+                  <span className="text-[9px] opacity-50" title="floor binding (vol × multiplier &lt; minUsdc)">˙</span>
+                )}
+                <span className="opacity-30 mx-0.5">·</span>
+                <span className="text-[10px] opacity-60">n</span>
+                {fmtUsdc(shieldUsdcNo)}
+                {shieldNoIsFloor === true && (
+                  <span className="text-[9px] opacity-50" title="floor binding (vol × multiplier &lt; minUsdc)">˙</span>
+                )}
               </span>
             )}
             {config.eventStartTime !== null && (
@@ -1287,14 +1559,34 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
               midpoint={state?.midpoint ?? null}
               rewardsMaxSpread={config.rewardsMaxSpread}
               queueAheadUsdc={queueAheadUsdc}
+              noQueueAheadUsdc={noQueueAheadUsdc}
+              outcomeYes={config.outcomeYes}
+              outcomeNo={config.outcomeNo}
             />
 
-            <div className="flex items-center justify-between text-xs text-muted-foreground">
-              {spread !== null ? (
-                <span>Spread {fmtPct(spread.totalSpread)} · zone {fmtPct(config.rewardsMaxSpread)}</span>
-              ) : (
-                <span>Zone ±{fmtPct(config.rewardsMaxSpread)}</span>
-              )}
+            {/*
+              Below-ladder summary line. Mirrors what Polymarket's UI shows
+              under its book ('Last: 31¢ · Spread: 1¢') so the operator gets
+              best-bid / best-ask / spread / zone at a glance without having
+              to read the ladder rows. flex-wrap so on narrow screens the
+              right-hand trigger+timestamp drops to a second line cleanly.
+            */}
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+              <span className="tabular-nums">
+                {spread !== null ? (
+                  <>
+                    <span className="text-emerald-600 dark:text-emerald-400">{fmtCents(spread.bidPrice)}</span>
+                    <span className="opacity-40 mx-0.5">/</span>
+                    <span className="text-rose-600 dark:text-rose-400">{fmtCents(spread.askPrice)}</span>
+                    <span className="opacity-40 mx-1">·</span>
+                    <span>sp {fmtPct(spread.totalSpread)}</span>
+                    <span className="opacity-40 mx-1">·</span>
+                    <span>zone {fmtPct(config.rewardsMaxSpread)}</span>
+                  </>
+                ) : (
+                  <span>zone ±{fmtPct(config.rewardsMaxSpread)}</span>
+                )}
+              </span>
               <span className="tabular-nums">
                 {spread !== null && (
                   <span className="mr-1.5">

@@ -162,6 +162,110 @@ export function effectiveWindowSec(
 
 // ── Queue-relative scoring ───────────────────────────────────────────
 
+// ── Ask-side mirror (NO BUY / two-sided quoting) ────────────────────────────
+//
+// Two-sided quoting means we have a NO BUY resting at the same time as the
+// YES BUY. Fills on the NO BUY come from the symmetric flow:
+//
+//   1. NO  taker-SELL — directly hits the NO bid at price q.
+//   2. YES taker-BUY  — hits YES ask at price p, which under merged-book
+//                       matching equals NO bid at (1 − p).
+//
+// Same math, mirrored asset/side combinations, native NO prices instead of
+// YES. Notional is summed in NO USDC (price × tokens) so it's apples-to-
+// apples with the NO-side shield (which is also denominated in NO USDC, see
+// the asymmetric-market regression test at tests/pure/shield-side.test.ts).
+
+/**
+ * A trade after side/asset filtering that consumed NO-bid (= YES-ask)
+ * liquidity, with its price normalised into NO-equivalent units (so a YES
+ * BUY at 0.86 becomes NO-side 0.14).
+ */
+export type AskConsumingTrade = {
+  /** Effective NO-side price of the level that was consumed. */
+  noPrice: number;
+  size: number;
+  timestampSec: number;
+};
+
+/**
+ * Keep only trades that consumed NO-bid-side (= YES-ask-side) liquidity.
+ *
+ *   • NO  taker-SELL — directly hit the NO bid book at price q.
+ *   • YES taker-BUY  — hits YES ask at price p ≡ NO bid at (1 − p).
+ *
+ * Mirror of `filterBidConsumingTrades`. Same drop rules (malformed prices/
+ * sizes, wrong direction, unrelated tokens, degenerate prices).
+ */
+export function filterAskConsumingTrades(
+  trades: ReadonlyArray<RawFillRiskTrade>,
+  yesTokenId: string,
+  noTokenId: string,
+): ReadonlyArray<AskConsumingTrade> {
+  const out: AskConsumingTrade[] = [];
+  for (const t of trades) {
+    if (!(t.size > 0) || !(t.price > 0) || !isFinite(t.timestampSec)) continue;
+
+    if (t.asset === noTokenId && t.side === "SELL") {
+      out.push({ noPrice: t.price, size: t.size, timestampSec: t.timestampSec });
+    } else if (t.asset === yesTokenId && t.side === "BUY") {
+      // Merged book: YES ask at p ≡ NO bid at (1 − p).
+      // Skip degenerate prices (p = 1 ⇒ noPrice = 0).
+      const noPrice = 1 - t.price;
+      if (noPrice > 0) {
+        out.push({ noPrice, size: t.size, timestampSec: t.timestampSec });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Sum (size × noPrice) NO-USDC notional of ask-consuming trades within the
+ * last `windowSec` seconds. Mirror of `sumBidConsumingNotional`; the only
+ * difference is that the price is summed in the consumed side's native
+ * (NO) price space, which keeps the result comparable to the NO-side
+ * shield value.
+ */
+export function sumAskConsumingNotional(
+  trades: ReadonlyArray<AskConsumingTrade>,
+  windowSec: number,
+  nowSec: number = Date.now() / 1000,
+): number {
+  if (windowSec <= 0) return 0;
+  const cutoff = nowSec - windowSec;
+  let total = 0;
+  for (const t of trades) {
+    if (t.timestampSec >= cutoff) {
+      total += t.noPrice * t.size;
+    }
+  }
+  return total;
+}
+
+/**
+ * Convert an ask-consuming trade slice into queue-eats per hour, denominated
+ * in NO-side USDC. Mirror of `computeFillRiskQueueEatsPerHour` for the NO
+ * BUY leg. `queueAheadUsdc` must be in NO-side USDC (computed from the
+ * mirrored book) so the ratio is unitless / comparable to the bid-side rate.
+ */
+export function computeFillRiskQueueEatsPerHourAsk(
+  trades: ReadonlyArray<AskConsumingTrade>,
+  windowSec: number,
+  queueAheadUsdc: number,
+  nowSec: number = Date.now() / 1000,
+): number {
+  if (windowSec <= 0) return 0;
+  const notional = sumAskConsumingNotional(trades, windowSec, nowSec);
+  if (notional <= 0) return 0;
+  const effective = effectiveWindowSec(trades, windowSec, nowSec);
+  if (effective <= 0) return 0;
+  const notionalPerHour = notional / (effective / 3600);
+  return notionalPerHour / Math.max(1, queueAheadUsdc);
+}
+
+// ── Queue-relative scoring (bid side — kept first for backwards compat) ─────
+
 /**
  * Convert a bid-consuming trade slice into queue-eats per hour over a given
  * window — a single number that captures fill pressure on our resting BUY

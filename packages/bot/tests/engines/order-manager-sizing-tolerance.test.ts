@@ -70,8 +70,13 @@ function makeMarketConfig(allocatedCapital: number) {
     maxPosition: 100_000,
     eventStartTime: null,
     eventSlug: null,
+    outcomeYes: null,
+    outcomeNo: null,
     volume24h: 10_000,
     bidVol12h: 0,      // shield = depthShieldMinUsdc (100) only
+    askVol12h: 0,      // ask shield = depthShieldMinUsdc (100) only
+    noQueueAheadUsdc: 0,
+    shieldUsdcNo: 100,
     depthBidUsdc: 50_000,
     depthAskUsdc: 50_000,
     queueAheadUsdc: 0,
@@ -158,6 +163,11 @@ function buildHarness(tolerancePct: number, allocatedCapital: number, restingSiz
     lp: {
       depthShieldMultiplier: 0.001, // tiny multiplier so bidVol12h=0 doesn't block
       depthShieldMinUsdc: 100,
+      // Disable NO-side for this test suite — these tests exercise
+      // single-order tolerance matching and only mount a YES-side resting
+      // order in the state fixture. With askSideCapitalRatio > 0 the
+      // reconciler would see a missing NO BUY and trigger cancel+replace.
+      askSideCapitalRatio: 0,
       dumpMinFillRatio: 0.5,
       dumpFakTimeout: 5000,
       minAcceptablePrice: 0.05,

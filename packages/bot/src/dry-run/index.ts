@@ -138,6 +138,7 @@ async function main(): Promise<void> {
     depthShieldMultiplier: config.lp.depthShieldMultiplier,
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
     stopLossThreshold: config.unwind.stopLossThreshold,
+    askSideCapitalRatio: config.lp.askSideCapitalRatio,
     log: log.child("rewards"),
   });
 

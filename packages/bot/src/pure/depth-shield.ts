@@ -7,6 +7,66 @@
  * the scanner pre-filter (flat CLOB snapshot array).
  */
 
+// ─── Book Mirroring ──────────────────────────────────────────────────
+//
+// Polymarket's matching engine runs a single merged order book per market;
+// calling `get_order_book(yesTokenId)` returns it expressed in YES prices,
+// and `get_order_book(noTokenId)` returns the same liquidity mirrored into
+// NO prices (NO_price = 1 − YES_price, bids ↔ asks swapped).
+//
+// We fetch the YES view only and derive the NO view locally. Running the
+// same bid-side shield / depth / share-factor functions on the mirrored
+// book gives us the correct NO-side result without any code duplication.
+
+export type Level = { readonly price: number; readonly size: number };
+export type Book = { readonly bids: ReadonlyArray<Level>; readonly asks: ReadonlyArray<Level> };
+export type BookMap = {
+  readonly bids: ReadonlyMap<number, number>;
+  readonly asks: ReadonlyMap<number, number>;
+};
+
+/**
+ * Mirror an array-form book (as returned by POST /book / scanner snapshots)
+ * into its complementary view.
+ *
+ *   out.bids = old.asks, prices mapped through p → snap(1 − p), sorted descending
+ *   out.asks = old.bids, prices mapped through p → snap(1 − p), sorted ascending
+ *
+ * Sizes are preserved — an ask of 100 tokens at 0.48 on YES becomes a bid of
+ * 100 tokens at 0.52 on NO. The level count is preserved exactly (no merging
+ * of zero-size levels; those are dropped upstream if present).
+ *
+ * The caller passes `tickSize` so we can `snapPrice` the mirrored values and
+ * avoid float drift (1 − 0.48 computed in float is not exactly 0.52 at every
+ * tick size).
+ */
+export function mirrorBook(book: Book, tickSize: number): Book {
+  const newBids = book.asks
+    .map((l) => ({ price: snapPrice(1 - l.price, tickSize), size: l.size }))
+    .sort((a, b) => b.price - a.price);
+  const newAsks = book.bids
+    .map((l) => ({ price: snapPrice(1 - l.price, tickSize), size: l.size }))
+    .sort((a, b) => a.price - b.price);
+  return { bids: newBids, asks: newAsks };
+}
+
+/**
+ * Mirror a Map-form book (as produced by the data-feed engine's live WS
+ * cache) into its complementary view. Same semantics as `mirrorBook`; same
+ * snap-to-tick. Kept separate so callers don't pay array⇄map conversion.
+ */
+export function mirrorBookMap(book: BookMap, tickSize: number): BookMap {
+  const newBids = new Map<number, number>();
+  const newAsks = new Map<number, number>();
+  for (const [price, size] of book.asks) {
+    newBids.set(snapPrice(1 - price, tickSize), size);
+  }
+  for (const [price, size] of book.bids) {
+    newAsks.set(snapPrice(1 - price, tickSize), size);
+  }
+  return { bids: newBids, asks: newAsks };
+}
+
 // ─── Primitives ──────────────────────────────────────────────────────
 
 /**
@@ -102,15 +162,30 @@ export type ShieldWalkResult =
   | { satisfied: false; cumulativeUsdc: number };
 
 /**
- * Walk bid levels from `bestBid` downward within the rewards zone,
- * accumulating USDC (tokens × price) at each level. Returns the price
- * where the shield threshold is met, or `satisfied: false` if it can't
- * be met within the zone.
- *
- * Includes size at the target level — those tokens arrived before ours
- * in FIFO order and shield us just as well as better-priced orders.
+ * The side of the order book we're walking. "bid" steps downward from
+ * bestBid (BUY placement — depth behind our bid); "ask" steps upward from
+ * bestAsk (SELL placement — depth behind our ask). The math is identical
+ * on both sides — only the step direction and starting price differ.
  */
-export function walkBidsForShield(
+export type BookSide = "bid" | "ask";
+
+/**
+ * Walk one side of the book from `bestBid`/`bestAsk` outward within the
+ * rewards zone, accumulating USDC (tokens × price) at each level. Returns
+ * the price where the shield threshold is met, or `satisfied: false` if it
+ * can't be met within the zone.
+ *
+ * Includes size at the target level — those tokens arrived before ours in
+ * FIFO order and shield us just as well as better-priced orders.
+ *
+ * Parameterised by `side`:
+ *   • "bid" — start at bestBid, step -tick per iteration (deeper into the
+ *     bid stack, closer to 0).
+ *   • "ask" — start at bestAsk, step +tick per iteration (deeper into the
+ *     ask stack, closer to 1).
+ */
+export function walkSideForShield(
+  side: BookSide,
   bestBid: number,
   bestAsk: number,
   tickSize: number,
@@ -119,8 +194,10 @@ export function walkBidsForShield(
   lookup: DepthLookup,
 ): ShieldWalkResult {
   const maxTicks = rewardsBoundaryTicks(bestBid, bestAsk, tickSize, rewardsMaxSpread);
+  const startPrice = side === "bid" ? bestBid : bestAsk;
+  const stepDirection = side === "bid" ? -1 : +1;
 
-  let price = bestBid;
+  let price = startPrice;
   let cumulativeUsdc = 0;
 
   for (let i = 0; i <= maxTicks; i++) {
@@ -130,16 +207,31 @@ export function walkBidsForShield(
     if (cumulativeUsdc >= shieldUsdc) {
       return { satisfied: true, price: snapped, cumulativeUsdc };
     }
-    if (i < maxTicks) price = snapPrice(price - tickSize, tickSize);
+    if (i < maxTicks) price = snapPrice(price + stepDirection * tickSize, tickSize);
   }
 
   return { satisfied: false, cumulativeUsdc };
 }
 
 /**
- * Walk ask levels from `bestAsk` upward within the rewards zone,
- * accumulating USDC. Returns the price where the shield threshold is
- * met, or the deepest price within the zone if it can't be fully met.
+ * Back-compat alias — walk the bid side. Prefer `walkSideForShield("bid", ...)`.
+ */
+export function walkBidsForShield(
+  bestBid: number,
+  bestAsk: number,
+  tickSize: number,
+  rewardsMaxSpread: number,
+  shieldUsdc: number,
+  lookup: DepthLookup,
+): ShieldWalkResult {
+  return walkSideForShield("bid", bestBid, bestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup);
+}
+
+/**
+ * Back-compat alias for the unwind engine — walks asks and always returns
+ * a price (falls back to the deepest reachable level when the shield can't
+ * be fully satisfied). Prefer `walkSideForShield("ask", ...)` which carries
+ * the `satisfied` discriminator explicitly.
  */
 export function walkAsksForShield(
   bestBid: number,
@@ -149,22 +241,12 @@ export function walkAsksForShield(
   shieldUsdc: number,
   lookup: DepthLookup,
 ): { price: number; cumulativeUsdc: number } {
+  const result = walkSideForShield("ask", bestBid, bestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup);
+  if (result.satisfied) return { price: result.price, cumulativeUsdc: result.cumulativeUsdc };
+  // Deepest reachable level within the zone — bestAsk + maxTicks × tick.
   const maxTicks = rewardsBoundaryTicks(bestBid, bestAsk, tickSize, rewardsMaxSpread);
-
-  let price = bestAsk;
-  let cumulativeUsdc = 0;
-
-  for (let i = 0; i <= maxTicks; i++) {
-    const snapped = snapPrice(price, tickSize);
-    const tokens = lookup(snapped);
-    cumulativeUsdc += tokens * price;
-    if (cumulativeUsdc >= shieldUsdc) {
-      return { price: snapped, cumulativeUsdc };
-    }
-    if (i < maxTicks) price = snapPrice(price + tickSize, tickSize);
-  }
-
-  return { price: snapPrice(price, tickSize), cumulativeUsdc };
+  const deepest = snapPrice(bestAsk + maxTicks * tickSize, tickSize);
+  return { price: deepest, cumulativeUsdc: result.cumulativeUsdc };
 }
 
 // ─── High-Level Placement Functions ──────────────────────────────────
@@ -288,9 +370,28 @@ export function computeQueueAheadUsdc(
 }
 
 /**
- * Scanner pre-filter: can the BUY-side depth shield be satisfied within
- * the rewards zone? Thin wrapper around `walkBidsForShield` that returns
- * a boolean.
+ * Scanner pre-filter: can a depth shield on `side` be satisfied within
+ * the rewards zone? Thin wrapper around `walkSideForShield` that returns
+ * a boolean. Use `side="bid"` for BUY placements (YES BUY or mirrored-NO
+ * BUY — in both cases we're a resting bid on a merged book view) and
+ * `side="ask"` for SELL placements.
+ */
+export function canSatisfyShield(
+  side: BookSide,
+  bestBid: number,
+  bestAsk: number,
+  tickSize: number,
+  rewardsMaxSpread: number,
+  shieldUsdc: number,
+  lookup: DepthLookup,
+): boolean {
+  if (shieldUsdc <= 0) return true;
+  const result = walkSideForShield(side, bestBid, bestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup);
+  return result.satisfied;
+}
+
+/**
+ * Back-compat alias — prefer `canSatisfyShield("bid", ...)`.
  */
 export function canSatisfyBidShield(
   bestBid: number,
@@ -300,11 +401,110 @@ export function canSatisfyBidShield(
   shieldUsdc: number,
   lookup: DepthLookup,
 ): boolean {
-  if (shieldUsdc <= 0) return true;
-  const result = walkBidsForShield(
-    bestBid, bestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup,
-  );
-  return result.satisfied;
+  return canSatisfyShield("bid", bestBid, bestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup);
+}
+
+// ─── Q / Q_min helpers ───────────────────────────────────────────────
+
+/**
+ * Our LP Q contribution on one bid-oriented view of the merged book.
+ *
+ *   q = rewardScoreWeight(v, |midpoint − placementPrice|) × (capital / placementPrice)
+ *
+ * "Bid-oriented" means the caller passes levels that are sorted descending
+ * by price, with `bestBid` at `levels[0]`. For YES BUYs, pass the YES book's
+ * bids and the original bestBid/bestAsk. For NO BUYs, pass the *mirrored*
+ * book's bids (= YES asks flipped via p → 1−p) and the NO-space best prices
+ * (noBestBid = 1 − yesBestAsk). The same math handles both cases.
+ */
+export type QContribution = Readonly<{
+  /** Reward-weighted Q = weight × tokens */
+  q: number;
+  /** Shielded placement price in the side's native price space */
+  placementPrice: number;
+  /** Token count we would place at that price */
+  tokens: number;
+}>;
+
+export function computeOurSideQ(
+  bids: ReadonlyArray<Level>,
+  bestBid: number,
+  bestAsk: number,
+  tickSize: number,
+  rewardsMaxSpread: number,
+  shieldUsdc: number,
+  capitalUsdc: number,
+): QContribution {
+  if (bids.length === 0 || capitalUsdc <= 0 || rewardsMaxSpread <= 0) {
+    return { q: 0, placementPrice: 0, tokens: 0 };
+  }
+  const v = rewardsMaxSpread;
+  const midpoint = (bestBid + bestAsk) / 2;
+  const lookup = lookupFromArray(bids, tickSize);
+
+  // Simulate the depth shield walk to find where our order actually lands.
+  // Using bestBid directly would be wrong: a 2¢ spread in a 2.5¢ zone
+  // gives score weight 0.36 at bestBid but only 0.04 one tick back — a 9×
+  // error that would badly overstate our market share.
+  const placementPrice =
+    shieldedBidPrice(bestBid, bestBid, bestAsk, tickSize, v, shieldUsdc, lookup)
+    ?? bestBid; // null = shield unsatisfied; caller's responsibility to pre-check
+
+  const s = midpoint - placementPrice;
+  const weight = rewardScoreWeight(v, s);
+  const tokens = capitalUsdc / placementPrice;
+  return { q: weight * tokens, placementPrice, tokens };
+}
+
+/**
+ * Sum existing-LP Q contribution over all levels inside the rewards zone
+ * on one side of the book.
+ *
+ *   Q_side = Σ rewardScoreWeight(v, s_p) × size_p   for each level p in zone
+ *
+ * The `side` parameter controls how distance from midpoint is computed:
+ *   • "bid" — s = midpoint − price (levels below mid, sorted descending).
+ *   • "ask" — s = price − midpoint (levels above mid, sorted ascending).
+ *
+ * Iteration short-circuits when `s ≥ v` because the caller's levels are
+ * sorted — once we cross the zone boundary on the walk, all subsequent
+ * levels are also outside the zone.
+ */
+export function computeExistingSideQ(
+  side: BookSide,
+  levels: ReadonlyArray<Level>,
+  midpoint: number,
+  rewardsMaxSpread: number,
+): number {
+  if (rewardsMaxSpread <= 0) return 0;
+  const v = rewardsMaxSpread;
+  let Q = 0;
+  for (const lvl of levels) {
+    const s = side === "bid" ? midpoint - lvl.price : lvl.price - midpoint;
+    if (s < 0) continue; // skip anomalies (bid above mid / ask below mid)
+    if (s >= v) break;   // outside rewards zone
+    Q += rewardScoreWeight(v, s) * lvl.size;
+  }
+  return Q;
+}
+
+/**
+ * Polymarket's per-LP Q_min formula with single-sided penalty constant c=3.
+ *
+ *   Q_min = max( min(Q_one, Q_two),  max(Q_one, Q_two) / c )
+ *
+ * - Balanced two-sided (Q_one ≈ Q_two): Q_min = Q_one = Q_two.
+ * - One-sided (e.g. Q_two = 0):          Q_min = Q_one / c = Q_one / 3.
+ *
+ * Applied to individual LPs to score their reward share, and (as an
+ * aggregate approximation) to the pool of other LPs to estimate our
+ * dilution denominator. See computeMarketShareFactor for the aggregate
+ * approximation rationale.
+ */
+export const SINGLE_SIDED_PENALTY = 3;
+
+export function qMin(q1: number, q2: number, c: number = SINGLE_SIDED_PENALTY): number {
+  return Math.max(Math.min(q1, q2), Math.max(q1, q2) / c);
 }
 
 // ─── Rewards Scoring ─────────────────────────────────────────────────
@@ -439,8 +639,18 @@ export function computeZoneAskDepthUsdc(
  * @param liveBestAsk       Best ask price from the live CLOB book.
  * @param tickSize          Market tick size (e.g. 0.01).
  * @param rewardsMaxSpread  Rewards zone half-width in price units (e.g. 0.025).
- * @param shieldUsdc        Depth shield threshold in USDC.
- * @param capitalUsdc       Our capital allocated to this market in USDC.
+ * @param shieldUsdcYes     Depth shield threshold for the YES BUY leg, in USDC.
+ *   Sized off `bidVol12h × multiplier`. Drives the YES leg's `shieldedBidPrice`
+ *   placement walk, exactly matching what the order-manager will quote.
+ * @param shieldUsdcNo      Depth shield threshold for the NO BUY leg, in
+ *   NO-side USDC. Sized off `askVol12h × multiplier`. Drives the NO leg's
+ *   walk on the mirrored book. Must be passed independently because the same
+ *   physical level produces very different USDC values in YES vs NO price
+ *   space (3,100 tokens × $0.87 = $2,697 YES vs × $0.13 = $403 NO) — sharing
+ *   one shield across both legs would diverge from the runtime placement
+ *   on every asymmetric market.
+ * @param yesCapitalUsdc    Capital allocated to the YES BUY leg in USDC.
+ * @param noCapitalUsdc     Capital allocated to the NO BUY leg in USDC.
  * @param orderAlreadyInBook
  *   Pass `true` when this market is already active and our order is already
  *   present in the `bids` snapshot. In that case `bidExistingQ` already contains
@@ -456,8 +666,10 @@ export function computeMarketShareFactor(
   liveBestAsk: number,
   tickSize: number,
   rewardsMaxSpread: number,
-  shieldUsdc: number,
-  capitalUsdc: number,
+  shieldUsdcYes: number,
+  shieldUsdcNo: number,
+  yesCapitalUsdc: number,
+  noCapitalUsdc: number,
   orderAlreadyInBook = false,
 ): number {
   if (bids.length === 0) return 1;
@@ -465,91 +677,60 @@ export function computeMarketShareFactor(
   if (v <= 0) return 1;
 
   const midpoint = (liveBestBid + liveBestAsk) / 2;
-  const lookup = lookupFromArray(bids, tickSize);
 
-  // Simulate the depth shield walk to find where our order actually lands.
-  // Using liveBestBid directly would be wrong: a 2¢ spread in a 2.5¢ zone
-  // gives score weight 0.36 at bestBid but only 0.04 one tick back — a 9×
-  // error that would badly overstate our market share.
-  const placementPrice =
-    shieldedBidPrice(liveBestBid, liveBestBid, liveBestAsk, tickSize, v, shieldUsdc, lookup)
-    ?? liveBestBid; // null = shield unsatisfied; canSatisfyBidShield guard catches this
-
-  const s_our = midpoint - placementPrice;
-  const ourWeight = rewardScoreWeight(v, s_our);
-  const ourQ = ourWeight * (capitalUsdc / placementPrice);
-
-  // Sum existing LP Q over all BID levels inside the rewards zone.
-  // Bids are sorted descending by price, so s_p grows as we iterate;
-  // break as soon as we reach the zone boundary (s_p >= v).
-  let bidExistingQ = 0;
-  for (const lvl of bids) {
-    const s_p = midpoint - lvl.price;
-    if (s_p < 0) continue; // bid above midpoint — unexpected, skip
-    if (s_p >= v) break;   // outside rewards zone
-    bidExistingQ += rewardScoreWeight(v, s_p) * lvl.size;
-  }
-
-  // Sum existing LP Q over all YES ASK levels inside the rewards zone.
-  // Asks are sorted ascending by price, so s_p grows as we iterate;
-  // break as soon as we reach the zone boundary (s_p >= v).
-  let askExistingQ = 0;
-  for (const lvl of asks) {
-    const s_p = lvl.price - midpoint;
-    if (s_p < 0) continue; // ask below midpoint — unexpected, skip
-    if (s_p >= v) break;   // outside rewards zone
-    askExistingQ += rewardScoreWeight(v, s_p) * lvl.size;
-  }
-
-  // Apply the Polymarket Q_min formula to the aggregate book.
+  // ── Our two-sided contribution ─────────────────────────────────────
   //
-  // Per-LP: Q_min_j = max(min(Q_one_j, Q_two_j), max(Q_one_j, Q_two_j) / c)
-  //   where c = 3 (single-sided penalty constant).
-  //
-  // Applied to aggregate sums (equivalent when all LPs share the same
-  // Q_two/Q_one ratio, a necessary approximation without per-LP data):
-  //
-  //   pool_Q ≈ max(min(bidExistingQ, askExistingQ), max(bidExistingQ, askExistingQ) / 3)
-  //
-  // Why this matters:
-  //   • Balanced book (bid_Q ≈ ask_Q) → existing LPs are two-sided → pool_Q = bid_Q
-  //   • Imbalanced book (bid_Q >> ask_Q) → existing LPs are one-sided → pool_Q = bid_Q / 3
-  //
-  // Example — Galarneau (bid_Q=1602, ask_Q=43):
-  //   Old formula (bid+ask): pool = 1645 → share = 23%  (badly wrong)
-  //   Q_min formula:         pool = 534  → share = 48%  (correct: > 41% Polymarket min)
-  //   Polymarket LP portal shows 41% for their 1000-share minimum; we deploy more capital
-  //   so our share is proportionally higher. ✓
-  if (ourQ <= 0) return 0;
-
-  // Unified denominator: compute the Q_min-adjusted pool of *other* LPs and
-  // add our own Q as a two-sided entrant.
-  //
-  // When `orderAlreadyInBook=true`, our order is counted inside `bidExistingQ`
-  // (the book snapshot includes it). Subtract it first so `bidExistingQ_other`
-  // reflects only the competition. Then the Q_min penalty is applied to the
-  // other-LP aggregate just like the FRESH case, and `+ ourQ` adds us back.
-  //
-  // This keeps FRESH and ACTIVE algebraically consistent:
-  //   share = ourQ / (pool_Q_other + ourQ)
-  //
-  // PRIOR BUG: the ACTIVE branch used `max(bidExistingQ, askExistingQ)` as the
-  // denominator, skipping the 1/3 single-sided penalty. That penalty only
-  // "cancels between numerator and denominator" when bid_Q ≈ ask_Q (balanced
-  // book). On one-sided books — typical of LP-reward sports / politics markets
-  // — the ACTIVE denominator ran ~3× larger than FRESH, so a market's
-  // composite score collapsed ~65–70% the instant it was activated. The
-  // scanner then dropped it from the top-N on the next scan, the order was
-  // cancelled, the market re-qualified under the FRESH branch, and the loop
-  // repeated every few minutes (observed live as the 10→6→10 slot flapping).
-  const SINGLE_SIDED_PENALTY = 3;
-  const bidExistingQOther = orderAlreadyInBook
-    ? Math.max(0, bidExistingQ - ourQ)
-    : bidExistingQ;
-  const poolQOther = Math.max(
-    Math.min(bidExistingQOther, askExistingQ),
-    Math.max(bidExistingQOther, askExistingQ) / SINGLE_SIDED_PENALTY,
+  // BUY YES lands on the YES bid side; BUY NO lands on the YES ask side
+  // via the complement (NO bid at p ≡ YES ask at 1−p). Run the same
+  // bid-side Q computation on the mirrored book for the NO side, with
+  // each leg's own shield so the simulated placement matches the runtime.
+  const ourYesQ = computeOurSideQ(
+    bids, liveBestBid, liveBestAsk, tickSize, v, shieldUsdcYes, yesCapitalUsdc,
+  );
+  const noBook = mirrorBook({ bids, asks }, tickSize);
+  const noBestBid = snapPrice(1 - liveBestAsk, tickSize);
+  const noBestAsk = snapPrice(1 - liveBestBid, tickSize);
+  const ourNoQ = computeOurSideQ(
+    noBook.bids, noBestBid, noBestAsk, tickSize, v, shieldUsdcNo, noCapitalUsdc,
   );
 
-  return ourQ / (poolQOther + ourQ);
+  // Our Q_min under the Polymarket LP formula. A balanced two-sided entry
+  // returns the full min(Q_bid, Q_ask); a one-sided entry is penalised by
+  // the single-sided factor (1/3).
+  const ourQMin = qMin(ourYesQ.q, ourNoQ.q);
+  if (ourQMin <= 0) return 0;
+
+  // ── Pool Q from existing LPs (aggregate approximation) ─────────────
+  //
+  // Per-LP: Q_min_j = max(min(Q_one_j, Q_two_j), max(Q_one_j, Q_two_j) / 3)
+  //
+  // We approximate the aggregate pool using the same formula applied to
+  // the summed per-side Q (equivalent when all LPs share the same
+  // Q_two/Q_one ratio — a necessary approximation since we can't see
+  // per-LP orders). In practice:
+  //   • Balanced book (bid_Q ≈ ask_Q) → other LPs are two-sided → pool = bid_Q
+  //   • Imbalanced book (bid_Q >> ask_Q) → other LPs are one-sided → pool = bid_Q / 3
+  //
+  // When `orderAlreadyInBook=true`, our BUY YES is counted inside
+  // `bidExistingQ` and our BUY NO (as a YES ask via complement) is counted
+  // inside `askExistingQ`. We subtract our contributions so `poolQOther`
+  // reflects only the competition; then `+ ourQMin` below adds us back
+  // under the correct two-sided crediting formula.
+  const bidExistingQ = computeExistingSideQ("bid", bids, midpoint, v);
+  const askExistingQ = computeExistingSideQ("ask", asks, midpoint, v);
+
+  const bidExistingQOther = orderAlreadyInBook
+    ? Math.max(0, bidExistingQ - ourYesQ.q)
+    : bidExistingQ;
+  const askExistingQOther = orderAlreadyInBook
+    ? Math.max(0, askExistingQ - ourNoQ.q)
+    : askExistingQ;
+
+  const poolQOther = qMin(bidExistingQOther, askExistingQOther);
+
+  //   share = our_Q_min / (pool_Q_other + our_Q_min)
+  //
+  // Algebraically consistent whether we're a fresh entrant or already in
+  // the book — the subtraction above normalises the two cases.
+  return ourQMin / (poolQOther + ourQMin);
 }

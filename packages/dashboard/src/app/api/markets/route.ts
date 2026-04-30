@@ -39,9 +39,11 @@ export async function GET(): Promise<Response> {
       min_order_size: number | null;
       volume_24h: string;
       bid_vol_12h: string | null;
+      ask_vol_12h: string | null;
       depth_bid_usdc: string | null;
       depth_ask_usdc: string | null;
       queue_ahead_usdc: string | null;
+      no_queue_ahead_usdc: string | null;
       fill_risk: string | null;
       market_share_factor: string | null;
       expected_daily_reward: string | null;
@@ -49,6 +51,10 @@ export async function GET(): Promise<Response> {
       dump_cost_per_day: string | null;
       fee_cost_per_day: string | null;
       composite_score: string | null;
+      shield_usdc: string | null;
+      shield_usdc_no: string | null;
+      shield_failed_side: string | null;
+      dump_book_failed_side: string | null;
     }>(sql`
       SELECT
         sc.scanned_at,
@@ -72,16 +78,22 @@ export async function GET(): Promise<Response> {
         sc.min_order_size,
         COALESCE(sc.volume_24h, 0) AS volume_24h,
         sc.bid_vol_12h,
+        sc.ask_vol_12h,
         sc.depth_bid_usdc,
         sc.depth_ask_usdc,
         sc.queue_ahead_usdc,
+        sc.no_queue_ahead_usdc,
         sc.fill_risk,
         sc.market_share_factor,
         sc.expected_daily_reward,
         sc.expected_fills_per_day,
         sc.dump_cost_per_day,
         sc.fee_cost_per_day,
-        sc.composite_score
+        sc.composite_score,
+        sc.shield_usdc,
+        sc.shield_usdc_no,
+        sc.shield_failed_side,
+        sc.dump_book_failed_side
       FROM scanner_candidates sc
       LEFT JOIN market_configs mc ON mc.market_id = sc.market_id
       WHERE sc.scanned_at = (SELECT MAX(scanned_at) FROM scanner_candidates)
@@ -95,6 +107,17 @@ export async function GET(): Promise<Response> {
     const scannedAt = rows[0]!.scanned_at;
 
     const toNum = (v: string | null): number | null => (v === null ? null : Number(v));
+
+    // Validate shield_failed_side / dump_book_failed_side against the known
+    // union to avoid leaking unexpected text values into the UI. The bot
+    // writes one of these four possibilities, but a manual DB edit (or a
+    // future writer that doesn't share the constraint) shouldn't break the
+    // dashboard. Anything else collapses to null — same as a row that
+    // pre-dates the column.
+    const toFailedSide = (v: string | null): "bid" | "ask" | "both" | null => {
+      if (v === "bid" || v === "ask" || v === "both") return v;
+      return null;
+    };
 
     const candidates = rows.map((r) => ({
       rank: r.rank,
@@ -111,9 +134,11 @@ export async function GET(): Promise<Response> {
       minOrderSize: r.min_order_size ?? null,
       volume24h: Number(r.volume_24h),
       bidVol12h: toNum(r.bid_vol_12h),
+      askVol12h: toNum(r.ask_vol_12h),
       depthBidUsdc: toNum(r.depth_bid_usdc),
       depthAskUsdc: toNum(r.depth_ask_usdc),
       queueAheadUsdc: toNum(r.queue_ahead_usdc),
+      noQueueAheadUsdc: toNum(r.no_queue_ahead_usdc),
       fillRisk: toNum(r.fill_risk),
       marketShareFactor: toNum(r.market_share_factor),
       expectedDailyReward: toNum(r.expected_daily_reward),
@@ -121,6 +146,10 @@ export async function GET(): Promise<Response> {
       dumpCostPerDay: toNum(r.dump_cost_per_day),
       feeCostPerDay: toNum(r.fee_cost_per_day),
       compositeScore: toNum(r.composite_score),
+      shieldUsdc: toNum(r.shield_usdc),
+      shieldUsdcNo: toNum(r.shield_usdc_no),
+      shieldFailedSide: toFailedSide(r.shield_failed_side),
+      dumpBookFailedSide: toFailedSide(r.dump_book_failed_side),
     }));
 
     return NextResponse.json({ scannedAt, candidates });

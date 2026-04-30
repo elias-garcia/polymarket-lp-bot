@@ -5,18 +5,20 @@ import type { HttpGammaAdapter, GammaClobLikeMarket } from "./http-gamma";
 import type { OrderbookLevel } from "../domain/market";
 import type { Hex } from "viem";
 import { z } from "zod";
+import type { BookSide } from "../pure/depth-shield";
 import {
   computeShieldThreshold,
   lookupFromArray,
-  canSatisfyBidShield as canSatisfyBidShieldPure,
+  canSatisfyShield as canSatisfyShieldPure,
   computeZoneBidDepthUsdc,
   computeZoneAskDepthUsdc,
   computeMarketShareFactor,
-  computeQueueAheadUsdc,
   rewardsBoundaryTicks,
-  shieldedBidPrice,
+  mirrorBook,
+  snapPrice,
 } from "../pure/depth-shield";
 import { hasSufficientDumpLiquidity, stripBotBuyOrder } from "../pure/dump";
+import { computeQueueAheadOnSide } from "../pure/queue-ahead";
 import { isMidpointSafeToQuote } from "../pure/lp-spread";
 import {
   hasRewardsMinSize,
@@ -37,8 +39,12 @@ import {
   filterBidConsumingTrades,
   sumBidConsumingNotional,
   computeFillRiskQueueEatsPerHour,
+  filterAskConsumingTrades,
+  sumAskConsumingNotional,
+  computeFillRiskQueueEatsPerHourAsk,
   type RawFillRiskTrade,
   type BidConsumingTrade,
+  type AskConsumingTrade,
 } from "../pure/fill-risk";
 
 /**
@@ -407,10 +413,21 @@ export type SkippedMarket = {
    * volume24h/2 when the fetch failed entirely.
    */
   bidVol12h?: number;
+  /**
+   * Mirror of `bidVol12h` for the NO BUY leg under two-sided quoting:
+   * 12h ask-consuming notional in NO USDC (NO taker-SELL + YES taker-BUY).
+   * Same estimate strategy as `bidVol12h` for incomplete_volume_data skips.
+   */
+  askVol12h?: number;
   depthBidUsdc?: number;
   depthAskUsdc?: number;
-  /** USDC queued ahead of our order at the shielded placement tick. */
+  /** USDC queued ahead of our YES BUY at the shielded placement tick. */
   queueAheadUsdc?: number;
+  /**
+   * Mirror of `queueAheadUsdc` for the NO BUY leg, in NO-side USDC.
+   * Computed on the mirrored book using the NO-side shield.
+   */
+  noQueueAheadUsdc?: number;
   fillRisk?: number;
   marketShareFactor?: number;
   expectedDailyReward?: number;
@@ -418,7 +435,27 @@ export type SkippedMarket = {
   dumpCostPerDay?: number;
   feeCostPerDay?: number;
   compositeScore?: number;
+  /** YES-leg depth shield threshold, in YES USDC. */
   shieldUsdc?: number;
+  /** NO-leg depth shield threshold, in NO USDC. Mirror of `shieldUsdc`. */
+  shieldUsdcNo?: number;
+  /**
+   * For `shield_unsatisfiable` skips: which leg(s) failed the in-zone depth
+   * walk. Lets the dashboard surface the specific cause ("YES BUY can't be
+   * shielded" vs "NO BUY can't be shielded" vs "both"). Undefined for
+   * non-shield skip reasons.
+   */
+  shieldFailedSide?: "bid" | "ask" | "both";
+  /**
+   * For `thin_dump_book` skips: which leg's dump book is too thin to safely
+   * exit a fill. Same union as `shieldFailedSide` so the dashboard can use
+   * one consistent badge style for per-leg failure surfacing — "bid" = YES
+   * leg (after a YES BUY fill we dump YES tokens into YES bids); "ask" =
+   * NO leg (after a NO BUY fill we dump NO tokens into mirrored YES asks);
+   * "both" = neither leg has a usable next-level bid within
+   * stopLossThreshold. Undefined for non-dump-book skip reasons.
+   */
+  dumpBookFailedSide?: "bid" | "ask" | "both";
   reason:
     | "capital_too_low"
     | "starts_too_soon"
@@ -429,7 +466,8 @@ export type SkippedMarket = {
     | "shield_unsatisfiable"
     | "midpoint_out_of_range"
     | "thin_dump_book"
-    | "incomplete_volume_data";
+    | "incomplete_volume_data"
+    | "neg_risk";
   /** For capital_too_low: the minimum order size required. */
   minOrderSize?: number;
   /** For capital_too_low: the minimum capitalPerMarket needed to trade this market. */
@@ -472,8 +510,7 @@ export type HttpRewardsAdapterDeps = {
    * sports_fees_v2) and does NOT imply a non-zero maker rate — CLOB confirms
    * `maker_base_fee: 0` for every sports_fees_v2 / crypto_fees_v2 market we
    * sampled. Falling back on feesEnabled=true would re-create the original
-   * 400-call-per-scan rate-limit storm; the `maxMakerFeeBps` filter is the
-   * safety net for the (so-far hypothetical) case of a non-zero maker fee.
+   * 400-call-per-scan rate-limit storm.
    */
   gammaAdapter: HttpGammaAdapter;
   /** Minimum daily reward pool (USDC) — markets below this are skipped. */
@@ -517,6 +554,13 @@ export type HttpRewardsAdapterDeps = {
    * check and the runtime dump guard use the same tolerance.
    */
   stopLossThreshold: number;
+  /**
+   * Fraction of per-market capital allocated to the NO BUY under two-sided
+   * quoting. Must match `config.lp.askSideCapitalRatio` so the scanner's
+   * share-factor math exactly matches the order-manager's allocation at
+   * placement time. 0.5 = symmetric 50/50 split.
+   */
+  askSideCapitalRatio: number;
   log: LogAdapter;
 };
 
@@ -619,6 +663,7 @@ export function createHttpRewardsAdapter({
   depthShieldMultiplier = 0,
   depthShieldMinUsdc = 0,
   stopLossThreshold = 0,
+  askSideCapitalRatio,
   log,
 }: HttpRewardsAdapterDeps): HttpRewardsAdapter {
   const baseUrl = apiConfig.clobUrl;
@@ -705,17 +750,30 @@ export function createHttpRewardsAdapter({
   }
 
   /**
-   * Check whether the BUY-side depth shield can be satisfied within the
-   * rewards zone. Delegates to the pure depth-shield module, adapting the
-   * flat CLOB snapshot array to the generic DepthLookup interface.
+   * Check whether a depth shield on `side` can be satisfied within the
+   * rewards zone.
    *
-   * When `botOrder` is provided, the bot's own resting BUY order is stripped
-   * from the bid book before the depth walk. Our order anchors our position in
-   * the FIFO queue but does not itself constitute external shield depth — if
-   * we are the only bidder at a price level, there is no one behind us to
-   * absorb a fill, so the shield check would be misleading.
+   * When `botOrder` is provided, the bot's own resting BUY order is
+   * stripped from the matching side before the depth walk. Our order
+   * anchors our position in the FIFO queue but does not itself constitute
+   * external shield depth — if we are the only bidder at a price level,
+   * there is no one behind us to absorb a fill, so the shield check would
+   * be misleading.
+   *
+   * side="bid" — BUY-YES placements. Walks YES bids at YES prices.
+   * side="ask" — BUY-NO placements. Walks the YES book MIRRORED into NO
+   *   space (YES asks → NO bids via p → 1−p) at NO prices, exactly the
+   *   way the order-manager evaluates the NO leg in
+   *   order-manager-engine.ts. Walking YES asks at YES prices instead
+   *   would inflate the shield USDC for asymmetric markets (mid ≈ 86¢:
+   *   3,100 tokens at YES 87¢ = $2,697 vs NO 13¢ = $403 — same physical
+   *   level, very different shield verdict). Using the order-manager's
+   *   math here means the scanner agrees with the runtime quoter:
+   *   markets it admits are markets the order-manager will actually
+   *   place on, no zombie one-sided positions.
    */
-  function canSatisfyBidShield(
+  function canSatisfyShield(
+    side: BookSide,
     bookData: BookData | undefined,
     rewardsMaxSpread: number,
     tickSize: number,
@@ -723,27 +781,45 @@ export function createHttpRewardsAdapter({
     botOrder?: { price: number; remainingSize: number },
   ): boolean {
     if (shieldUsdc <= 0) return true;
-    const rawBids = bookData?.yesBook?.bids;
-    if (!rawBids || rawBids.length === 0) return false;
+    const yesBook = bookData?.yesBook;
+    if (yesBook === undefined) return false;
 
-    // Strip the bot's own resting BUY order from the depth walk.
-    // External depth behind our order is what protects us — our own order
-    // evaporates the moment it is filled and cannot shield anything.
-    const bids: ReadonlyArray<OrderbookLevel> = botOrder !== undefined
-      ? stripBotBuyOrder(rawBids, botOrder.price, botOrder.remainingSize)
-      : rawBids;
-    if (bids.length === 0) return false;
+    if (side === "bid") {
+      // YES BUY shield — walk YES bids at YES prices.
+      const rawLevels = yesBook.bids;
+      if (rawLevels.length === 0) return false;
+      const levels: ReadonlyArray<OrderbookLevel> =
+        botOrder !== undefined
+          ? stripBotBuyOrder(rawLevels, botOrder.price, botOrder.remainingSize)
+          : rawLevels;
+      if (levels.length === 0) return false;
+      const bestBid = yesBook.bids[0]?.price ?? 0;
+      const bestAsk = yesBook.asks[0]?.price ?? bestBid + tickSize;
+      const lookup = lookupFromArray(levels, tickSize);
+      return canSatisfyShieldPure("bid", bestBid, bestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup);
+    }
 
-    const bestBid = bids[0]!.price;
-    // Use the real best ask from the book. Approximating as bestBid + 1 tick is
-    // wrong for wide-spread markets (e.g. bid 6¢, ask 72¢) — it inflates
-    // rewardsBoundaryTicks and lets markets through that have no depth in the
-    // actual rewards zone.
-    const asks = bookData?.yesBook?.asks ?? [];
-    const bestAsk = asks.length > 0 ? asks[0]!.price : bestBid + tickSize;
-
-    const lookup = lookupFromArray(bids, tickSize);
-    return canSatisfyBidShieldPure(bestBid, bestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup);
+    // side === "ask" — NO BUY shield. Mirror the YES book into NO space
+    // and walk the NO bids (= mirrored YES asks) at NO prices. botOrder.price
+    // is already in NO price space (it's the placed NO BUY's price, e.g.
+    // $0.13), so no complementary conversion is needed for the strip.
+    const noMirrored = mirrorBook({ bids: yesBook.bids, asks: yesBook.asks }, tickSize);
+    const rawLevels = noMirrored.bids;
+    if (rawLevels.length === 0) return false;
+    const levels: ReadonlyArray<OrderbookLevel> =
+      botOrder !== undefined
+        ? stripBotBuyOrder(rawLevels, botOrder.price, botOrder.remainingSize)
+        : rawLevels;
+    if (levels.length === 0) return false;
+    // NO best bid = 1 − YES best ask, NO best ask = 1 − YES best bid.
+    // Snap defensively — the mirrored book is already snapped, but the
+    // rewards-zone boundary calc is sensitive to floating-point drift.
+    const yesBestBid = yesBook.bids[0]?.price ?? 0;
+    const yesBestAsk = yesBook.asks[0]?.price ?? yesBestBid + tickSize;
+    const noBestBid = snapPrice(1 - yesBestAsk, tickSize);
+    const noBestAsk = snapPrice(1 - yesBestBid, tickSize);
+    const lookup = lookupFromArray(levels, tickSize);
+    return canSatisfyShieldPure("bid", noBestBid, noBestAsk, tickSize, rewardsMaxSpread, shieldUsdc, lookup);
   }
 
   /**
@@ -819,6 +895,7 @@ export function createHttpRewardsAdapter({
       //   • trades12h undefined (fetch failed entirely): fall back to volume24h/2
       //     since we have no trade-level data at all.
       let bidVol12hEstimate: number;
+      let askVol12hEstimate: number;
       if (trades12h !== undefined && yesTokenIdForRisk !== undefined && noTokenIdForRisk !== undefined) {
         const partialBidTrades = filterBidConsumingTrades(
           trades12h.trades,
@@ -826,54 +903,83 @@ export function createHttpRewardsAdapter({
           noTokenIdForRisk,
         );
         bidVol12hEstimate = sumBidConsumingNotional(partialBidTrades, FILL_RISK_WINDOW_SEC);
+        const partialAskTrades = filterAskConsumingTrades(
+          trades12h.trades,
+          yesTokenIdForRisk,
+          noTokenIdForRisk,
+        );
+        askVol12hEstimate = sumAskConsumingNotional(partialAskTrades, FILL_RISK_WINDOW_SEC);
       } else {
-        // Complete fetch failure — no trade data at all; use two-sided volume halved.
+        // Complete fetch failure — no trade data at all; split volume24h evenly
+        // across the two legs as a coarse fallback.
         bidVol12hEstimate = volume24h / 2;
+        askVol12hEstimate = volume24h / 2;
       }
 
-      const shieldUsdcEstimate = computeShieldThreshold(
+      // Per-leg shield estimates — same multiplier × per-side flow as the
+      // full-data path, so the YES leg's queue/share-factor estimate uses
+      // shieldUsdcEstimateYes and the NO leg uses shieldUsdcEstimateNo.
+      // shieldUsdcEstimate is the YES-leg value (kept for back-compat with
+      // the persisted SkippedMarket.shieldUsdc field).
+      const shieldUsdcEstimateYes = computeShieldThreshold(
         bidVol12hEstimate,
         depthShieldMultiplier,
         depthShieldMinUsdc,
       );
+      const shieldUsdcEstimateNo = computeShieldThreshold(
+        askVol12hEstimate,
+        depthShieldMultiplier,
+        depthShieldMinUsdc,
+      );
+      const shieldUsdcEstimate = shieldUsdcEstimateYes;
 
       // Compute queueAheadUsdc using the estimated shield so the scanner shows
       // a realistic queue position rather than the old depthShieldMinUsdc fallback.
+      // Mirror the same walk on the NO side with shieldUsdcEstimateNo so the
+      // dashboard can display both legs' queue protection symmetrically.
       let estimatedQueueAheadUsdc: number | undefined;
+      let estimatedNoQueueAheadUsdc: number | undefined;
       if (bookData?.yesBook && liveBestBid !== undefined && liveBestAsk !== undefined) {
-        const rawBids = bookData.yesBook.bids;
-        if (rawBids.length > 0) {
-          const lookup = lookupFromArray(rawBids, tickSizeForDepth);
-          const hypotheticalPrice = shieldedBidPrice(
-            liveBestBid,
+        // YES leg — same composition as the full-data path so the partial-
+        // trade estimate is algebraically consistent with what the full path
+        // would emit.
+        if (bookData.yesBook.bids.length > 0) {
+          estimatedQueueAheadUsdc = computeQueueAheadOnSide(
+            bookData.yesBook.bids,
             liveBestBid,
             liveBestAsk,
             tickSizeForDepth,
             market.rewardsMaxSpread / 100,
-            shieldUsdcEstimate,
-            lookup,
+            shieldUsdcEstimateYes,
+            undefined,
           );
-          if (hypotheticalPrice !== null) {
-            estimatedQueueAheadUsdc = computeQueueAheadUsdc(
-              liveBestBid,
-              hypotheticalPrice,
-              tickSizeForDepth,
-              lookup,
-            );
-          } else {
-            // Shield unsatisfiable even at estimated threshold: fall back to
-            // depth at the best bid level (FIFO peers who would be ahead of us).
-            estimatedQueueAheadUsdc = computeQueueAheadUsdc(
-              liveBestBid,
-              liveBestBid,
-              tickSizeForDepth,
-              lookup,
-            );
-          }
+        }
+
+        // NO leg — mirror the YES book and walk NO bids with shieldUsdcEstimateNo.
+        const noMirroredEst = mirrorBook(
+          { bids: bookData.yesBook.bids, asks: bookData.yesBook.asks },
+          tickSizeForDepth,
+        );
+        const noBestBidEst = noMirroredEst.bids[0]?.price;
+        const noBestAskEst = noMirroredEst.asks[0]?.price;
+        if (noBestBidEst !== undefined && noBestAskEst !== undefined) {
+          estimatedNoQueueAheadUsdc = computeQueueAheadOnSide(
+            noMirroredEst.bids,
+            noBestBidEst,
+            noBestAskEst,
+            tickSizeForDepth,
+            market.rewardsMaxSpread / 100,
+            shieldUsdcEstimateNo,
+            undefined,
+          );
         }
       }
 
-      // Market-share factor: use capitalPerMarket (same as the normal path).
+      // Market-share factor: split capital across YES BUY + NO BUY to
+      // match two-sided quoting reality. The scanner's prediction must use
+      // the same capital split as the order manager's placement.
+      const estYesCapital = capitalPerMarket * (1 - askSideCapitalRatio);
+      const estNoCapital = capitalPerMarket * askSideCapitalRatio;
       const estBidsForShare = bookData?.yesBook?.bids;
       const estAsksForShare = bookData?.yesBook?.asks ?? [];
       const estMarketShareFactor =
@@ -885,8 +991,10 @@ export function createHttpRewardsAdapter({
               liveBestAsk,
               tickSizeForDepth,
               market.rewardsMaxSpread / 100,
-              shieldUsdcEstimate,
-              capitalPerMarket,
+              shieldUsdcEstimateYes,
+              shieldUsdcEstimateNo,
+              estYesCapital,
+              estNoCapital,
               false, // no active order — this market is being skipped
             )
           : 1;
@@ -919,11 +1027,13 @@ export function createHttpRewardsAdapter({
           volume24h,
           reason: "incomplete_volume_data",
           rewardsMaxSpread: market.rewardsMaxSpread / 100,
-          // Estimated display metrics (partial trades used as bidVol12h source)
+          // Estimated display metrics (partial trades used as bid/askVol12h source)
           bidVol12h: bidVol12hEstimate,
+          askVol12h: askVol12hEstimate,
           depthBidUsdc,
           depthAskUsdc,
           shieldUsdc: shieldUsdcEstimate,
+          shieldUsdcNo: shieldUsdcEstimateNo,
           marketShareFactor: estMarketShareFactor,
           expectedDailyReward: estExpectedDailyReward,
           fillRisk: 0,
@@ -932,6 +1042,7 @@ export function createHttpRewardsAdapter({
           feeCostPerDay: 0,
           compositeScore: estCompositeScore,
           ...(estimatedQueueAheadUsdc !== undefined ? { queueAheadUsdc: estimatedQueueAheadUsdc } : {}),
+          ...(estimatedNoQueueAheadUsdc !== undefined ? { noQueueAheadUsdc: estimatedNoQueueAheadUsdc } : {}),
         },
       };
     }
@@ -943,13 +1054,34 @@ export function createHttpRewardsAdapter({
 
     const bidVol12h = sumBidConsumingNotional(bidTrades, FILL_RISK_WINDOW_SEC);
 
+    // ── Ask-side mirror (NO BUY leg under two-sided quoting) ───────────
+    // Same flow under merged-book matching, just rotated 180°:
+    //   • NO  taker-SELL  hits NO bid directly
+    //   • YES taker-BUY   hits YES ask ≡ NO bid at (1 − p)
+    // Notional is summed in NO USDC so it's apples-to-apples with the NO-
+    // side queue-ahead and shield (which are also in NO USDC because the
+    // NO BUY leg lives in NO price space).
+    const askTrades: ReadonlyArray<AskConsumingTrade> =
+      yesTokenIdForRisk !== undefined && noTokenIdForRisk !== undefined
+        ? filterAskConsumingTrades(trades12h.trades, yesTokenIdForRisk, noTokenIdForRisk)
+        : [];
+
+    const askVol12h = sumAskConsumingNotional(askTrades, FILL_RISK_WINDOW_SEC);
+
     // ── Shield sized against the flow that actually threatens us ──────
-    // shield = max(bidVol12h × multiplier, depthShieldMinUsdc).
+    // shield = max(<sideVol12h> × multiplier, depthShieldMinUsdc).
     //
     // The shield is the minimum in-zone depth we require ahead of us before
-    // we'll place an order. Scales with bidVol12h so thin markets aren't
-    // gated out by the same absolute threshold as thick markets.
-    const shieldUsdc = computeShieldThreshold(bidVol12h, depthShieldMultiplier, depthShieldMinUsdc);
+    // we'll place an order. Each leg gets its own shield because the same
+    // physical level produces very different USDC values in YES vs NO price
+    // space (3,100 tokens × $0.87 = $2,697 on YES vs × $0.13 = $403 on NO).
+    // Per-side shields keep the gate symmetric on asymmetric markets.
+    const shieldUsdcYes = computeShieldThreshold(bidVol12h, depthShieldMultiplier, depthShieldMinUsdc);
+    const shieldUsdcNo = computeShieldThreshold(askVol12h, depthShieldMultiplier, depthShieldMinUsdc);
+    // Persisted shield value tracks the YES leg (bidVol12h × multiplier) for
+    // backwards compatibility with existing dashboard/diagnostics. The NO
+    // shield is derived live from `askVol12h` at every quoting tick.
+    const shieldUsdc = shieldUsdcYes;
 
     // ── Queue ahead of our order (FIFO-correct protection metric) ─────
     // Sum USDC in the live bid book at prices ≥ our actual resting BUY price.
@@ -966,72 +1098,76 @@ export function createHttpRewardsAdapter({
     //                   (exactly where the order-manager would place) and sum
     //                   depth ahead of that price. Used for scanner candidates
     //                   so the Markets view always shows a meaningful value.
-    let queueAheadUsdc = 0;
-    if (bookData?.yesBook && liveBestBid !== undefined && liveBestAsk !== undefined) {
-      const activeBuy = activeBuyOrders.get(market.yesTokenId ?? clobMarket?.yesTokenId ?? "");
-      const rawBids = bookData.yesBook.bids;
+    // Mirror the YES book into NO price space ONCE per evaluate() call.
+    // Reused by:
+    //   • the NO-leg queue-ahead walk (below)
+    //   • the NO-side dump-liquidity check further down
+    // Both consume the same mirrored bids/asks, and `mirrorBook` is O(levels)
+    // — running it twice per market across a full scan adds up. `noMirrored`
+    // is `undefined` when the book is unavailable so callers can fast-path.
+    const noMirrored =
+      bookData?.yesBook !== undefined
+        ? mirrorBook(
+            { bids: bookData.yesBook.bids, asks: bookData.yesBook.asks },
+            tickSizeForDepth,
+          )
+        : undefined;
 
-      if (activeBuy !== undefined) {
-        // Active order: strip our resting BUY so we don't count ourselves.
-        const bidsForQueue = stripBotBuyOrder(rawBids, activeBuy.price, activeBuy.remainingSize);
-        if (bidsForQueue.length > 0) {
-          const bestBidForQueue = bidsForQueue[0]!.price;
-          const lookupForQueue = lookupFromArray(bidsForQueue, tickSizeForDepth);
-          queueAheadUsdc = computeQueueAheadUsdc(
-            bestBidForQueue,
-            activeBuy.price,
+    let queueAheadUsdc = 0;
+    let noQueueAheadUsdc = 0;
+    if (bookData?.yesBook && liveBestBid !== undefined && liveBestAsk !== undefined) {
+      // YES leg — walk YES bids with the YES-side shield.
+      const activeYesBuy = activeBuyOrders.get(market.yesTokenId ?? clobMarket?.yesTokenId ?? "");
+      queueAheadUsdc = computeQueueAheadOnSide(
+        bookData.yesBook.bids,
+        liveBestBid,
+        liveBestAsk,
+        tickSizeForDepth,
+        market.rewardsMaxSpread / 100,
+        shieldUsdcYes,
+        activeYesBuy,
+      );
+
+      // NO leg — walk the (already-mirrored) NO bids with the NO-side shield.
+      // bestBid/bestAsk swap roles in the mirrored frame:
+      //   noBestBid = 1 − yesBestAsk
+      //   noBestAsk = 1 − yesBestBid
+      if (noMirrored !== undefined) {
+        const noBestBid = noMirrored.bids[0]?.price;
+        const noBestAsk = noMirrored.asks[0]?.price;
+        if (noBestBid !== undefined && noBestAsk !== undefined) {
+          const activeNoBuy = activeBuyOrders.get(market.noTokenId ?? clobMarket?.noTokenId ?? "");
+          noQueueAheadUsdc = computeQueueAheadOnSide(
+            noMirrored.bids,
+            noBestBid,
+            noBestAsk,
             tickSizeForDepth,
-            lookupForQueue,
-          );
-        }
-      } else if (rawBids.length > 0) {
-        // No active order: compute where we would place via the shield walk,
-        // then sum depth ahead of that hypothetical price.
-        const lookup = lookupFromArray(rawBids, tickSizeForDepth);
-        const hypotheticalPrice = shieldedBidPrice(
-          liveBestBid,
-          liveBestBid,
-          liveBestAsk,
-          tickSizeForDepth,
-          market.rewardsMaxSpread / 100,
-          shieldUsdc,
-          lookup,
-        );
-        if (hypotheticalPrice !== null) {
-          queueAheadUsdc = computeQueueAheadUsdc(
-            liveBestBid,
-            hypotheticalPrice,
-            tickSizeForDepth,
-            lookup,
-          );
-        } else {
-          // Shield unsatisfiable (not enough depth to place even one tick below
-          // best bid): fall back to depth AT the best bid level. These are the
-          // FIFO peers who would be ahead of us in the queue if we placed there.
-          // This gives the scanner a non-zero, honest queue-ahead value instead
-          // of a misleading $0 for markets with clear book depth.
-          queueAheadUsdc = computeQueueAheadUsdc(
-            liveBestBid,
-            liveBestBid,
-            tickSizeForDepth,
-            lookup,
+            market.rewardsMaxSpread / 100,
+            shieldUsdcNo,
+            activeNoBuy,
           );
         }
       }
     }
 
-    // ── Fill risk (queue-eats/hour) ────────────────────────────────────
-    // 1 queue-eat/h ≈ 1 fill/h. Denominator is the real USDC ahead of us in
-    // FIFO (independent of bidVol12h), so the ratio scales with actual flow
-    // pressure rather than collapsing to a constant as the shield-based
-    // denominator did.
+    // ── Fill risk (combined queue-eats/hour, both legs) ───────────────
+    // Two-sided quoting: either the YES BUY or the NO BUY filling counts as
+    // a fill. We compute each leg's queue-eats-per-hour rate (flow ÷ queue,
+    // each in its native USDC) and sum them. Each leg's units cancel
+    // independently so the sum is unitless and additive — same denominator
+    // semantics as the dump-cost calculation downstream.
     // Trade data is guaranteed complete at this point (truncation was
     // rejected above with reason=incomplete_volume_data), so fill-risk
     // always uses the full 12h window as the denominator.
-    let fillRisk = 0;
+    let fillRiskBid = 0;
     if (bidTrades.length > 0 && queueAheadUsdc > 0) {
-      fillRisk = computeFillRiskQueueEatsPerHour(bidTrades, FILL_RISK_WINDOW_SEC, queueAheadUsdc);
+      fillRiskBid = computeFillRiskQueueEatsPerHour(bidTrades, FILL_RISK_WINDOW_SEC, queueAheadUsdc);
     }
+    let fillRiskAsk = 0;
+    if (askTrades.length > 0 && noQueueAheadUsdc > 0) {
+      fillRiskAsk = computeFillRiskQueueEatsPerHourAsk(askTrades, FILL_RISK_WINDOW_SEC, noQueueAheadUsdc);
+    }
+    const fillRisk = fillRiskBid + fillRiskAsk;
 
     // ── Market-share factor ───────────────────────────────────────────
     // Estimates our fraction of the LP reward pool using the actual
@@ -1043,9 +1179,15 @@ export function createHttpRewardsAdapter({
     // shield_unsatisfiable guard catches genuinely unworkable books later.
     const bidsForShare = bookData?.yesBook?.bids;
     const asksForShare = bookData?.yesBook?.asks ?? [];
+    // Under two-sided quoting the scanner's Q computation must use the same
+    // capital split as the order manager's placement. Pre-compute both sides'
+    // capital here and pass them to the share-factor function.
+    const yesCapital = capitalPerMarket * (1 - askSideCapitalRatio);
+    const noCapital = capitalPerMarket * askSideCapitalRatio;
     // When we already have an open order in this market, our Q is already counted
-    // inside bidExistingQ (it's part of the book). Use ourQ / totalQ for active
-    // markets and ourQ / (totalQ + ourQ) for fresh entrants.
+    // inside bidExistingQ / askExistingQ (it's part of the book). The share
+    // function subtracts our own contribution so FRESH and ACTIVE paths are
+    // algebraically consistent — see the computeMarketShareFactor doc block.
     const orderAlreadyInBook = activeMarketIds?.has(market.conditionId) ?? false;
     const marketShareFactor =
       bidsForShare && liveBestBid !== undefined && liveBestAsk !== undefined
@@ -1056,29 +1198,39 @@ export function createHttpRewardsAdapter({
             liveBestAsk,
             tickSizeForDepth,
             market.rewardsMaxSpread / 100, // convert % → price units
-            shieldUsdc,
-            capitalPerMarket,
+            shieldUsdcYes,
+            shieldUsdcNo,
+            yesCapital,
+            noCapital,
             orderAlreadyInBook,
           )
         : 1; // no book — shield_unsatisfiable will catch unworkable markets
 
     const expectedDailyReward = computeExpectedDailyReward(market.ratePerDay, marketShareFactor);
     const expectedFillsPerDay = computeExpectedFillsPerDay(fillRisk);
-    const dumpCostPerDay = computeDumpCostPerDay(
-      expectedFillsPerDay,
-      capitalPerMarket,
-      stopLossThreshold ?? 0,
-    );
+    // Per-leg dump and fee cost: each fill burns ONLY its leg's allocated
+    // capital (capitalYes for a YES BUY fill, capitalNo for a NO BUY fill),
+    // not the full per-market capital. Multiplying combined fillRisk by
+    // capitalPerMarket double-counted exposure on every two-sided market —
+    // at the default 50/50 split that biased compositeScore against active
+    // markets by ~2×. Splitting the cost calc by leg removes the bias.
+    //
+    //   true_cost = bidLeg/h × 24h × capitalYes × stopLoss
+    //             + askLeg/h × 24h × capitalNo  × stopLoss
+    const stop = stopLossThreshold ?? 0;
     // Maker fee comes from the CLOB; before enrichment we have no value, so
     // pass 0. LP reward markets are universally 0 bps maker — the field is
     // retained on LpMarketConfig as an audit hook in case Polymarket ever
     // introduces non-zero maker fees on the rewards feed.
     const makerFeeBpsForCost = clobMarket?.makerFeeRate ?? 0;
-    const feeCostPerDay = computeFeeCostPerDay(
-      expectedFillsPerDay,
-      capitalPerMarket,
-      makerFeeBpsForCost,
-    );
+    const expectedYesFillsPerDay = computeExpectedFillsPerDay(fillRiskBid);
+    const expectedNoFillsPerDay = computeExpectedFillsPerDay(fillRiskAsk);
+    const dumpCostPerDay =
+      computeDumpCostPerDay(expectedYesFillsPerDay, yesCapital, stop) +
+      computeDumpCostPerDay(expectedNoFillsPerDay, noCapital, stop);
+    const feeCostPerDay =
+      computeFeeCostPerDay(expectedYesFillsPerDay, yesCapital, makerFeeBpsForCost) +
+      computeFeeCostPerDay(expectedNoFillsPerDay, noCapital, makerFeeBpsForCost);
     const compositeScore = computeCompositeScore(
       expectedDailyReward,
       dumpCostPerDay,
@@ -1093,9 +1245,11 @@ export function createHttpRewardsAdapter({
       competitiveness: market.competitiveness,
       volume24h,
       bidVol12h,
+      askVol12h,
       depthBidUsdc,
       depthAskUsdc,
       queueAheadUsdc,
+      noQueueAheadUsdc,
       fillRisk,
       marketShareFactor,
       expectedDailyReward,
@@ -1104,6 +1258,7 @@ export function createHttpRewardsAdapter({
       feeCostPerDay,
       compositeScore,
       shieldUsdc,
+      shieldUsdcNo,
     } as const;
 
     if (clobMarket === undefined) {
@@ -1268,71 +1423,101 @@ export function createHttpRewardsAdapter({
       }
     }
 
-    const botOrderForShield = activeBuyOrders.get(yesTokenId);
-    if (!canSatisfyBidShield(bookData, market.rewardsMaxSpread / 100, clobMarket.tickSize, shieldUsdc, botOrderForShield)) {
+    // Two-sided shield check: both the BID side (for our YES BUY) and the
+    // ASK side (for our NO BUY) must satisfy the shield within the rewards
+    // zone. Under two-sided quoting we place both orders on every active
+    // market, so a market that fails either side is unsafe end-to-end.
+    const botYesBuy = activeBuyOrders.get(yesTokenId);
+    const botNoBuy = activeBuyOrders.get(noTokenId);
+    const bidOk = canSatisfyShield("bid", bookData, market.rewardsMaxSpread / 100, clobMarket.tickSize, shieldUsdcYes, botYesBuy);
+    const askOk = canSatisfyShield("ask", bookData, market.rewardsMaxSpread / 100, clobMarket.tickSize, shieldUsdcNo, botNoBuy);
+    if (!bidOk || !askOk) {
+      // Surface which leg(s) failed so the dashboard can display "YES BUY
+      // unshieldable" vs "NO BUY unshieldable" vs "both" without each
+      // operator needing to triangulate from book state.
+      const shieldFailedSide: "bid" | "ask" | "both" =
+        !bidOk && !askOk ? "both" : !bidOk ? "bid" : "ask";
       log.debug(
         {
           conditionId: market.conditionId,
           title: market.question,
-          depthShieldUsdc: Math.round(shieldUsdc),
+          bidOk,
+          askOk,
+          shieldFailedSide,
+          shieldUsdcYes: Math.round(shieldUsdcYes),
+          shieldUsdcNo: Math.round(shieldUsdcNo),
           bidVol12h: Math.round(bidVol12h),
+          askVol12h: Math.round(askVol12h),
           volume24h: Math.round(volume24h),
           tickSize: clobMarket.tickSize,
           rewardsMaxSpread: (market.rewardsMaxSpread / 100).toFixed(4),
         },
-        "Skipping market — shield unsatisfiable (insufficient in-zone bid depth)",
+        "Skipping market — shield unsatisfiable on at least one side",
       );
-      return { ok: false, skip: { ...clobBaseSkip, reason: "shield_unsatisfiable" } };
+      return { ok: false, skip: { ...clobBaseSkip, reason: "shield_unsatisfiable", shieldFailedSide } };
     }
 
-    // Guard: skip markets whose bid book is too thin to safely dump a fill.
+    // Guard: skip markets where EITHER side's book is too thin to safely
+    // dump a fill after it happens.
     //
     // When a BUY LP order is filled, the bot immediately places a FAK SELL
-    // into the bid side to exit. The fill consumes the best bid level — so the
-    // dump must find liquidity in the REMAINING bids. If the next distinct bid
-    // level is more than stopLossThreshold below the best bid, the runtime dump
-    // guard will abort and fall back to ASK-only quoting, which is fine as a
-    // last resort but means we entered a market knowing we can't exit cleanly.
+    // into the OPPOSITE side of the merged book to exit. Under two-sided
+    // quoting we have two potential inventory paths:
+    //   • YES BUY fill → SELL YES → consumes the YES bid side.
+    //   • NO  BUY fill → SELL NO  → consumes the NO  bid side (= YES ask
+    //                                  side via the complement).
     //
-    // This pre-filter skips such markets at selection time so we never enter
-    // a position we can't dump at a reasonable price.
+    // Either unwind route needs a usable next-level bid within
+    // `stopLossThreshold` of the top. A market thin on only one side is
+    // still unsafe because we can't control which of our two orders fills
+    // first. Run the same `hasSufficientDumpLiquidity` check on both sides
+    // and skip if either fails.
     //
-    // Uses the same stopLossThreshold value as the runtime selectDumpPrice guard
-    // so the scan-time and runtime checks are exactly consistent.
+    // Implementation: reuse the bid-oriented pure helper on the mirrored
+    // book for the NO-side check. No duplicated code — the same walker
+    // treats mirrored-YES-asks as NO-bids transparently.
     if (stopLossThreshold !== undefined && bookData?.yesBook) {
-      const { bids } = bookData.yesBook;
+      // Per-side capital split — must match the order manager's allocation
+      // exactly so the dump-check's `minRequiredSize` estimate reflects
+      // the real fill size we'd need to exit.
+      const yesCapital = capitalPerMarket * (1 - askSideCapitalRatio);
+      const noCapital = capitalPerMarket * askSideCapitalRatio;
 
-      // Strip our own BUY order from the book before the dump check.
-      // When a fill occurs our resting order is consumed — it is not available
-      // to dump into. If our order was the only liquidity at its price level,
-      // that level disappears after the fill.
-      const botOrder = activeBuyOrders.get(yesTokenId);
-      const bidsForDumpCheck = botOrder
-        ? stripBotBuyOrder(bids, botOrder.price, botOrder.remainingSize)
-        : bids;
-
-      // Estimate the expected fill size for the size guard:
-      //   • If we already have a resting order, use its exact remaining size.
-      //   • Otherwise estimate from capitalPerMarket / bestBid (conservative:
-      //     the order-manager places Math.floor(capital / bidPrice) tokens).
-      const bestBidForSizeEst = bidsForDumpCheck[0]?.price;
-      const minRequiredSize: number | undefined = botOrder !== undefined
-        ? botOrder.remainingSize
-        : bestBidForSizeEst !== undefined && bestBidForSizeEst > 0
-          ? Math.floor(capitalPerMarket / bestBidForSizeEst)
-          : undefined;
-
-      if (!hasSufficientDumpLiquidity(bidsForDumpCheck, stopLossThreshold, minRequiredSize)) {
-        const bestBid = bidsForDumpCheck[0]?.price;
-        const nextDistinctBid = bidsForDumpCheck.find((b) => b.price < (bestBid ?? 0))?.price;
+      // Helper: run the dump-liquidity check on one bid-oriented level
+      // array. Returns true on success, false + logs on failure. The
+      // caller passes the capital that's actually on THIS side so the
+      // minRequiredSize estimate is accurate — the YES side only commands
+      // `yesCapital`, the NO side only commands `noCapital`.
+      const dumpCheckOneSide = (
+        sideLabel: "yes" | "no",
+        rawBids: ReadonlyArray<OrderbookLevel>,
+        botOrder: { price: number; remainingSize: number } | undefined,
+        sideCapital: number,
+      ): boolean => {
+        const bidsForCheck = botOrder
+          ? stripBotBuyOrder(rawBids, botOrder.price, botOrder.remainingSize)
+          : rawBids;
+        const bestBidForSizeEst = bidsForCheck[0]?.price;
+        const minRequiredSize: number | undefined = botOrder !== undefined
+          ? botOrder.remainingSize
+          : bestBidForSizeEst !== undefined && bestBidForSizeEst > 0
+            ? Math.floor(sideCapital / bestBidForSizeEst)
+            : undefined;
+        if (hasSufficientDumpLiquidity(bidsForCheck, stopLossThreshold, minRequiredSize)) {
+          return true;
+        }
+        const bestBid = bidsForCheck[0]?.price;
+        const nextDistinctBid = bidsForCheck.find((b) => b.price < (bestBid ?? 0))?.price;
         const rawMinDumpPrice = bestBid !== undefined ? bestBid * (1 - stopLossThreshold) : undefined;
         const availableSizeAboveFloor = rawMinDumpPrice !== undefined
-          ? bidsForDumpCheck.filter((b) => b.price >= rawMinDumpPrice).reduce((s, b) => s + b.size, 0)
+          ? bidsForCheck.filter((b) => b.price >= rawMinDumpPrice).reduce((s, b) => s + b.size, 0)
           : undefined;
         log.debug(
           {
             conditionId: market.conditionId,
             title: market.question,
+            side: sideLabel,
+            sideCapital: Math.round(sideCapital),
             bestBid: bestBid?.toFixed(4),
             nextDistinctBid: nextDistinctBid?.toFixed(4),
             minDumpPrice: rawMinDumpPrice?.toFixed(4),
@@ -1342,9 +1527,47 @@ export function createHttpRewardsAdapter({
             minRequiredSize,
             availableSizeAboveFloor: availableSizeAboveFloor?.toFixed(2),
           },
-          "Skipping market — bid book too thin for safe dump after a fill",
+          `Skipping market — ${sideLabel.toUpperCase()}-side book too thin for safe dump after a fill`,
         );
-        return { ok: false, skip: { ...clobBaseSkip, reason: "thin_dump_book" } };
+        return false;
+      };
+
+      // Run BOTH side checks (no short-circuit) so we know whether the
+      // failure is one-sided or both-sided. Mirrors the two-sided shield
+      // check above which surfaces `shieldFailedSide` to the dashboard.
+      //
+      // YES-side dump check: bot's YES BUY is stripped from YES bids.
+      // Capital for the size estimate = yesCapital (half by default).
+      const yesDumpOk = dumpCheckOneSide(
+        "yes",
+        bookData.yesBook.bids,
+        activeBuyOrders.get(yesTokenId),
+        yesCapital,
+      );
+
+      // NO-side dump check: bot's NO BUY is stripped from NO bids (=
+      // mirrored YES asks). Reuses the `noMirrored` array hoisted above
+      // — same merged-book mirror, same tick size — so the scan does at
+      // most one mirrorBook() call per market. Capital for the size
+      // estimate = noCapital.
+      const noDumpOk = noMirrored === undefined
+        ? true
+        : dumpCheckOneSide(
+            "no",
+            noMirrored.bids,
+            activeBuyOrders.get(noTokenId),
+            noCapital,
+          );
+
+      if (!yesDumpOk || !noDumpOk) {
+        // Match the shieldFailedSide naming so the dashboard can route
+        // both per-leg-failure types through one badge style.
+        const dumpBookFailedSide: "bid" | "ask" | "both" =
+          !yesDumpOk && !noDumpOk ? "both" : !yesDumpOk ? "bid" : "ask";
+        return {
+          ok: false,
+          skip: { ...clobBaseSkip, reason: "thin_dump_book", dumpBookFailedSide },
+        };
       }
     }
 
@@ -1376,14 +1599,28 @@ export function createHttpRewardsAdapter({
       // over market_slug (only useful when an event has multiple markets).
       // For LP reward markets they're usually 1:1 anyway.
       eventSlug: market.eventSlug ?? market.marketSlug ?? null,
+      // Outcome names for cockpit display: 'Yes'/'No' for binary markets,
+      // player/team names for negRisk match markets. Resolved at gamma
+      // enrichment time (see deriveOutcomeNames). Null when the gamma
+      // adapter didn't supply them (e.g. CLOB-fallback path) — the UI
+      // degrades to YES/NO labels. Read via a Gamma-shaped narrow-cast
+      // because `clobMarket` is typed as `ClobMarket` (which lacks the
+      // fields) but is structurally `GammaClobLikeMarket` at runtime
+      // when it came from gamma — see enrichOne() for the cast site.
+      outcomeYes:
+        (clobMarket as unknown as Partial<GammaClobLikeMarket>).outcomeYes ?? null,
+      outcomeNo:
+        (clobMarket as unknown as Partial<GammaClobLikeMarket>).outcomeNo ?? null,
       // Maker fee rate in bps — must match the signed order or exchange rejects it.
       // LP reward markets are almost always 0; carry the real value from the CLOB.
       makerFeeRate: clobMarket.makerFeeRate,
       volume24h,
       bidVol12h,
+      askVol12h,
       depthBidUsdc,
       depthAskUsdc,
       queueAheadUsdc,
+      noQueueAheadUsdc,
       fillRisk,
       marketShareFactor,
       expectedDailyReward,
@@ -1392,6 +1629,7 @@ export function createHttpRewardsAdapter({
       feeCostPerDay,
       compositeScore,
       shieldUsdc,
+      shieldUsdcNo,
       allocatedCapital: capitalPerMarket,
     };
 
@@ -1460,6 +1698,16 @@ export function createHttpRewardsAdapter({
       eventSlug: market.eventSlug ?? market.marketSlug ?? null,
       minOrderSize: rewardsMinSize,
     } as const;
+
+    // Skip negRisk (multi-outcome) markets — the bot's two-sided LP strategy
+    // assumes a binary market where YES and NO prices sum to 1 under the
+    // merged-book complement. negRisk markets have more than two outcomes,
+    // so the complement invariant doesn't hold and the same capital on both
+    // sides can self-match through the negRiskExchange contract. Binary-only
+    // until we design a separate quoting path for negRisk.
+    if (clobMarket.negRisk === true) {
+      return { proceed: false, skip: { ...clobBase, reason: "neg_risk" } };
+    }
 
     const yesTokenId = market.yesTokenId ?? clobMarket.yesTokenId;
     const noTokenId = market.noTokenId ?? clobMarket.noTokenId;

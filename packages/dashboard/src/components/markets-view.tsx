@@ -1,5 +1,6 @@
 "use client";
 
+import type * as React from "react";
 import { useState, useCallback, useEffect } from "react";
 import { createPortal } from "react-dom";
 import useSWR from "swr";
@@ -31,9 +32,11 @@ type Candidate = {
   minOrderSize: number | null;
   volume24h: number;
   bidVol12h: number | null;
+  askVol12h: number | null;
   depthBidUsdc: number | null;
   depthAskUsdc: number | null;
   queueAheadUsdc: number | null;
+  noQueueAheadUsdc: number | null;
   fillRisk: number | null;
   marketShareFactor: number | null;
   expectedDailyReward: number | null;
@@ -41,6 +44,10 @@ type Candidate = {
   dumpCostPerDay: number | null;
   feeCostPerDay: number | null;
   compositeScore: number | null;
+  shieldUsdc: number | null;
+  shieldUsdcNo: number | null;
+  shieldFailedSide: "bid" | "ask" | "both" | null;
+  dumpBookFailedSide: "bid" | "ask" | "both" | null;
 };
 
 type ScanData = {
@@ -83,6 +90,7 @@ const OUTCOME_STYLES: Record<string, OutcomeStyle> = {
   skipped_thin_dump_book:          { label: "Thin Dump Book",   variant: "outline", className: "text-orange-600 border-orange-400" },
   skipped_incomplete_volume_data:  { label: "Vol Data Incomplete", variant: "outline", className: "text-amber-600 border-amber-400" },
   skipped_below_shield_floor:      { label: "Below Shield Floor",  variant: "outline", className: "text-orange-600 border-orange-400" },
+  skipped_neg_risk:                { label: "NegRisk (multi-outcome)", variant: "outline", className: "text-slate-500 border-slate-400" },
 };
 
 function getOutcomeStyle(outcome: string): OutcomeStyle {
@@ -151,6 +159,19 @@ function _fmtEstEarnings(ratePerDay: number, marketShareFactor: number): string 
   return `$${daily.toFixed(2)}`;
 }
 
+/**
+ * Inline leg tag rendered before each value in a paired cell (Vol 12h,
+ * Depth, Queue). Three columns all show "$X / $Y" for two legs of the
+ * same market, but the operator's mental model is YES BUY vs NO BUY —
+ * not bid vs ask. Prefix the value with a muted "Y" or "N" so the
+ * column doesn't require a column-header tooltip to read.
+ */
+function LegTag({ leg }: { leg: "Y" | "N" }): React.ReactElement {
+  return (
+    <span className="text-muted-foreground/50 mr-0.5">{leg}</span>
+  );
+}
+
 const fetcher = (url: string) => fetch(url).then((r) => r.json()) as Promise<ScanData>;
 
 // ─── Sorting ──────────────────────────────────────────────────────
@@ -180,14 +201,18 @@ function SortIcon({ col, sortKey, sortDir }: { col: SortKey; sortKey: SortKey; s
     : <ChevronDown className="h-3 w-3 shrink-0" />;
 }
 
-function Th({ col, label, align = "right", sortKey, sortDir, onSort }: {
+function Th({ col, label, align = "right", sortKey, sortDir, onSort, title }: {
   col: SortKey; label: string; align?: "left" | "right";
   sortKey: SortKey; sortDir: SortDir; onSort: (k: SortKey) => void;
+  /** Native HTML tooltip surfaced on hover. Used to explain split columns
+   *  (e.g. "Vol 12h" shows "bid / ask") without taking up header real estate. */
+  title?: string;
 }) {
   const isActive = col === sortKey;
   return (
     <th
       onClick={() => onSort(col)}
+      title={title}
       className={cn(
         "px-4 py-3 text-sm font-medium cursor-pointer select-none whitespace-nowrap",
         "text-muted-foreground hover:text-foreground",
@@ -381,9 +406,12 @@ export function MarketsView() {
                   <Th col="rewardScore"      label="R.Score"     sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="fillRisk"         label="Fill Risk"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="marketShareFactor" label="Share · Reward $/d" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="bidVol12h"        label="Bid Vol 12h" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="depthBidUsdc"     label="Bid Depth"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="queueAheadUsdc"   label="Queue Ahead" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="bidVol12h"        label="Vol 12h"     sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
+                      title="12h consuming notional per leg, YES · NO. YES = threats to our BUY YES (YES SELL + NO BUY); NO = threats to our BUY NO (NO SELL + YES BUY). Sorts by YES." />
+                  <Th col="depthBidUsdc"     label="Depth"       sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
+                      title="In-zone depth per leg, YES · NO. Each leg measured in its own USDC space (YES bids in YES USDC, NO bids in NO USDC). Sorts by YES." />
+                  <Th col="queueAheadUsdc"   label="Queue"       sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
+                      title="USDC queued ahead of our BUY at the shielded placement tick, YES · NO. The FIFO protection on each leg. Sorts by YES." />
                   <th className="px-4 py-3 text-right text-sm font-medium text-muted-foreground w-28">Starts In</th>
                   <th className="px-4 py-3 text-left text-sm font-medium text-muted-foreground w-36 pl-6">Outcome</th>
                 </tr>
@@ -516,40 +544,83 @@ export function MarketsView() {
                         </span>
                       </td>
 
-                      {/* 12h bid-consuming notional — the shield base */}
-                      <td className={cn(
-                        "px-4 py-3 text-right tabular-nums font-mono text-sm",
-                        c.bidVol12h === null ? "text-muted-foreground/40" :
-                        c.bidVol12h === 0 ? "text-muted-foreground/40" :
-                        c.bidVol12h < 500 ? "text-emerald-600 dark:text-emerald-400" :
-                        c.bidVol12h < 5_000 ? "text-muted-foreground" :
-                        "text-amber-500",
-                      )}>
-                        {fmtVolume(c.bidVol12h)}
+                      {/* 12h consuming notional, split YES (BUY YES threat) ·
+                          NO (BUY NO threat). Each leg sizes its own shield;
+                          we display them side-by-side so operators can spot
+                          asymmetric markets at a glance. */}
+                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
+                        <LegTag leg="Y" />
+                        <span className={cn(
+                          c.bidVol12h === null ? "text-muted-foreground/40" :
+                          c.bidVol12h === 0 ? "text-muted-foreground/40" :
+                          c.bidVol12h < 500 ? "text-emerald-600 dark:text-emerald-400" :
+                          c.bidVol12h < 5_000 ? "text-muted-foreground" :
+                          "text-amber-500",
+                        )}>
+                          {fmtVolume(c.bidVol12h)}
+                        </span>
+                        <span className="text-muted-foreground/40 mx-1.5">·</span>
+                        <LegTag leg="N" />
+                        <span className={cn(
+                          c.askVol12h === null ? "text-muted-foreground/40" :
+                          c.askVol12h === 0 ? "text-muted-foreground/40" :
+                          c.askVol12h < 500 ? "text-emerald-600 dark:text-emerald-400" :
+                          c.askVol12h < 5_000 ? "text-muted-foreground" :
+                          "text-amber-500",
+                        )}>
+                          {fmtVolume(c.askVol12h)}
+                        </span>
                       </td>
 
-                      {/* In-zone BUY-side depth (USDC) */}
-                      <td className={cn(
-                        "px-4 py-3 text-right tabular-nums font-mono text-sm",
-                        c.depthBidUsdc === null ? "text-muted-foreground/40" :
-                        c.depthBidUsdc === 0 ? "text-muted-foreground" :
-                        c.depthBidUsdc >= 300 ? "text-emerald-600 dark:text-emerald-400" :
-                        "text-muted-foreground",
-                      )}>
-                        {fmtDepth(c.depthBidUsdc)}
+                      {/* In-zone depth, split YES (USDC ahead of YES BUY) ·
+                          NO (USDC ahead of NO BUY). Shows whether either
+                          leg has thin protection. */}
+                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
+                        <LegTag leg="Y" />
+                        <span className={cn(
+                          c.depthBidUsdc === null ? "text-muted-foreground/40" :
+                          c.depthBidUsdc === 0 ? "text-muted-foreground" :
+                          c.depthBidUsdc >= 300 ? "text-emerald-600 dark:text-emerald-400" :
+                          "text-muted-foreground",
+                        )}>
+                          {fmtDepth(c.depthBidUsdc)}
+                        </span>
+                        <span className="text-muted-foreground/40 mx-1.5">·</span>
+                        <LegTag leg="N" />
+                        <span className={cn(
+                          c.depthAskUsdc === null ? "text-muted-foreground/40" :
+                          c.depthAskUsdc === 0 ? "text-muted-foreground" :
+                          c.depthAskUsdc >= 300 ? "text-emerald-600 dark:text-emerald-400" :
+                          "text-muted-foreground",
+                        )}>
+                          {fmtDepth(c.depthAskUsdc)}
+                        </span>
                       </td>
 
-                      {/* Queue ahead of our BUY at the placement tick —
-                          this is the FIFO protection and the denominator of
-                          fillRisk (queue-eats per hour). */}
-                      <td className={cn(
-                        "px-4 py-3 text-right tabular-nums font-mono text-sm",
-                        c.queueAheadUsdc === null ? "text-muted-foreground/40" :
-                        c.queueAheadUsdc === 0 ? "text-muted-foreground" :
-                        c.queueAheadUsdc >= 300 ? "text-emerald-600 dark:text-emerald-400" :
-                        "text-muted-foreground",
-                      )}>
-                        {fmtDepth(c.queueAheadUsdc)}
+                      {/* Queue ahead, split YES (USDC ahead of YES BUY) ·
+                          NO (USDC ahead of NO BUY). The FIFO protection
+                          on each leg and the denominator of each leg's
+                          fill-risk component. */}
+                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
+                        <LegTag leg="Y" />
+                        <span className={cn(
+                          c.queueAheadUsdc === null ? "text-muted-foreground/40" :
+                          c.queueAheadUsdc === 0 ? "text-muted-foreground" :
+                          c.queueAheadUsdc >= 300 ? "text-emerald-600 dark:text-emerald-400" :
+                          "text-muted-foreground",
+                        )}>
+                          {fmtDepth(c.queueAheadUsdc)}
+                        </span>
+                        <span className="text-muted-foreground/40 mx-1.5">·</span>
+                        <LegTag leg="N" />
+                        <span className={cn(
+                          c.noQueueAheadUsdc === null ? "text-muted-foreground/40" :
+                          c.noQueueAheadUsdc === 0 ? "text-muted-foreground" :
+                          c.noQueueAheadUsdc >= 300 ? "text-emerald-600 dark:text-emerald-400" :
+                          "text-muted-foreground",
+                        )}>
+                          {fmtDepth(c.noQueueAheadUsdc)}
+                        </span>
                       </td>
 
                       {/* Event start time — "—" once the event has already started
@@ -590,13 +661,29 @@ export function MarketsView() {
                             (c.outcome === "skipped_starts_too_soon" && c.eventStartTime
                               ? fmtCountdown(c.eventStartTime)
                               : null);
+                          // Refine per-leg-failure badge labels so the failing
+                          // leg is visible at a glance — the tooltip still
+                          // carries the full message. The DB stores the leg
+                          // as "bid" / "ask" / "both" (orderbook-side
+                          // terminology), but we render it as YES / NO /
+                          // both because that matches the operator's mental
+                          // model: the bot places BUY YES (bid leg) and
+                          // BUY NO (ask leg via complement).
+                          const legLabel = (s: "bid" | "ask" | "both"): string =>
+                            s === "bid" ? "yes" : s === "ask" ? "no" : "both";
+                          let badgeLabel = style.label;
+                          if (c.outcome === "skipped_shield_unsatisfiable" && c.shieldFailedSide) {
+                            badgeLabel = `Shield (${legLabel(c.shieldFailedSide)})`;
+                          } else if (c.outcome === "skipped_thin_dump_book" && c.dumpBookFailedSide) {
+                            badgeLabel = `Thin Dump (${legLabel(c.dumpBookFailedSide)})`;
+                          }
                           return tooltipDetail !== null ? (
                             <DetailTooltip detail={tooltipDetail}>
                               <Badge
                                 variant={style.variant}
                                 className={cn("text-sm whitespace-nowrap cursor-default underline decoration-dotted decoration-current underline-offset-2", style.className)}
                               >
-                                {style.label}
+                                {badgeLabel}
                               </Badge>
                             </DetailTooltip>
                           ) : (
@@ -604,7 +691,7 @@ export function MarketsView() {
                               variant={style.variant}
                               className={cn("text-sm whitespace-nowrap", style.className)}
                             >
-                              {style.label}
+                              {badgeLabel}
                             </Badge>
                           );
                         })()}

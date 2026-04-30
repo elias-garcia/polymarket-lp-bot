@@ -139,31 +139,35 @@ const makerOrderSchema = z.object({
 const userTradeSchema = z
   .object({
     type: z.literal("TRADE"),   // actual wire field — NOT event_type
-    /** Unique trade ID. One message per status transition — we act only on CONFIRMED. */
+    /** Unique trade ID. One message per status transition — we act only on MINED. */
     id: z.string(),
     taker_order_id: z.string(),
     asset_id: z.string(),
     market: z.string(),
     /**
-     * Side from the TAKER's perspective (the side that crossed the spread).
-     * If we were the taker, our side equals this. If we were a maker, our side
-     * is the opposite.
+     * Per docs: "From taker's perspective". When we are the taker, our side
+     * equals this directly. When we are a maker, our side is derived from
+     * the outcome relationship (see fill-handler), NOT a blind inversion.
      */
     side: z.enum(["BUY", "SELL"]),
+    /** Outcome (e.g. "YES"/"NO") of the asset that traded. Used for the
+     *  same-outcome vs complementary-outcome side derivation in the fill-handler. */
+    outcome: z.string(),
     size: z.string().transform(Number),
     price: z.string().transform(Number),
     /**
-     * Polymarket's UUID for the user receiving this notification — i.e., us
-     * (the user-channel WS is filtered server-side by API key). The same UUID
-     * appears on `maker_orders[].owner` for any of our resting orders that
-     * matched, which is what we use to disambiguate maker-vs-taker without
-     * needing a client-side `placedOrders` map.
+     * Per docs: "API key of the taker". Same identity as `trade_owner` from
+     * what we've observed, both pointing at the trade initiator. We compare
+     * these against our cached `ourUuid` (bootstrapped from the first event
+     * where `placedOrders` matches) to detect external orders from the same
+     * wallet (e.g., manual UI sells).
      */
+    owner: z.string(),
     trade_owner: z.string(),
     /**
      * MATCHED  — trade matched, sent to executor (revertible).
-     * MINED    — observed on-chain, pre-finality (still revertible).
-     * CONFIRMED — achieved finality (terminal success — only status we act on).
+     * MINED    — observed on-chain, post-settlement on Polygon (only status we act on).
+     * CONFIRMED — achieved finality (we don't wait for this — MINED is enough).
      * RETRYING — transaction failed, operator resubmitting.
      * FAILED   — permanently failed (terminal failure).
      *

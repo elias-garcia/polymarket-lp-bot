@@ -135,9 +135,11 @@ export function createRewardScannerEngine({
       // Trade-derived metrics: null when the market was rejected by preFilter
       // before fetchTrades12h, so we never computed them.
       bidVol12h: number | null;
+      askVol12h: number | null;
       depthBidUsdc: number | null;
       depthAskUsdc: number | null;
       queueAheadUsdc: number | null;
+      noQueueAheadUsdc: number | null;
       fillRisk: number | null;
       marketShareFactor: number | null;
       expectedDailyReward: number | null;
@@ -146,6 +148,9 @@ export function createRewardScannerEngine({
       feeCostPerDay: number | null;
       compositeScore: number | null;
       shieldUsdc: number | null;
+      shieldUsdcNo: number | null;
+      shieldFailedSide: "bid" | "ask" | "both" | null;
+      dumpBookFailedSide: "bid" | "ask" | "both" | null;
     };
 
     const rows: Row[] = [];
@@ -181,9 +186,11 @@ export function createRewardScannerEngine({
         minOrderSize: cfg.minOrderSize,
         volume24h: cfg.volume24h,
         bidVol12h: cfg.bidVol12h,
+        askVol12h: cfg.askVol12h,
         depthBidUsdc: cfg.depthBidUsdc,
         depthAskUsdc: cfg.depthAskUsdc,
         queueAheadUsdc: cfg.queueAheadUsdc,
+        noQueueAheadUsdc: cfg.noQueueAheadUsdc,
         fillRisk: cfg.fillRisk,
         marketShareFactor: cfg.marketShareFactor,
         expectedDailyReward: cfg.expectedDailyReward,
@@ -192,6 +199,9 @@ export function createRewardScannerEngine({
         feeCostPerDay: cfg.feeCostPerDay,
         compositeScore: cfg.compositeScore,
         shieldUsdc: cfg.shieldUsdc,
+        shieldUsdcNo: cfg.shieldUsdcNo,
+        shieldFailedSide: null, // active configs passed shield by definition
+        dumpBookFailedSide: null, // and they passed the dump-book check too
       });
     }
 
@@ -217,10 +227,12 @@ export function createRewardScannerEngine({
           eventStartTime: cfg.eventStartTime ?? null,
           minOrderSize: cfg.minOrderSize,
           volume24h: cfg.volume24h,
-        bidVol12h: cfg.bidVol12h,
+          bidVol12h: cfg.bidVol12h,
+          askVol12h: cfg.askVol12h,
           depthBidUsdc: cfg.depthBidUsdc,
           depthAskUsdc: cfg.depthAskUsdc,
           queueAheadUsdc: cfg.queueAheadUsdc,
+          noQueueAheadUsdc: cfg.noQueueAheadUsdc,
           fillRisk: cfg.fillRisk,
           marketShareFactor: cfg.marketShareFactor,
           expectedDailyReward: cfg.expectedDailyReward,
@@ -229,6 +241,9 @@ export function createRewardScannerEngine({
           feeCostPerDay: cfg.feeCostPerDay,
           compositeScore: cfg.compositeScore,
           shieldUsdc: cfg.shieldUsdc,
+          shieldUsdcNo: cfg.shieldUsdcNo,
+          shieldFailedSide: null,
+          dumpBookFailedSide: null,
         });
       }
     }
@@ -238,13 +253,36 @@ export function createRewardScannerEngine({
       if (sk.reason === "capital_too_low" && sk.minOrderSize !== undefined) {
         outcomeDetail = `min=$${sk.minOrderSize}${sk.capitalNeeded !== undefined ? ` need=$${sk.capitalNeeded}` : ""}`;
       } else if (sk.reason === "shield_unsatisfiable") {
-        outcomeDetail = "insufficient in-zone bid depth";
+        // Surface the specific leg(s) that failed so operators can tell at a
+        // glance which side is the problem. Falls back to the generic message
+        // when the side is unknown (older skip records pre-dating the field).
+        if (sk.shieldFailedSide === "bid") {
+          outcomeDetail = "YES BUY shield — insufficient in-zone bid depth";
+        } else if (sk.shieldFailedSide === "ask") {
+          outcomeDetail = "NO BUY shield — insufficient in-zone ask depth";
+        } else if (sk.shieldFailedSide === "both") {
+          outcomeDetail = "both legs — insufficient in-zone depth";
+        } else {
+          outcomeDetail = "insufficient in-zone depth";
+        }
       } else if (sk.reason === "zone_too_narrow") {
         outcomeDetail = "bid-ask spread exceeds 2× rewards max-spread";
       } else if (sk.reason === "clob_failed" && sk.clobError !== undefined) {
         outcomeDetail = sk.clobError;
       } else if (sk.reason === "thin_dump_book") {
-        outcomeDetail = "bid book too thin to dump safely after a fill";
+        // Surface which leg's dump book is the bottleneck so the operator
+        // can see "YES BUY can't be safely unwound" vs "NO BUY can't" vs
+        // "both" without consulting bot logs. Mirrors the per-leg detail
+        // we already emit for shield_unsatisfiable.
+        if (sk.dumpBookFailedSide === "bid") {
+          outcomeDetail = "YES leg — bid book too thin to dump safely after a fill";
+        } else if (sk.dumpBookFailedSide === "ask") {
+          outcomeDetail = "NO leg — bid book too thin to dump safely after a fill";
+        } else if (sk.dumpBookFailedSide === "both") {
+          outcomeDetail = "both legs — bid book too thin to dump safely after a fill";
+        } else {
+          outcomeDetail = "bid book too thin to dump safely after a fill";
+        }
       } else if (sk.reason === "incomplete_volume_data") {
         outcomeDetail = "12h trade history truncated — cannot size shield safely";
       }
@@ -265,9 +303,11 @@ export function createRewardScannerEngine({
         // estimate). preFilter skips never ran /trades, so every trade-derived
         // metric stays `null` to signal "not measured" (distinct from zero).
         bidVol12h: sk.bidVol12h ?? null,
+        askVol12h: sk.askVol12h ?? null,
         depthBidUsdc: sk.depthBidUsdc ?? null,
         depthAskUsdc: sk.depthAskUsdc ?? null,
         queueAheadUsdc: sk.queueAheadUsdc ?? null,
+        noQueueAheadUsdc: sk.noQueueAheadUsdc ?? null,
         fillRisk: sk.fillRisk ?? null,
         marketShareFactor: sk.marketShareFactor ?? null,
         expectedDailyReward: sk.expectedDailyReward ?? null,
@@ -276,6 +316,9 @@ export function createRewardScannerEngine({
         feeCostPerDay: sk.feeCostPerDay ?? null,
         compositeScore: sk.compositeScore ?? null,
         shieldUsdc: sk.shieldUsdc ?? null,
+        shieldUsdcNo: sk.shieldUsdcNo ?? null,
+        shieldFailedSide: sk.shieldFailedSide ?? null,
+        dumpBookFailedSide: sk.dumpBookFailedSide ?? null,
       });
     }
 

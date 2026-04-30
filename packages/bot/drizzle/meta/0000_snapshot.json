@@ -1,5 +1,5 @@
 {
-  "id": "a3b73aba-5cff-4895-8cd6-8c2c6e378e37",
+  "id": "76f5df23-3eba-4e79-bcf9-b99ed19cb914",
   "prevId": "00000000-0000-0000-0000-000000000000",
   "version": "7",
   "dialect": "postgresql",
@@ -608,6 +608,18 @@
           "primaryKey": false,
           "notNull": false
         },
+        "outcome_yes": {
+          "name": "outcome_yes",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "outcome_no": {
+          "name": "outcome_no",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "neg_risk": {
           "name": "neg_risk",
           "type": "boolean",
@@ -630,6 +642,13 @@
         },
         "bid_vol_12h": {
           "name": "bid_vol_12h",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'0'"
+        },
+        "ask_vol_12h": {
+          "name": "ask_vol_12h",
           "type": "numeric",
           "primaryKey": false,
           "notNull": true,
@@ -1500,6 +1519,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "ask_vol_12h": {
+          "name": "ask_vol_12h",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": false
+        },
         "depth_bid_usdc": {
           "name": "depth_bid_usdc",
           "type": "numeric",
@@ -1514,6 +1539,12 @@
         },
         "queue_ahead_usdc": {
           "name": "queue_ahead_usdc",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "no_queue_ahead_usdc": {
+          "name": "no_queue_ahead_usdc",
           "type": "numeric",
           "primaryKey": false,
           "notNull": false
@@ -1563,6 +1594,24 @@
         "shield_usdc": {
           "name": "shield_usdc",
           "type": "numeric",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "shield_usdc_no": {
+          "name": "shield_usdc_no",
+          "type": "numeric",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "shield_failed_side": {
+          "name": "shield_failed_side",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
+        "dump_book_failed_side": {
+          "name": "dump_book_failed_side",
+          "type": "text",
           "primaryKey": false,
           "notNull": false
         }

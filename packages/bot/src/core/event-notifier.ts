@@ -69,6 +69,11 @@ export function createEventNotifier({
     // captures every leg; we just skip the per-fill ping for them.
     if (e.side !== "BUY") return;
     const total = e.filledSize * e.price;
+    // YES vs NO label — under two-sided quoting we BUY both sides so the
+    // operator needs to know which leg filled. Derived from marketConfigs
+    // by matching the fill's tokenId against yesTokenId.
+    const cfg = store.getState().marketConfigs[e.marketId];
+    const sideLabel = cfg?.yesTokenId === e.tokenId ? "YES" : "NO";
     // order:filled is emitted on WS CONFIRMED, so transactionHash is always present.
     const txLink = e.transactionHash
       ? `\n<a href="${explorerTxBaseUrl}${e.transactionHash}">View on Polygonscan</a>`
@@ -76,7 +81,7 @@ export function createEventNotifier({
     const msg =
       `🔔 <b>Fill</b>\n` +
       `${titleLine(e.marketId)}\n` +
-      `BUY ${e.filledSize} @ $${e.price.toFixed(2)} = $${total.toFixed(2)}` +
+      `BUY ${e.filledSize} ${sideLabel} @ $${e.price.toFixed(2)} = $${total.toFixed(2)}` +
       txLink;
     send(msg);
   };

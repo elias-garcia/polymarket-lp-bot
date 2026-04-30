@@ -281,6 +281,9 @@ async function main(): Promise<void> {
     depthShieldMultiplier: config.lp.depthShieldMultiplier,
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
     stopLossThreshold: config.unwind.stopLossThreshold,
+    // Must match the order-manager's split so the scanner's share-factor
+    // prediction stays consistent with actual placement.
+    askSideCapitalRatio: config.lp.askSideCapitalRatio,
     log: log.child("rewards"),
   });
 
@@ -528,6 +531,8 @@ async function main(): Promise<void> {
             maxPosition: 100_000, // permissive; the position is already filled
             eventStartTime: g.gameStartTime,
             eventSlug: g.eventSlug || null,
+            outcomeYes: g.outcomeYes || null,
+            outcomeNo: g.outcomeNo || null,
             makerFeeRate: g.makerFeeRate,
             volume24h: 0,
             bidVol12h: 0,

@@ -81,10 +81,13 @@ CREATE TABLE "market_configs" (
 	"max_position" integer NOT NULL,
 	"event_start_time" text,
 	"event_slug" text,
+	"outcome_yes" text,
+	"outcome_no" text,
 	"neg_risk" boolean DEFAULT false NOT NULL,
 	"neg_risk_market_id" text,
 	"maker_fee_rate" integer DEFAULT 0 NOT NULL,
 	"bid_vol_12h" numeric DEFAULT '0' NOT NULL,
+	"ask_vol_12h" numeric DEFAULT '0' NOT NULL,
 	"market_share_factor" numeric DEFAULT '0' NOT NULL,
 	"composite_score" numeric DEFAULT '0' NOT NULL,
 	"status" text DEFAULT 'eligible' NOT NULL,
@@ -183,9 +186,11 @@ CREATE TABLE "scanner_candidates" (
 	"min_order_size" integer,
 	"volume_24h" numeric DEFAULT '0' NOT NULL,
 	"bid_vol_12h" numeric,
+	"ask_vol_12h" numeric,
 	"depth_bid_usdc" numeric,
 	"depth_ask_usdc" numeric,
 	"queue_ahead_usdc" numeric,
+	"no_queue_ahead_usdc" numeric,
 	"fill_risk" numeric,
 	"market_share_factor" numeric,
 	"expected_daily_reward" numeric,
@@ -193,7 +198,10 @@ CREATE TABLE "scanner_candidates" (
 	"dump_cost_per_day" numeric,
 	"fee_cost_per_day" numeric,
 	"composite_score" numeric,
-	"shield_usdc" numeric
+	"shield_usdc" numeric,
+	"shield_usdc_no" numeric,
+	"shield_failed_side" text,
+	"dump_book_failed_side" text
 );
 --> statement-breakpoint
 CREATE TABLE "scanner_run_events" (

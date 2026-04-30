@@ -715,6 +715,7 @@ export async function GET(): Promise<Response> {
         market_id: string;
         volume_24h: string;
         bid_vol_12h: string;
+        ask_vol_12h: string;
         fill_risk: string;
         market_share_factor: string;
         expected_daily_reward: string;
@@ -723,10 +724,13 @@ export async function GET(): Promise<Response> {
         fee_cost_per_day: string;
         composite_score: string;
         shield_usdc: string;
+        shield_usdc_no: string;
         queue_ahead_usdc: string;
+        no_queue_ahead_usdc: string;
       }>(sql`
         SELECT DISTINCT ON (market_id) market_id, volume_24h,
                COALESCE(bid_vol_12h, 0) AS bid_vol_12h,
+               COALESCE(ask_vol_12h, 0) AS ask_vol_12h,
                fill_risk,
                COALESCE(market_share_factor, 0) AS market_share_factor,
                COALESCE(expected_daily_reward, 0) AS expected_daily_reward,
@@ -735,7 +739,9 @@ export async function GET(): Promise<Response> {
                COALESCE(fee_cost_per_day, 0) AS fee_cost_per_day,
                COALESCE(composite_score, 0) AS composite_score,
                COALESCE(shield_usdc, 0) AS shield_usdc,
-               COALESCE(queue_ahead_usdc, 0) AS queue_ahead_usdc
+               COALESCE(shield_usdc_no, 0) AS shield_usdc_no,
+               COALESCE(queue_ahead_usdc, 0) AS queue_ahead_usdc,
+               COALESCE(no_queue_ahead_usdc, 0) AS no_queue_ahead_usdc
         FROM scanner_candidates
         ORDER BY market_id, scanned_at DESC
       `),
@@ -819,6 +825,17 @@ export async function GET(): Promise<Response> {
         .select({
           stopLossThreshold: botConfig.stopLossThreshold,
           preEventFakThresholdHours: botConfig.preEventFakThresholdHours,
+          /**
+           * Two terms feed the bot's shield computation:
+           *   shield = max(vol12h × multiplier, minUsdc)
+           * The dashboard surfaces both so it can label the shield badge
+           * '(floor)' when the floor is binding (vol × multiplier < minUsdc)
+           * and '(vol)' when the vol-scaled term takes over. Lets the
+           * operator see at a glance which regime they're in for any
+           * given market without doing the multiplication by hand.
+           */
+          depthShieldMultiplier: botConfig.depthShieldMultiplier,
+          depthShieldMinUsdc: botConfig.depthShieldMinUsdc,
         })
         .from(botConfig)
         .orderBy(desc(botConfig.createdAt))
@@ -882,6 +899,7 @@ export async function GET(): Promise<Response> {
     // Latest scanner metrics per market, sourced from scanner_candidates.
     const volumeMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.volume_24h)]));
     const bidVol12hMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.bid_vol_12h)]));
+    const askVol12hMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.ask_vol_12h)]));
     const fillRiskMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.fill_risk)]));
     const marketShareFactorMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.market_share_factor)]));
     const expectedDailyRewardMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.expected_daily_reward)]));
@@ -892,6 +910,8 @@ export async function GET(): Promise<Response> {
     // shieldUsdc is written by the bot using its actual depthShieldMultiplier/depthShieldMinUsdc config.
     // Reading it from DB avoids the dashboard having to replicate the formula with potentially wrong defaults.
     const shieldUsdcMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.shield_usdc)]));
+    const shieldUsdcNoMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.shield_usdc_no)]));
+    const noQueueAheadUsdcMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.no_queue_ahead_usdc)]));
     const queueAheadUsdcMap = new Map(latestVolumeRows.map((r) => [r.market_id, Number(r.queue_ahead_usdc)]));
 
     const walletEarningsMap = new Map(walletEarnings.map((e) => [e.conditionId, e]));
@@ -968,7 +988,29 @@ export async function GET(): Promise<Response> {
       const fillRisk = fillRiskMap.get(c.marketId) ?? 0;
       const scannerShareFactor = marketShareFactorMap.get(c.marketId) ?? 0;
       const shieldUsdc = shieldUsdcMap.get(c.marketId) ?? 0;
+      const shieldUsdcNo = shieldUsdcNoMap.get(c.marketId) ?? 0;
       const queueAheadUsdc = queueAheadUsdcMap.get(c.marketId) ?? 0;
+      const noQueueAheadUsdc = noQueueAheadUsdcMap.get(c.marketId) ?? 0;
+      const askVol12h = askVol12hMap.get(c.marketId) ?? 0;
+      // Detect which term of `max(vol × multiplier, minUsdc)` is binding
+      // for each leg. Lets the cockpit annotate the shield badge with
+      // '(floor)' vs '(vol)' so the operator can see whether market
+      // activity has grown past the floor or whether the floor is what's
+      // protecting them. Only meaningful when bot config is loaded.
+      const cfgMultiplier = botCfgRows[0]?.depthShieldMultiplier !== undefined &&
+        botCfgRows[0].depthShieldMultiplier !== null
+        ? Number(botCfgRows[0].depthShieldMultiplier)
+        : null;
+      const cfgMinUsdc = botCfgRows[0]?.depthShieldMinUsdc !== undefined &&
+        botCfgRows[0].depthShieldMinUsdc !== null
+        ? Number(botCfgRows[0].depthShieldMinUsdc)
+        : null;
+      const shieldYesIsFloor = cfgMultiplier !== null && cfgMinUsdc !== null
+        ? bidVol12h * cfgMultiplier < cfgMinUsdc
+        : null;
+      const shieldNoIsFloor = cfgMultiplier !== null && cfgMinUsdc !== null
+        ? askVol12h * cfgMultiplier < cfgMinUsdc
+        : null;
       const expectedDailyReward = expectedDailyRewardMap.get(c.marketId) ?? 0;
       const expectedFillsPerDay = expectedFillsPerDayMap.get(c.marketId) ?? 0;
       const dumpCostPerDay = dumpCostPerDayMap.get(c.marketId) ?? 0;
@@ -1008,6 +1050,15 @@ export async function GET(): Promise<Response> {
           rewardsMaxSpread: Number(c.rewardsMaxSpread),
           eventStartTime: c.eventStartTime,
           eventSlug: c.eventSlug,
+          /**
+           * Human-readable outcome names — for binary markets these are
+           * 'Yes'/'No'; for negRisk match markets they're the player or
+           * team names ('Antoine Ghibaudo' / 'Andrej Nedic'). Persisted
+           * by the bot at scanner time from the gamma feed; null on
+           * legacy rows that pre-date the column.
+           */
+          outcomeYes: c.outcomeYes,
+          outcomeNo: c.outcomeNo,
           negRisk: c.negRisk,
           minOrderSize: Number(c.minOrderSize),
           yesTokenId: c.yesTokenId,
@@ -1048,7 +1099,26 @@ export async function GET(): Promise<Response> {
         totalDumpCost: dump.totalDumpCost,
         recentTrades,
         shieldUsdc,
+        /**
+         * NO-leg shield + queue-ahead. Same semantics as YES-leg fields
+         * but in NO-USDC space — sized off `askVol12h × multiplier` and
+         * walked through the mirrored book at NO prices. Surfaced so the
+         * cockpit can display each leg's protection independently.
+         */
+        shieldUsdcNo,
         queueAheadUsdc,
+        noQueueAheadUsdc,
+        /**
+         * Per-leg flags: which term of `max(vol × multiplier, minUsdc)`
+         * is the binding shield value. true = the floor is taking over
+         * (low/no 12h volume); false = the vol-scaled term wins (the
+         * market has enough activity that the floor is no longer the
+         * limit). null when bot config isn't loaded yet. Lets the
+         * cockpit show '🛡 y \$1k (floor)' vs '🛡 y \$4.2k (vol)' so the
+         * operator can see at a glance which regime each leg is in.
+         */
+        shieldYesIsFloor,
+        shieldNoIsFloor,
         fillRisk,
         expectedDailyReward,
         expectedFillsPerDay,
