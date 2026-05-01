@@ -3,6 +3,7 @@
 import useSWR from "swr";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { DetailTooltip } from "@/components/detail-tooltip";
 import { useEffect, useState } from "react";
 import {
   AlertTriangle,
@@ -231,27 +232,32 @@ function MarketTitleLink({
   eventSlug: string | null;
   className?: string;
 }): React.JSX.Element {
-  // Native `title` attribute on both branches surfaces the full market
-  // name on hover (desktop) or long-press (mobile/touch), so it's
-  // readable even when `line-clamp-2` truncates the visible text on
-  // narrow viewports or for very long tournament titles.
+  // DetailTooltip surfaces the full title on hover (desktop) with a
+  // styled, viewport-clamped bubble — useful when `line-clamp-2`
+  // truncates the visible text. The native `title` attribute on the
+  // inner element acts as the touch-device fallback (long-press
+  // reveals it on iOS/Android Safari).
   if (eventSlug === null || eventSlug === "") {
     return (
-      <span className={className} title={title}>
-        {title}
-      </span>
+      <DetailTooltip detail={title}>
+        <span className={className} title={title}>
+          {title}
+        </span>
+      </DetailTooltip>
     );
   }
   return (
-    <a
-      href={`https://polymarket.com/event/${eventSlug}`}
-      target="_blank"
-      rel="noopener noreferrer"
-      className={cn("hover:underline decoration-dotted underline-offset-2", className)}
-      title={`${title} — open on Polymarket`}
-    >
-      {title}
-    </a>
+    <DetailTooltip detail={title}>
+      <a
+        href={`https://polymarket.com/event/${eventSlug}`}
+        target="_blank"
+        rel="noopener noreferrer"
+        className={cn("hover:underline decoration-dotted underline-offset-2", className)}
+        title={`${title} — open on Polymarket`}
+      >
+        {title}
+      </a>
+    </DetailTooltip>
   );
 }
 
