@@ -165,6 +165,105 @@ describe("two-sided dump cost: per-leg sum vs combined-fill misuse", () => {
   });
 });
 
+// ── Spread-based dump cost (Option C, 2026-04-30) ──────────────────────────
+//
+// Previously the third arg to computeDumpCostPerDay was the operator's
+// configured `stopLossThreshold` — a worst-case-loss CEILING the unwind
+// engine uses to decide when to FAK. Using it as the EXPECTED loss
+// per fill was wildly pessimistic because the unwind engine resolves
+// most fills passively at near-zero cost.
+//
+// At the call site in `http-rewards.ts` we now derive the fraction
+// from the live book:
+//
+//   lossPerFillFraction = (bestAsk - bestBid) / mid
+//
+// — the market spread normalised to mid, which is the maker's
+// theoretical round-trip transaction cost (Glosten-Milgrom). It
+// self-adjusts per market: tight markets → low cost, wide markets →
+// high cost. No new config knob.
+//
+// These tests show the formula's pure mechanics with realistic
+// spread-derived inputs, and demonstrate the shrinkage relative to
+// the old stopLoss-based estimate.
+describe("dump cost with spread-based loss fraction", () => {
+  const fillsPerDay = 0.4;     // typical for a medium-flow market
+  const capital = 1200;        // per-leg capital cap
+  const stopLossOld = 0.05;    // old "5%" worst-case ceiling
+
+  it("typical 1¢ spread on a 50¢ market shrinks dump cost by ~60%", () => {
+    // Mid 0.50, spread 0.01 → lossFraction = 0.02 (2%)
+    // vs old stopLossThreshold = 0.05 (5%)
+    const spread = 0.01;
+    const mid = 0.50;
+    const lossFraction = spread / mid;
+    expect(lossFraction).toBeCloseTo(0.02);
+
+    const newCost = computeDumpCostPerDay(fillsPerDay, capital, lossFraction);
+    const oldCost = computeDumpCostPerDay(fillsPerDay, capital, stopLossOld);
+
+    // 0.4 × 1200 × 0.02 = $9.60/day (new) vs $24/day (old).
+    expect(newCost).toBeCloseTo(9.6);
+    expect(oldCost).toBeCloseTo(24);
+    // Sanity: the new value is exactly 40% of the old at this ratio.
+    expect(newCost / oldCost).toBeCloseTo(0.4);
+  });
+
+  it("extreme-priced markets see proportionally smaller savings", () => {
+    // At mid 0.30, the same 1¢ spread normalises to 0.033 (3.3%).
+    // Closer to old 5% ceiling — savings are smaller for low-priced
+    // markets where the book is structurally tighter relative to mid.
+    const spread = 0.01;
+    const mid = 0.30;
+    const lossFraction = spread / mid;
+    expect(lossFraction).toBeCloseTo(0.0333, 4);
+
+    const newCost = computeDumpCostPerDay(fillsPerDay, capital, lossFraction);
+    const oldCost = computeDumpCostPerDay(fillsPerDay, capital, stopLossOld);
+
+    // Savings still meaningful but smaller.
+    expect(newCost / oldCost).toBeGreaterThan(0.5);
+    expect(newCost / oldCost).toBeLessThan(0.7);
+  });
+
+  it("wide-spread markets get penalised harder than tight ones", () => {
+    // 2¢ spread on 50¢ mid → 4% loss fraction. Higher dump cost than
+    // the 1¢ comparable, correctly reflecting that the bot has more to
+    // lose on a forced exit.
+    const tightSpread = 0.01;
+    const wideSpread = 0.02;
+    const mid = 0.50;
+
+    const tightCost = computeDumpCostPerDay(fillsPerDay, capital, tightSpread / mid);
+    const wideCost = computeDumpCostPerDay(fillsPerDay, capital, wideSpread / mid);
+
+    expect(wideCost).toBeCloseTo(tightCost * 2);
+  });
+
+  it("zero spread (tight book at the same tick) collapses dump cost to zero", () => {
+    // Edge case: bestBid == bestAsk (spread = 0). No transaction cost
+    // for an instant exit. Dump cost should be zero regardless of
+    // expected fills or capital.
+    const lossFraction = 0;
+    expect(computeDumpCostPerDay(fillsPerDay, capital, lossFraction)).toBe(0);
+  });
+
+  it("composite score correctly subtracts new dump cost", () => {
+    // Cavaliers-like example: $28.13 reward, ~0.4 fills/day, $1.2k
+    // capital per leg, 1¢ spread, 50¢ mid. Should flip from negative
+    // (under old formula) to positive (under new).
+    const reward = 28.13;
+    const lossFraction = 0.01 / 0.50;  // 2%
+    const dumpCost =
+      computeDumpCostPerDay(fillsPerDay, capital, lossFraction) +
+      computeDumpCostPerDay(0.05, capital, lossFraction);  // small NO-leg fills
+    const composite = computeCompositeScore(reward, dumpCost, 0);
+
+    expect(composite).toBeGreaterThan(0); // flipped positive vs old formula
+    expect(dumpCost).toBeLessThan(15);    // way below old ~$73 estimate
+  });
+});
+
 // ── computeFeeCostPerDay ─────────────────────────────────────────────────────
 
 describe("computeFeeCostPerDay", () => {

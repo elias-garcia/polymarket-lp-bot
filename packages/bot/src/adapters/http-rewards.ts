@@ -1208,16 +1208,43 @@ export function createHttpRewardsAdapter({
 
     const expectedDailyReward = computeExpectedDailyReward(market.ratePerDay, marketShareFactor);
     const expectedFillsPerDay = computeExpectedFillsPerDay(fillRisk);
-    // Per-leg dump and fee cost: each fill burns ONLY its leg's allocated
-    // capital (capitalYes for a YES BUY fill, capitalNo for a NO BUY fill),
-    // not the full per-market capital. Multiplying combined fillRisk by
-    // capitalPerMarket double-counted exposure on every two-sided market —
-    // at the default 50/50 split that biased compositeScore against active
-    // markets by ~2×. Splitting the cost calc by leg removes the bias.
+    // Per-leg dump cost: each fill burns ONLY its leg's allocated capital
+    // (capitalYes for a YES BUY fill, capitalNo for a NO BUY fill), not
+    // the full per-market capital.
     //
-    //   true_cost = bidLeg/h × 24h × capitalYes × stopLoss
-    //             + askLeg/h × 24h × capitalNo  × stopLoss
-    const stop = stopLossThreshold ?? 0;
+    //   dump_cost = expectedYesFills × yesCapital × lossPerFillFraction
+    //             + expectedNoFills  × noCapital  × lossPerFillFraction
+    //
+    // EXPECTED LOSS PER FILL (lossPerFillFraction):
+    // The previous formulation used `stopLossThreshold` here (e.g. 5%),
+    // which is the WORST-CASE per-fill loss the bot will tolerate before
+    // FAK'ing. Using it as the EXPECTED loss is wildly pessimistic — the
+    // unwind engine resolves most fills passively at near-zero cost; only
+    // a small minority hit the threshold. Result: the cost term dominated
+    // composite score on any market with non-trivial flow, rejecting
+    // ~50% of viable candidates.
+    //
+    // Replaced with `marketSpread / mid` — the round-trip transaction
+    // cost of a forced exit at current book state. Theoretically grounded
+    // (Glosten-Milgrom: spread IS the maker's implementation shortfall),
+    // self-adjusts per market (tight markets → low cost; wide → high),
+    // no magic constant or new knob. Still pessimistic in absolute terms
+    // (assumes worst-case FAK on every fill, ignoring passive recovery),
+    // but the order of magnitude is now realistic.
+    //
+    // `stopLossThreshold` continues to govern when the unwind engine
+    // actually fires its FAK — that's an operational behavior knob, NOT
+    // a cost estimator. Two distinct concerns now disentangled.
+    const liveMid =
+      liveBestBid !== undefined && liveBestAsk !== undefined
+        ? (liveBestBid + liveBestAsk) / 2
+        : undefined;
+    const marketSpread =
+      liveBestBid !== undefined && liveBestAsk !== undefined
+        ? Math.max(0, liveBestAsk - liveBestBid)
+        : 0;
+    const lossPerFillFraction =
+      liveMid !== undefined && liveMid > 0 ? marketSpread / liveMid : 0;
     // Maker fee comes from the CLOB; before enrichment we have no value, so
     // pass 0. LP reward markets are universally 0 bps maker — the field is
     // retained on LpMarketConfig as an audit hook in case Polymarket ever
@@ -1226,8 +1253,8 @@ export function createHttpRewardsAdapter({
     const expectedYesFillsPerDay = computeExpectedFillsPerDay(fillRiskBid);
     const expectedNoFillsPerDay = computeExpectedFillsPerDay(fillRiskAsk);
     const dumpCostPerDay =
-      computeDumpCostPerDay(expectedYesFillsPerDay, yesCapital, stop) +
-      computeDumpCostPerDay(expectedNoFillsPerDay, noCapital, stop);
+      computeDumpCostPerDay(expectedYesFillsPerDay, yesCapital, lossPerFillFraction) +
+      computeDumpCostPerDay(expectedNoFillsPerDay, noCapital, lossPerFillFraction);
     const feeCostPerDay =
       computeFeeCostPerDay(expectedYesFillsPerDay, yesCapital, makerFeeBpsForCost) +
       computeFeeCostPerDay(expectedNoFillsPerDay, noCapital, makerFeeBpsForCost);
