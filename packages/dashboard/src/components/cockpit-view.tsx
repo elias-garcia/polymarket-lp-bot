@@ -231,8 +231,16 @@ function MarketTitleLink({
   eventSlug: string | null;
   className?: string;
 }): React.JSX.Element {
+  // Native `title` attribute on both branches surfaces the full market
+  // name on hover (desktop) or long-press (mobile/touch), so it's
+  // readable even when `line-clamp-2` truncates the visible text on
+  // narrow viewports or for very long tournament titles.
   if (eventSlug === null || eventSlug === "") {
-    return <span className={className}>{title}</span>;
+    return (
+      <span className={className} title={title}>
+        {title}
+      </span>
+    );
   }
   return (
     <a
@@ -240,7 +248,7 @@ function MarketTitleLink({
       target="_blank"
       rel="noopener noreferrer"
       className={cn("hover:underline decoration-dotted underline-offset-2", className)}
-      title="Open on Polymarket"
+      title={`${title} — open on Polymarket`}
     >
       {title}
     </a>
