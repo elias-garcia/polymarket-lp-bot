@@ -340,7 +340,7 @@ export function MarketsView() {
                       title="In-zone depth per leg, YES · NO. Each leg measured in its own USDC space (YES bids in YES USDC, NO bids in NO USDC). Sorts by YES." />
                   <Th col="queueAheadUsdc"   label="Queue"       sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
                       title="USDC queued ahead of our BUY at the shielded placement tick, YES · NO. The FIFO protection on each leg. Sorts by YES." />
-                  <th className="px-4 py-3 text-right text-sm font-medium text-muted-foreground w-28">Starts In</th>
+                  <th className="px-4 py-3 text-right text-sm font-medium text-muted-foreground w-28 whitespace-nowrap">Starts In</th>
                   <th className="px-4 py-3 text-left text-sm font-medium text-muted-foreground w-36 pl-6">Outcome</th>
                 </tr>
               </thead>
@@ -562,8 +562,11 @@ export function MarketsView() {
 
                       {/* Event start time — "—" once the event has already started
                           (we surface that state as a "Started" badge in the Outcome cell
-                          instead, which reads more naturally). */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
+                          instead, which reads more naturally).
+                          whitespace-nowrap keeps "4d 2h" / "12h 6m" on one line; the
+                          column header (line 343) uses w-28 (7rem) which is enough to
+                          fit the longest countdown the formatter produces without wrap. */}
+                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm whitespace-nowrap">
                         {c.eventStartTime
                           ? (() => {
                               const started = new Date(c.eventStartTime).getTime() <= Date.now();
