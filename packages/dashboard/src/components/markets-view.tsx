@@ -440,7 +440,11 @@ export function MarketsView() {
                           event page when we have the slug. Falls back to
                           plain text for stale rows that predate the
                           event_slug column. */}
-                      <td className="px-4 py-3 max-w-xs">
+                      {/* max-w-md (28rem) — was max-w-xs (20rem). Wider lets
+                          longer market names show on a single line; the
+                          line-clamp-2 below still caps total height for
+                          tournament-titles that overflow. */}
+                      <td className="px-4 py-3 max-w-md">
                         {c.eventSlug !== null && c.eventSlug !== "" ? (
                           <a
                             href={`https://polymarket.com/event/${c.eventSlug}`}
