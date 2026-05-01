@@ -90,7 +90,7 @@ const OUTCOME_STYLES: Record<string, OutcomeStyle> = {
   skipped_thin_dump_book:          { label: "Thin Dump Book",   variant: "outline", className: "text-orange-600 border-orange-400" },
   skipped_incomplete_volume_data:  { label: "Vol Data Incomplete", variant: "outline", className: "text-amber-600 border-amber-400" },
   skipped_below_shield_floor:      { label: "Below Shield Floor",  variant: "outline", className: "text-orange-600 border-orange-400" },
-  skipped_neg_risk:                { label: "NegRisk (multi-outcome)", variant: "outline", className: "text-slate-500 border-slate-400" },
+  skipped_multi_outcome:           { label: "Multi-outcome", variant: "outline", className: "text-slate-500 border-slate-400" },
 };
 
 function getOutcomeStyle(outcome: string): OutcomeStyle {

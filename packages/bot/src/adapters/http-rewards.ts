@@ -467,7 +467,7 @@ export type SkippedMarket = {
     | "midpoint_out_of_range"
     | "thin_dump_book"
     | "incomplete_volume_data"
-    | "neg_risk";
+    | "multi_outcome";
   /** For capital_too_low: the minimum order size required. */
   minOrderSize?: number;
   /** For capital_too_low: the minimum capitalPerMarket needed to trade this market. */
@@ -1699,14 +1699,23 @@ export function createHttpRewardsAdapter({
       minOrderSize: rewardsMinSize,
     } as const;
 
-    // Skip negRisk (multi-outcome) markets — the bot's two-sided LP strategy
-    // assumes a binary market where YES and NO prices sum to 1 under the
-    // merged-book complement. negRisk markets have more than two outcomes,
-    // so the complement invariant doesn't hold and the same capital on both
-    // sides can self-match through the negRiskExchange contract. Binary-only
-    // until we design a separate quoting path for negRisk.
-    if (clobMarket.negRisk === true) {
-      return { proceed: false, skip: { ...clobBase, reason: "neg_risk" } };
+    // Skip markets with more than 2 outcomes. Every conditionId on
+    // Polymarket is binary (YES/NO) today — even within a negRisk
+    // multi-outcome event each sibling conditionId is its own binary
+    // market with its own YES/NO token pair. This filter is purely
+    // defensive: if Polymarket ever surfaces a 3+ outcome conditionId,
+    // our two-sided LP strategy (which relies on the YES + NO = 1
+    // complement invariant) would break, so we reject it explicitly
+    // rather than producing nonsense share factors. We don't intend
+    // to support such markets.
+    //
+    // negRisk binary markets are NOT rejected here — they're treated
+    // identically to plain binary at every layer of the bot (merged
+    // book mirroring, share factor, fill handler routing) and only
+    // differ at the signing layer (negRiskCtfExchange contract instead
+    // of ctfExchange), which the chain adapter routes by `cfg.negRisk`.
+    if (clobMarket.outcomeCount > 2) {
+      return { proceed: false, skip: { ...clobBase, reason: "multi_outcome" } };
     }
 
     const yesTokenId = market.yesTokenId ?? clobMarket.yesTokenId;

@@ -208,6 +208,16 @@ const clobMarketSchema = z
       (raw.tokens?.find((t) => t.outcome.toLowerCase() === "yes") ?? raw.tokens?.[0])?.token_id,
     noTokenId:
       (raw.tokens?.find((t) => t.outcome.toLowerCase() === "no") ?? raw.tokens?.[1])?.token_id,
+    /**
+     * Number of outcomes on this market. Effectively always 2 on Polymarket
+     * today (every conditionId is a binary YES/NO market — even within a
+     * negRisk multi-outcome event each sibling conditionId is its own
+     * binary market). Surfaced so the scanner can defensively reject any
+     * future market with > 2 outcomes — the bot's two-sided LP strategy
+     * relies on the binary YES + NO = 1 invariant and would not generalise
+     * to 3+ outcome conditionIds without a substantial rewrite.
+     */
+    outcomeCount: raw.tokens?.length ?? 0,
     negRisk: raw.neg_risk ?? false,
     negRiskMarketId: raw.neg_risk_market_id ?? null,
     /** Minimum tick size in price units (e.g. 0.01). Falls back to 0.01 if absent. */
@@ -227,6 +237,13 @@ const clobMarketSchema = z
   }));
 
 export type ClobMarket = z.output<typeof clobMarketSchema>;
+
+/**
+ * Re-export the schema for unit tests so we can assert the transform
+ * surfaces `outcomeCount` and `negRisk` correctly from raw API rows.
+ * Not part of the runtime adapter contract.
+ */
+export const __clobMarketSchemaForTesting = clobMarketSchema;
 
 // ─── Credential types ───────────────────────────────────────────
 

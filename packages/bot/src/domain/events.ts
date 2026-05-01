@@ -262,7 +262,7 @@ export type MarketRemovedReason =
   | "starts_too_soon"
   | "no_event_schedule"
   | "token_ids"
-  | "neg_risk";
+  | "multi_outcome";
 
 export type MarketRemovedEvent = Readonly<{
   marketId: MarketId;

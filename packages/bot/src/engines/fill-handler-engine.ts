@@ -42,11 +42,14 @@ export const TTL_SWEEP_INTERVAL_MS = 60 * 1_000;
  * UI sells, etc.) are then identifiable by matching `msg.owner === ourUuid`.
  *
  * `placedOrders` here carries `{side, tokenId, marketId}` — the
- * maker_orders entries don't include a `side` field, and on negRisk
- * complementary matches `msg.market` and `msg.asset_id` are the
- * *taker's* market/token, not ours. Recording our placed
+ * maker_orders entries don't include a `side` field, and on a
+ * complementary same-market match (BUY YES paired against BUY NO via
+ * the CTF / negRisk Exchange split mechanism) `msg.asset_id` is the
+ * *taker's* token, not ours. Recording our placed
  * side+tokenId+marketId at placement time is the only deterministic
- * source for those three fields when we are the maker.
+ * source for those three fields when we are the maker. (`msg.market`
+ * is always our conditionId on binary markets — both plain and
+ * negRisk binary — since each conditionId is its own binary market.)
  *
  * Restart rehydration: `placedOrders` is in-memory and empty after a
  * bot restart. Without re-seeding it, fills on resting orders that
@@ -75,7 +78,8 @@ export const TTL_SWEEP_INTERVAL_MS = 60 * 1_000;
  *   4. External maker (rare: stale resting order from a prior bot session)
  *      `ourUuid` cached AND any `m.owner === ourUuid`. Side derived from the
  *      outcome rule: same outcome → invert msg.side; different outcome →
- *      keep msg.side (the negRisk complementary case).
+ *      keep msg.side (the same-market complementary case where a BUY YES
+ *      and BUY NO matched against each other via the split mechanism).
  *
  * Status filter: MINED only. Polygon's MINED is post-settlement in
  * practice, so no further wait is needed and no buy-then-FAK race protection.
@@ -112,9 +116,9 @@ export function createFillHandlerEngine({
    * this bot has placed. Populated on `order:placed` and via
    * `getOpenOrders()` at boot. Used to attach our recorded
    * side+token+market to a maker fill (the WS event doesn't carry a
-   * `side` on each `maker_orders[i]` entry, and on negRisk
-   * `msg.market`/`msg.asset_id` are the taker's, not ours) and to
-   * recognise our taker orders.
+   * `side` on each `maker_orders[i]` entry, and on a complementary
+   * same-market match `msg.asset_id` is the taker's token, not ours)
+   * and to recognise our taker orders.
    *
    * Cancellation handling: on `order:cancelled` we DO NOT delete the
    * entry — fills can race in after the cancel WS event (Sandro Kopp
@@ -217,9 +221,10 @@ export function createFillHandlerEngine({
    * Resolve the marketId for a tokenId by scanning loaded marketConfigs.
    * Used by case 4 (external maker), where we have a maker_orders entry
    * owned by us but no `placedOrders` record (stale order from prior
-   * session), so we have to recover the marketId from the asset_id. On
-   * negRisk we cannot trust `msg.market` because it's the taker's
-   * market, not ours.
+   * session), so we have to recover the marketId from the asset_id.
+   * For binary markets `msg.market` IS our market (every conditionId is
+   * its own binary market on Polymarket today, so no cross-market
+   * resolution is needed) — this lookup is a defensive fallback.
    */
   function findMarketByTokenId(token: TokenId): MarketId | undefined {
     const configs = store.getState().marketConfigs;
@@ -305,11 +310,13 @@ export function createFillHandlerEngine({
     let side: Side;
     let tokenId: TokenId;
     /**
-     * Resolved per-case. Critical on negRisk: `msg.market` is the
-     * *taker's* marketId on complementary matches. When we identify
-     * ourselves via placedOrders we MUST use the marketId we recorded
-     * at place-time. Only the external-taker case (where we ARE the
-     * taker) trusts `msg.market`.
+     * Resolved per-case. On binary markets every conditionId is its
+     * own market, so `msg.market` is reliably ours when WE are
+     * identified as the taker (Case 3) — but on Case 1/2/4 we still
+     * prefer the marketId we recorded at place-time, since trusting
+     * `msg.market` would leak the assumption that all binary fills
+     * are same-market (true today, but the place-time record is the
+     * authoritative source we control).
      */
     let marketId: MarketId;
     let size: number;
@@ -368,13 +375,16 @@ export function createFillHandlerEngine({
     ) {
       // Case 4 — external maker fill (rare; e.g. a resting order from a
       // prior bot session whose orderId we no longer track in placedOrders
-      // because rehydration missed it). On negRisk msg.market is the
-      // taker's; we recover OUR market by looking up our maker entry's
-      // asset_id in the loaded marketConfigs.
+      // because rehydration missed it). We recover OUR market by looking
+      // up our maker entry's asset_id in the loaded marketConfigs.
       const ourEntries = (msg.maker_orders ?? []).filter((m) => m.owner === ourUuid);
       const sample = ourEntries[0]!;
-      // Outcome rule: same outcome → invert msg.side; different outcome
-      // → keep msg.side (negRisk complementary direction).
+      // Outcome rule for same-market complementary fills (BUY YES paired
+      // against BUY NO via the split mechanism): same outcome → invert
+      // msg.side; different outcome → keep msg.side. Applies to both
+      // plain binary and negRisk binary markets — the complementary
+      // direction works identically through the CTF and negRiskCtf
+      // exchange contracts.
       side =
         sample.outcome === msg.outcome
           ? msg.side === "BUY"
@@ -382,9 +392,10 @@ export function createFillHandlerEngine({
             : "BUY"
           : msg.side;
       tokenId = sample.asset_id as TokenId;
-      // Best-effort marketId resolution. If we can't find the marketId
-      // for this tokenId in our loaded marketConfigs, fall back to
-      // msg.market (which may be the taker's market on negRisk).
+      // Best-effort marketId resolution. For binary markets `msg.market`
+      // IS our market (every conditionId is its own binary market on
+      // Polymarket), but the lookup is preferred for state consistency
+      // with what we have loaded.
       marketId = findMarketByTokenId(tokenId) ?? (msg.market as MarketId);
       const agg = vwAvg(ourEntries);
       size = agg.size;
@@ -443,7 +454,8 @@ export function createFillHandlerEngine({
 
     // ── Look up market metadata for position events ─────────────────
     // Use the resolved `marketId` (from placedOrders or findMarketByTokenId),
-    // NOT `msg.market`. On negRisk complementary fills they diverge.
+    // not `msg.market`. They line up for binary same-market fills, but
+    // place-time / token-lookup remains the authoritative source.
     const state = store.getState();
     const marketConfig = state.marketConfigs[marketId];
     if (marketConfig === undefined) {
@@ -534,8 +546,9 @@ export function createFillHandlerEngine({
       // shutdown that are still live on the exchange are unknown to our
       // empty in-memory `placedOrders`. A fill on one of them after we
       // come back online would route to case 3/4 (external) and either
-      // record from msg.side (case 3 — wrong on negRisk) or guess via
-      // outcome rule (case 4). Pull the open-order book once at boot
+      // record from msg.side (case 3 — wrong on a complementary
+      // same-market match where msg.side is the taker's perspective)
+      // or guess via outcome rule (case 4). Pull the open-order book once at boot
       // and seed the map authoritatively. Failures are logged and
       // tolerated — better to be online for newly-placed orders than
       // to refuse to start on a transient HTTP blip.
