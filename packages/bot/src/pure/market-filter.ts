@@ -75,34 +75,66 @@ export function checkCapitalSufficiency(
 }
 
 /**
- * Returns true when `gameStartTime` is non-null, i.e. the market has a
- * scheduled event start.  Long-term / futures markets (null `gameStartTime`)
- * have no natural exit signal and are not suitable for this LP strategy.
+ * Resolve the unified market deadline by picking whichever of
+ * `gameStartTime` (sports kickoff) or `endDateIso` (formal resolution
+ * date for tournament/season markets) is sooner.
+ *
+ * Match markets typically have only `gameStartTime` (game starts in
+ * hours, market resolves shortly after). Season-winner / futures
+ * markets typically have only `endDateIso` (resolves at end of season).
+ * Some markets carry both — we use the soonest because the bot needs
+ * to time-box exposure to the EARLIEST exit signal, which is when
+ * adverse-information risk peaks.
+ *
+ * Returns null if neither is set (long-term futures with no formal
+ * deadline — rejected by `isEventScheduled` downstream).
+ */
+export function resolveMarketDeadline(
+  gameStartTime: string | null,
+  endDateIso: string | null,
+): string | null {
+  const gMs = gameStartTime !== null ? new Date(gameStartTime).getTime() : NaN;
+  const eMs = endDateIso !== null ? new Date(endDateIso).getTime() : NaN;
+  const gValid = !isNaN(gMs);
+  const eValid = !isNaN(eMs);
+  if (gValid && eValid) return gMs <= eMs ? gameStartTime : endDateIso;
+  if (gValid) return gameStartTime;
+  if (eValid) return endDateIso;
+  return null;
+}
+
+/**
+ * Returns true when the market has a known deadline — either a
+ * scheduled event start (sports kickoff) or a formal resolution date
+ * (season-winner / tournament markets). Markets without either signal
+ * have no natural exit and are not suitable for this LP strategy.
  *
  * Declared as a type predicate so TypeScript narrows the caller's binding to
  * `string` in the "truthy" branch (e.g. after an early-return guard).
  */
-export function isEventScheduled(gameStartTime: string | null): gameStartTime is string {
-  return gameStartTime !== null;
+export function isEventScheduled(deadline: string | null): deadline is string {
+  return deadline !== null;
 }
 
 /**
- * Returns true when the event starts more than `thresholdMs` milliseconds in
- * the future.  Already-started events (`msUntilStart < 0`) always return false.
+ * Returns true when the deadline is more than `thresholdMs` milliseconds in
+ * the future. Already-passed deadlines (`msUntilDeadline < 0`) always return
+ * false.
  *
  * `now` defaults to `Date.now()` and can be injected for deterministic tests.
  *
- * Precondition: `gameStartTime` is a valid, non-null ISO 8601 string.
+ * Precondition: `deadline` is a valid, non-null ISO 8601 string (typically
+ * the output of `resolveMarketDeadline`).
  * Returns `false` if the date cannot be parsed (conservative / safe).
  */
 export function isEventNotStartingTooSoon(
-  gameStartTime: string,
+  deadline: string,
   thresholdMs: number,
   now: number = Date.now(),
 ): boolean {
-  const startMs = new Date(gameStartTime).getTime();
-  if (isNaN(startMs)) return false;
-  return startMs - now >= thresholdMs;
+  const deadlineMs = new Date(deadline).getTime();
+  if (isNaN(deadlineMs)) return false;
+  return deadlineMs - now >= thresholdMs;
 }
 
 // ── Hysteresis predicates (scan-time anti-churn guards) ──────────────────────

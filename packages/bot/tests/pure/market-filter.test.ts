@@ -6,6 +6,7 @@ import {
   checkCapitalSufficiency,
   isEventScheduled,
   isEventNotStartingTooSoon,
+  resolveMarketDeadline,
   canEvictByScore,
 } from "../../src/pure/market-filter";
 
@@ -106,12 +107,70 @@ describe("checkCapitalSufficiency", () => {
 // ── isEventScheduled ──────────────────────────────────────────────────────────
 
 describe("isEventScheduled", () => {
-  it("returns true for a non-null game start time", () => {
+  it("returns true for a non-null deadline", () => {
     expect(isEventScheduled("2025-06-01T15:00:00Z")).toBe(true);
   });
 
-  it("returns false for null game start time (long-term market)", () => {
+  it("returns false for null deadline (long-term market with neither field)", () => {
     expect(isEventScheduled(null)).toBe(false);
+  });
+});
+
+// ── resolveMarketDeadline ─────────────────────────────────────────────────────
+//
+// Match markets carry only `gameStartTime` (kickoff). Tournament/season-winner
+// markets carry only `endDateIso` (resolution date). Some markets carry both —
+// in that case we use whichever is sooner because the bot needs to time-box
+// exposure to the EARLIEST exit signal where adverse-information risk peaks.
+describe("resolveMarketDeadline", () => {
+  const earlier = "2026-05-01T15:00:00Z";
+  const later = "2026-09-30T00:00:00Z";
+
+  it("returns gameStartTime when only it is set (match market)", () => {
+    expect(resolveMarketDeadline(earlier, null)).toBe(earlier);
+  });
+
+  it("returns endDateIso when only it is set (tournament/season-winner market)", () => {
+    expect(resolveMarketDeadline(null, later)).toBe(later);
+  });
+
+  it("returns whichever is sooner when both are set", () => {
+    expect(resolveMarketDeadline(earlier, later)).toBe(earlier);
+    expect(resolveMarketDeadline(later, earlier)).toBe(earlier);
+  });
+
+  it("returns null when neither field is set (long-term futures, no formal deadline)", () => {
+    expect(resolveMarketDeadline(null, null)).toBeNull();
+  });
+
+  it("falls back to the valid one when the other is unparseable", () => {
+    expect(resolveMarketDeadline("bad-date", later)).toBe(later);
+    expect(resolveMarketDeadline(earlier, "bad-date")).toBe(earlier);
+  });
+
+  it("returns null when both inputs are unparseable", () => {
+    expect(resolveMarketDeadline("bad-date", "also-bad")).toBeNull();
+  });
+
+  it("real-world: 'Will Mariners win 2026 AL West' (only endDateIso)", () => {
+    // Season-winner market: no game_start_time, end_date_iso = end of season.
+    // Without resolveMarketDeadline these markets get rejected by
+    // no_event_schedule. With it, they pass and the unwind engine uses
+    // the season-end as its hard FAK trigger.
+    const deadline = resolveMarketDeadline(null, "2026-09-30T00:00:00Z");
+    expect(deadline).toBe("2026-09-30T00:00:00Z");
+    expect(isEventScheduled(deadline)).toBe(true);
+  });
+
+  it("real-world: 'NBA game today at 7pm' (only gameStartTime)", () => {
+    // Match market: has game_start_time, end_date_iso may also be set
+    // (formal resolution shortly after the game). Should pick gameStartTime
+    // because kickoff is the earlier and operationally relevant signal.
+    const deadline = resolveMarketDeadline(
+      "2026-05-15T19:00:00Z",
+      "2026-05-15T23:00:00Z",
+    );
+    expect(deadline).toBe("2026-05-15T19:00:00Z");
   });
 });
 

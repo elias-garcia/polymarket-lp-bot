@@ -202,6 +202,16 @@ const clobMarketSchema = z
     conditionId: raw.condition_id,
     /** Kickoff time for sports markets. Null/absent for non-sports markets. */
     gameStartTime: raw.game_start_time ?? null,
+    /**
+     * Formal resolution date (ISO 8601). Set on tournament/season-winner
+     * markets that have a settlement deadline but no individual game
+     * kickoff (e.g. "Will the Mariners win the 2026 AL West?" with
+     * end_date_iso = 2026-09-30). The scanner falls back to this when
+     * `gameStartTime` is null so these markets aren't rejected by the
+     * `no_event_schedule` filter. See `resolveMarketDeadline` in
+     * pure/market-filter.ts.
+     */
+    endDateIso: raw.end_date_iso ?? null,
     // Try YES/NO by name first; fall back to first/second token for match
     // markets where outcomes are team or player names.
     yesTokenId:
