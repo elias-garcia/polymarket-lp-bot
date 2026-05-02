@@ -134,11 +134,6 @@ function fmtDepth(n: number | null): string {
   return `$${n.toFixed(0)}`;
 }
 
-function fmtFillRisk(n: number | null): string {
-  if (n === null) return "—";
-  return n.toFixed(1);
-}
-
 function fmtShare(n: number | null): string {
   if (n === null) return "—";
   if (n === 0) return "0%";
@@ -176,7 +171,10 @@ const fetcher = (url: string) => fetch(url).then((r) => r.json()) as Promise<Sca
 
 // ─── Sorting ──────────────────────────────────────────────────────
 
-type SortKey = "rank" | "ratePerDay" | "competitiveness" | "compositeScore" | "rewardScore" | "fillRisk" | "marketShareFactor" | "bidVol12h" | "depthBidUsdc" | "queueAheadUsdc";
+// rewardScore + fillRisk dropped from the table (folded into compositeScore
+// via the reward / (1 + fills/day) formula) — sort options removed in
+// lockstep so the type matches the visible columns.
+type SortKey = "rank" | "ratePerDay" | "competitiveness" | "compositeScore" | "marketShareFactor" | "bidVol12h" | "depthBidUsdc" | "queueAheadUsdc";
 type SortDir = "asc" | "desc";
 
 function sortCandidates(candidates: Candidate[], key: SortKey, dir: SortDir): Candidate[] {
@@ -238,8 +236,9 @@ export function MarketsView() {
       setSortDir((d) => (d === "asc" ? "desc" : "asc"));
     } else {
       setSortKey(key);
-      // Numeric cols default desc (highest first), rank defaults asc
-      setSortDir(key === "rank" || key === "competitiveness" || key === "fillRisk" ? "asc" : "desc");
+      // Numeric cols default desc (highest first), rank defaults asc.
+      // competitiveness is "lower is better" too (less LP competition).
+      setSortDir(key === "rank" || key === "competitiveness" ? "asc" : "desc");
     }
   }
 
@@ -330,9 +329,8 @@ export function MarketsView() {
                   <th className="px-4 py-3 text-left text-sm font-medium text-muted-foreground">Market</th>
                   <Th col="ratePerDay"       label="Rate/Day"    sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="competitiveness"  label="Poly Comp"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="compositeScore"   label="C.Score"     sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="rewardScore"      label="R.Score"     sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="fillRisk"         label="Fill Risk"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
+                  <Th col="compositeScore"   label="Score $/d"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
+                      title="Final ranking score in $/day. Computed as expectedDailyReward / (1 + expectedFillsPerDay) — combines gross reward with fill-risk discount in a single actionable number." />
                   <Th col="marketShareFactor" label="Share · Reward $/d" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="bidVol12h"        label="Vol 12h"     sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
                       title="12h consuming notional per leg, YES · NO. YES = threats to our BUY YES (YES SELL + NO BUY); NO = threats to our BUY NO (NO SELL + YES BUY). Sorts by YES." />
@@ -433,29 +431,17 @@ export function MarketsView() {
                         {fmtCompetitiveness(c.competitiveness)}
                       </td>
 
-                      {/* Composite score */}
+                      {/* Score $/d — final actionable ranking number.
+                          Combines gross reward with fill-risk discount via
+                          reward / (1 + fillsPerDay). The previous separate
+                          R.Score and Fill Risk columns were redundant once
+                          this formula folded both inputs into a single
+                          number; dropped those for table clarity. */}
                       <td className={cn(
                         "px-4 py-3 text-right tabular-nums font-mono text-sm font-semibold",
                         c.compositeScore === null && "text-muted-foreground/40",
                       )}>
                         {fmtScore(c.compositeScore)}
-                      </td>
-
-                      {/* Reward score */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm text-muted-foreground">
-                        {fmtScore(c.rewardScore)}
-                      </td>
-
-                      {/* Fill Risk */}
-                      <td className={cn(
-                        "px-4 py-3 text-right tabular-nums font-mono text-sm",
-                        c.fillRisk === null ? "text-muted-foreground/40" :
-                        c.fillRisk === 0 ? "text-emerald-600 dark:text-emerald-400" :
-                        c.fillRisk < 10 ? "text-muted-foreground" :
-                        c.fillRisk < 50 ? "text-amber-500" :
-                        "text-rose-500",
-                      )}>
-                        {fmtFillRisk(c.fillRisk)}
                       </td>
 
                       {/* My Share · Reward $/day — combined cell.
