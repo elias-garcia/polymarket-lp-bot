@@ -27,6 +27,7 @@ import {
   checkCapitalSufficiency,
   isEventScheduled,
   isEventNotStartingTooSoon,
+  resolveMarketDeadline,
 } from "../pure/market-filter";
 import {
   computeExpectedDailyReward,
@@ -1286,7 +1287,13 @@ export function createHttpRewardsAdapter({
     // size so the debug table can show these fields for all skipped markets.
     const clobBaseSkip = {
       ...baseSkip,
-      eventStartTime: clobMarket.gameStartTime,
+      // Unified market deadline: prefer game_start_time (sports kickoff)
+      // when present, fall back to end_date_iso (formal resolution date
+      // for tournament/season-winner markets). This is what the unwind
+      // engine's pre-event FAK trigger reads, so a season-winner market
+      // with end_date_iso = 2026-09-30 will correctly time-box exposure
+      // against the season-end deadline. See `resolveMarketDeadline`.
+      eventStartTime: resolveMarketDeadline(clobMarket.gameStartTime, clobMarket.endDateIso),
       // Prefer event_slug (links to the event page that lists this market)
       // over market_slug (only useful when an event has multiple markets).
       // For LP reward markets they're usually 1:1 anyway.
@@ -1361,29 +1368,36 @@ export function createHttpRewardsAdapter({
     // whose resolution criteria are unclear — both of which we'd rather not
     // LP into. The explicit skip surfaces these in the dashboard so we can
     // inspect them, rather than silently quoting them.
-    const gameStartTime = clobMarket.gameStartTime;
-    if (!isEventScheduled(gameStartTime)) {
+    // Resolve the unified market deadline: prefer game_start_time (sports
+    // kickoff) when present, fall back to end_date_iso (formal resolution
+    // date for tournament/season-winner markets). The bot needs SOME
+    // deadline to time-box exposure — without one there's no signal for
+    // the unwind engine's pre-event FAK trigger and inventory could sit
+    // indefinitely.
+    const deadline = resolveMarketDeadline(clobMarket.gameStartTime, clobMarket.endDateIso);
+    if (!isEventScheduled(deadline)) {
       log.debug(
         { conditionId: market.conditionId },
-        "Skipping market — no scheduled event date",
+        "Skipping market — no scheduled event date or resolution deadline",
       );
       return { ok: false, skip: { ...clobBaseSkip, reason: "no_event_schedule" } };
     }
 
-    // Guard: skip markets that start too soon (or have already started).
-    if (!isEventNotStartingTooSoon(gameStartTime, skipMarketsStartingWithinMs)) {
-      const msUntilStart = new Date(gameStartTime).getTime() - Date.now();
+    // Guard: skip markets whose deadline is too soon (or has already passed).
+    if (!isEventNotStartingTooSoon(deadline, skipMarketsStartingWithinMs)) {
+      const msUntilDeadline = new Date(deadline).getTime() - Date.now();
       const threshold = skipMarketsStartingWithinMs;
       log.debug(
         {
           conditionId: market.conditionId,
-          gameStartTime,
-          hoursUntilStart: (msUntilStart / (1000 * 60 * 60)).toFixed(1),
+          deadline,
+          deadlineSource: clobMarket.gameStartTime !== null ? "gameStartTime" : "endDateIso",
+          hoursUntilDeadline: (msUntilDeadline / (1000 * 60 * 60)).toFixed(1),
           thresholdHours: (threshold / (1000 * 60 * 60)).toFixed(0),
         },
-        msUntilStart <= 0
-          ? "Skipping market — event has already started"
-          : "Skipping market — event starts too soon",
+        msUntilDeadline <= 0
+          ? "Skipping market — deadline has passed"
+          : "Skipping market — deadline too soon",
       );
       return { ok: false, skip: { ...clobBaseSkip, reason: "starts_too_soon" } };
     }
@@ -1601,7 +1615,13 @@ export function createHttpRewardsAdapter({
       competitiveness: market.competitiveness,
       rewardScore: market.rewardScore,
       maxPosition,
-      eventStartTime: clobMarket.gameStartTime,
+      // Unified market deadline: prefer game_start_time (sports kickoff)
+      // when present, fall back to end_date_iso (formal resolution date
+      // for tournament/season-winner markets). This is what the unwind
+      // engine's pre-event FAK trigger reads, so a season-winner market
+      // with end_date_iso = 2026-09-30 will correctly time-box exposure
+      // against the season-end deadline. See `resolveMarketDeadline`.
+      eventStartTime: resolveMarketDeadline(clobMarket.gameStartTime, clobMarket.endDateIso),
       // Prefer event_slug (links to the event page that lists this market)
       // over market_slug (only useful when an event has multiple markets).
       // For LP reward markets they're usually 1:1 anyway.
@@ -1698,7 +1718,13 @@ export function createHttpRewardsAdapter({
 
     const clobBase = {
       ...baseSkip,
-      eventStartTime: clobMarket.gameStartTime,
+      // Unified market deadline: prefer game_start_time (sports kickoff)
+      // when present, fall back to end_date_iso (formal resolution date
+      // for tournament/season-winner markets). This is what the unwind
+      // engine's pre-event FAK trigger reads, so a season-winner market
+      // with end_date_iso = 2026-09-30 will correctly time-box exposure
+      // against the season-end deadline. See `resolveMarketDeadline`.
+      eventStartTime: resolveMarketDeadline(clobMarket.gameStartTime, clobMarket.endDateIso),
       // Prefer event_slug (links to the event page that lists this market)
       // over market_slug (only useful when an event has multiple markets).
       // For LP reward markets they're usually 1:1 anyway.
@@ -1756,14 +1782,16 @@ export function createHttpRewardsAdapter({
       };
     }
 
-    // Skip markets without a scheduled event date. Mirrors evaluate() — see
-    // the detailed rationale there. Hoisting this into preFilter avoids a
+    // Skip markets without a deadline. Mirrors evaluate() — see the
+    // detailed rationale there. Hoisting this into preFilter avoids a
     // wasted /trades fetch for markets that evaluate() would reject anyway.
-    const gameStartTime = clobMarket.gameStartTime;
-    if (!isEventScheduled(gameStartTime)) {
+    // Use the unified deadline so tournament/season markets (no
+    // game_start_time but a formal end_date_iso) flow through.
+    const deadline = resolveMarketDeadline(clobMarket.gameStartTime, clobMarket.endDateIso);
+    if (!isEventScheduled(deadline)) {
       return { proceed: false, skip: { ...clobBase, reason: "no_event_schedule" } };
     }
-    if (!isEventNotStartingTooSoon(gameStartTime, skipMarketsStartingWithinMs)) {
+    if (!isEventNotStartingTooSoon(deadline, skipMarketsStartingWithinMs)) {
       return { proceed: false, skip: { ...clobBase, reason: "starts_too_soon" } };
     }
 
