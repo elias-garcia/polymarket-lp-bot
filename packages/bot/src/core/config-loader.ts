@@ -28,20 +28,11 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
 
   const n = (s: string) => Number(s);
 
-  // Parse the allowedTagSlugs JSON column.
-  // null   → user never configured this field → fall back to default.
-  // "[]"   → user explicitly cleared all tags → no tag filter (all categories).
-  // "[...]" → user set a specific list → use it.
-  // Malformed JSON → fall back to default silently (conservative).
-  let allowedTagSlugs: string[] | null = null;
-  if (row.allowedTagSlugs !== null) {
-    try {
-      const parsed = JSON.parse(row.allowedTagSlugs);
-      if (Array.isArray(parsed)) allowedTagSlugs = parsed as string[];
-    } catch {
-      // Malformed JSON — fall back to default.
-    }
-  }
+  // `allowedTagSlugs` is INTENTIONALLY hardcoded to the constant in
+  // `config.ts` — we always use the default and ignore the DB column
+  // even if it's populated from a previous deployment. The DB column
+  // is preserved for migration backwards-compat but no longer drives
+  // bot behavior. See the comment on `defaults.rewardScanner.allowedTagSlugs`.
 
   return {
     tickIntervalMs: row.tickIntervalMs,
@@ -89,7 +80,8 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
       fastScanIntervalMs:           row.fastScanIntervalMs           ?? defaults.rewardScanner.fastScanIntervalMs,
       minRatePerDay:                n(row.minRatePerDay),
       maxActiveMarkets:             row.maxActiveMarkets,
-      allowedTagSlugs:              allowedTagSlugs                  ?? defaults.rewardScanner.allowedTagSlugs,
+      // Hardcoded (see comment above on the deleted DB-read block).
+      allowedTagSlugs:              defaults.rewardScanner.allowedTagSlugs,
       skipMarketsStartingWithinHours: row.skipMarketsStartingWithinHours !== null
                                       ? n(row.skipMarketsStartingWithinHours)
                                       : defaults.rewardScanner.skipMarketsStartingWithinHours,
@@ -127,9 +119,9 @@ export function configToDbInsert(config: Config): BotConfigInsert {
     fastScanIntervalMs:       config.rewardScanner.fastScanIntervalMs,
     minRatePerDay:            s(config.rewardScanner.minRatePerDay),
     maxActiveMarkets:         config.rewardScanner.maxActiveMarkets,
-    // Store "[]" for an explicitly empty array so we can distinguish
-    // "user wants no tag filter" from null ("no preference, use default").
-    allowedTagSlugs:               JSON.stringify(config.rewardScanner.allowedTagSlugs),
+    // allowedTagSlugs is hardcoded in config.ts — write null so the column
+    // is empty for new rows (the loader never reads it anyway).
+    allowedTagSlugs:               null,
     skipMarketsStartingWithinHours: s(config.rewardScanner.skipMarketsStartingWithinHours),
     absentScanTolerance:            config.rewardScanner.absentScanTolerance,
     hysteresisMarginPct:            s(config.rewardScanner.hysteresisMarginPct),

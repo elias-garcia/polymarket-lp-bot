@@ -82,23 +82,29 @@ export const config: Config = {
     // so we cap the active set tighter than the BUY-YES-only branch.
     maxActiveMarkets: 2,
 
-    // Category filter: empty array = no tag filter (one unfiltered call to
-    // /rewards/markets/multi covers all reward-eligible markets).
+    // Category filter: locked to the two parent tags that cover all
+    // markets the bot's strategy is appropriate for.
     //
-    // Historically this was a hardcoded sports-only list, but that's
-    // redundant: the `no_event_schedule` filter downstream rejects any
-    // market without a `game_start_time`, which is set on sports
-    // markets only. So the tag filter was filtering twice for the same
-    // thing, just one layer earlier. Empty default lets the unified
-    // downstream filter do the work; an operator can still override
-    // via the dashboard settings tile (or scanner_config row) to
-    // restrict to specific categories if desired.
+    //   • "sports"  — Polymarket parent tag covering soccer, tennis,
+    //                 NBA, NFL, NHL, MLB, golf, cricket, MMA, baseball,
+    //                 basketball, football. Substituting one parent
+    //                 call for ~12 individual sport-tag calls yields
+    //                 the same coverage at 1/12 the API surface.
+    //   • "esports" — separate top-level category (CS:GO, Valorant,
+    //                 LoL, Dota tournaments). Not nested under sports,
+    //                 hence the second tag.
     //
-    // To re-enable category restriction, set this to e.g.
-    //   ["soccer", "tennis", "nba", "nfl", "nhl", "mlb", "esports", ...]
-    // Note: one API call is made per slug (results are rate-sorted per
-    // slug — combining them in a single request breaks the sort order).
-    allowedTagSlugs: [],
+    // Two API calls per scan (one per tag), results dedup'd by
+    // conditionId in the scanner.
+    //
+    // INTENTIONALLY HARDCODED — not exposed as a runtime knob. The
+    // bot's strategy (LP'ing time-bounded events with a
+    // game_start_time) only fits these categories; politics / crypto /
+    // weather / pop culture markets typically lack a scheduled event
+    // time and are filtered by `no_event_schedule` downstream anyway,
+    // so allowing operators to add them via dashboard would just add
+    // noise. To change the locked set, edit this constant.
+    allowedTagSlugs: ["sports", "esports"],
 
     // Skip markets whose event starts within this many hours. 12h gives a clean
     // window to accumulate rewards while staying well clear of pre-game volatility

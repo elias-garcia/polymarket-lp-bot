@@ -106,9 +106,10 @@ export async function POST(request: Request): Promise<Response> {
           ? Number(body.fastScanIntervalMs) : null,
         minRatePerDay: String(body.minRatePerDay),
         maxActiveMarkets: Number(body.maxActiveMarkets),
-        // body.allowedTagSlugs is already a JSON string from the client.
-        // Pass it through as-is; null means "use default", "[]" means "no filter".
-        allowedTagSlugs: typeof body.allowedTagSlugs === "string" ? body.allowedTagSlugs : null,
+        // allowedTagSlugs is hardcoded in the bot's config.ts — write null
+        // so the column stays empty for new rows. The bot's config-loader
+        // ignores this column regardless of value.
+        allowedTagSlugs: null,
         skipMarketsStartingWithinHours: body.skipMarketsStartingWithinHours != null
           ? String(body.skipMarketsStartingWithinHours) : null,
         absentScanTolerance: body.absentScanTolerance != null

@@ -31,7 +31,7 @@ type ConfigRow = {
   fastScanIntervalMs: number | null;
   minRatePerDay: string;
   maxActiveMarkets: number | null;
-  allowedTagSlugs: string | null;
+  // allowedTagSlugs is hardcoded in the bot's config.ts — not a runtime knob.
   skipMarketsStartingWithinHours: string | null;
   absentScanTolerance: number | null;
   hysteresisMarginPct: string | null;
@@ -67,7 +67,6 @@ const EMPTY: ConfigRow = {
   fastScanIntervalMs: null,
   minRatePerDay: "",
   maxActiveMarkets: null,
-  allowedTagSlugs: null,
   skipMarketsStartingWithinHours: null,
   absentScanTolerance: null,
   hysteresisMarginPct: null,
@@ -112,81 +111,6 @@ function MsHint({ ms }: { ms: number | null | string }): React.JSX.Element | nul
   const hint = fmtMsHint(ms);
   if (!hint) return null;
   return <p className="mt-1 text-xs text-muted-foreground tabular-nums">≈ {hint}</p>;
-}
-
-// ─── Tag input ────────────────────────────────────────────────────────────────
-// Chip-style tag input. Press Enter or comma to add a tag; click × to remove.
-
-function TagInput({
-  value,
-  onChange,
-}: {
-  value: string[];
-  onChange: (tags: string[]) => void;
-}): React.JSX.Element {
-  const [draft, setDraft] = useState("");
-  const inputRef = useRef<HTMLInputElement>(null);
-
-  const addTag = (raw: string): void => {
-    const slug = raw.trim().toLowerCase();
-    if (slug && !value.includes(slug)) {
-      onChange([...value, slug]);
-    }
-    setDraft("");
-  };
-
-  const removeTag = (slug: string): void => {
-    onChange(value.filter((t) => t !== slug));
-  };
-
-  const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>): void => {
-    if (e.key === "Enter" || e.key === ",") {
-      e.preventDefault();
-      addTag(draft);
-    } else if (e.key === "Backspace" && draft === "" && value.length > 0) {
-      removeTag(value[value.length - 1]);
-    }
-  };
-
-  return (
-    <div
-      className={cn(
-        "min-h-[2.25rem] w-full rounded-md border border-input bg-background px-2 py-1.5",
-        "flex flex-wrap gap-1.5 cursor-text",
-        "focus-within:ring-2 focus-within:ring-ring focus-within:ring-offset-1 transition-colors",
-      )}
-      onClick={() => inputRef.current?.focus()}
-    >
-      {value.map((tag) => (
-        <span
-          key={tag}
-          className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary"
-        >
-          {tag}
-          <button
-            type="button"
-            onClick={(e) => { e.stopPropagation(); removeTag(tag); }}
-            className="ml-0.5 rounded-full hover:bg-primary/20 p-0.5 leading-none transition-colors"
-            aria-label={`Remove ${tag}`}
-          >
-            <svg className="h-2.5 w-2.5" viewBox="0 0 10 10" fill="currentColor">
-              <path d="M6.414 5l2.293-2.293a1 1 0 0 0-1.414-1.414L5 3.586 2.707 1.293A1 1 0 0 0 1.293 2.707L3.586 5 1.293 7.293a1 1 0 1 0 1.414 1.414L5 6.414l2.293 2.293a1 1 0 0 0 1.414-1.414L6.414 5z" />
-            </svg>
-          </button>
-        </span>
-      ))}
-      <input
-        ref={inputRef}
-        type="text"
-        value={draft}
-        onChange={(e) => setDraft(e.target.value)}
-        onKeyDown={onKeyDown}
-        onBlur={() => { if (draft) addTag(draft); }}
-        placeholder={value.length === 0 ? "soccer, nba, nfl, esports…" : ""}
-        className="flex-1 min-w-[8rem] bg-transparent text-sm text-foreground placeholder:text-muted-foreground outline-none"
-      />
-    </div>
-  );
 }
 
 // ─── Field component ──────────────────────────────────────────────────────────
@@ -251,7 +175,6 @@ export function SettingsView(): React.JSX.Element {
   });
 
   const [form, setForm] = useState<ConfigRow>(EMPTY);
-  const [tags, setTags] = useState<string[]>([]);
   const [hasDbConfig, setHasDbConfig] = useState<boolean | null>(null); // null = loading
   const [saving, setSaving] = useState(false);
   const [saveResult, setSaveResult] = useState<{ ok: boolean; msg: string } | null>(null);
@@ -264,20 +187,11 @@ export function SettingsView(): React.JSX.Element {
     if (data.config) {
       setHasDbConfig(true);
       setForm(data.config);
-      try {
-        const parsed = data.config.allowedTagSlugs
-          ? (JSON.parse(data.config.allowedTagSlugs) as string[])
-          : [];
-        setTags(parsed);
-      } catch {
-        setTags([]);
-      }
     } else {
       setHasDbConfig(false);
       setForm(EMPTY);
-      setTags([]);
     }
-  }, [data?.config]); // intentionally omitting setForm/setTags/setHasDbConfig — stable setters
+  }, [data?.config]); // intentionally omitting setForm/setHasDbConfig — stable setters
 
   const control: ControlRow = data?.control ?? {
     status: "stopped",
@@ -392,11 +306,8 @@ export function SettingsView(): React.JSX.Element {
     setSaving(true);
     setSaveResult(null);
     try {
-      const payload = {
-        ...form,
-        // Always JSON.stringify so "[]" is stored explicitly (null = "use default").
-        allowedTagSlugs: JSON.stringify(tags),
-      };
+      // allowedTagSlugs is hardcoded in the bot — not part of the saveable form.
+      const payload = { ...form };
       const res = await fetch("/api/config", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -604,16 +515,6 @@ export function SettingsView(): React.JSX.Element {
             <input className={inputCls} type="number" step="1" min="1" required
               value={form.maxActiveMarkets ?? ""} onChange={numField("maxActiveMarkets")} placeholder="5" />
           </Field>
-          {/* Tag input — full-width stacked layout so chips have room to breathe */}
-          <div className="grid grid-cols-1 gap-1.5">
-            <div>
-              <span className="text-sm font-medium text-foreground">Allowed tag slugs</span>
-              <p className="mt-0.5 text-xs text-muted-foreground leading-relaxed">
-                Restrict the scanner to specific Polymarket categories. Type a slug and press Enter or comma to add it. Backspace removes the last tag. Leave empty to allow all categories.
-              </p>
-            </div>
-            <TagInput value={tags} onChange={setTags} />
-          </div>
           <Field
             label="Skip markets starting within (hours)"
             hint="Skip markets whose event start time is sooner than this many hours away. Helps avoid adverse selection near live events."
