@@ -266,6 +266,16 @@ export type HttpGammaFetchResult = Readonly<{
 export type GammaClobLikeMarket = {
   conditionId: string;
   gameStartTime: string | null;
+  /**
+   * Formal resolution deadline (ISO 8601). Populated on tournament/
+   * season-winner markets that have a settlement date but no individual
+   * game kickoff (e.g. "Will the Mariners win the 2026 AL West?" with
+   * endDateIso = 2026-09-30). The scanner falls back to this when
+   * `gameStartTime` is null so these markets aren't rejected by the
+   * `no_event_schedule` filter. See `resolveMarketDeadline` in
+   * pure/market-filter.ts.
+   */
+  endDateIso: string | null;
   yesTokenId: string | undefined;
   noTokenId: string | undefined;
   negRisk: boolean;
@@ -413,6 +423,12 @@ export function createHttpGammaAdapter({
             result.set(m.conditionId, {
               conditionId: m.conditionId,
               gameStartTime: m.gameStartTime ?? null,
+              // Tournament/season-winner markets carry endDateIso (formal
+              // resolution date) but no gameStartTime. The scanner uses
+              // resolveMarketDeadline() to fall back here so they pass the
+              // no_event_schedule filter. Gamma's `endDateIso` field maps
+              // directly onto our `endDateIso` so no transform needed.
+              endDateIso: m.endDateIso !== undefined && m.endDateIso !== "" ? m.endDateIso : null,
               yesTokenId,
               noTokenId,
               negRisk: m.negRisk ?? false,
