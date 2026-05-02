@@ -84,15 +84,32 @@ export const config: Config = {
 
     // Category filter: enumerate every individual sport sub-tag plus
     // esports. Polymarket's tag taxonomy is FLAT, not hierarchical —
-    // verified empirically (2026-04-30): the `sports` parent tag only
-    // overlaps with ~12% of the markets tagged under specific sub-tags
-    // like `nba`, `soccer`, `mlb` etc. Most match markets are tagged
-    // with their specific sport ONLY, not also with `sports`. Using
-    // just `["sports", "esports"]` loses ~90% of sports coverage
-    // (~3300 individual-sport markets vs ~500 in the parent tag).
+    // the `sports` parent tag only overlaps with ~12% of markets
+    // tagged under specific sub-tags. Each sport has its own slug
+    // and most match markets are tagged with their specific sport
+    // ONLY, not also with `sports`. Verified empirically 2026-04-30.
     //
-    // One API call per slug, results dedup'd by conditionId. Adding
-    // a new sport (e.g. boxing, rugby) means adding the slug here.
+    // One API call per slug, results dedup'd by conditionId in the
+    // scanner. Adding a new sport (e.g. cycling, darts) means adding
+    // the slug here.
+    //
+    // The list below was tuned by empirically counting unique markets
+    // per slug and net-of-overlap with our existing set:
+    //   • Original 13 sub-tags: soccer, tennis, nba, nfl, nhl, mlb,
+    //     golf, cricket, mma, baseball, basketball, football, esports
+    //   • Added (additional ~395 unique markets):
+    //     - rugby (+177), ufc (+80, partial overlap with mma),
+    //       formula1 (+56), ice-hockey (+24, distinct from nhl —
+    //       international leagues), racing (+23), rodeo (+22),
+    //       boxing (+13)
+    //   • Skipped (no markets or too noisy):
+    //     - "sports" parent (only 12% overlap, not hierarchical)
+    //     - "olympics", "skiing", "track-and-field", "fighting"
+    //       (returned non-sport markets — politics/celebrity)
+    //     - "table-tennis", "wrestling" (1 unique market each, not
+    //       worth the API call)
+    //     - "valorant", "lol", "dota", etc. (covered by `esports`)
+    //     - "f1" (subset of `formula1`)
     //
     // INTENTIONALLY HARDCODED — not exposed as a runtime knob. The
     // bot's strategy (LP'ing time-bounded events with a
@@ -105,6 +122,9 @@ export const config: Config = {
       "soccer", "tennis", "nba", "nfl", "nhl", "mlb",
       "golf", "cricket", "mma", "baseball", "basketball",
       "football", "esports",
+      // Empirically-added (2026-04-30):
+      "rugby", "ufc", "formula1", "ice-hockey",
+      "racing", "rodeo", "boxing",
     ],
 
     // Skip markets whose event starts within this many hours. 12h gives a clean
