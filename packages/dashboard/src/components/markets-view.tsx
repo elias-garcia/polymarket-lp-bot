@@ -110,11 +110,6 @@ function fmtCompetitiveness(n: number): string {
   return `${(n * 100).toFixed(0)}%`;
 }
 
-function fmtScore(n: number | null): string {
-  if (n === null) return "—";
-  return n.toFixed(1);
-}
-
 function _fmtSpread(n: number): string {
   if (n === 0) return "—";
   return `${(n * 100).toFixed(1)}%`;
@@ -441,7 +436,7 @@ export function MarketsView() {
                         "px-4 py-3 text-right tabular-nums font-mono text-sm font-semibold",
                         c.compositeScore === null && "text-muted-foreground/40",
                       )}>
-                        {fmtScore(c.compositeScore)}
+                        {fmtReward(c.compositeScore)}
                       </td>
 
                       {/* My Share · Reward $/day — combined cell.
