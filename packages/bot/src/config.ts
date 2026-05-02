@@ -82,20 +82,17 @@ export const config: Config = {
     // so we cap the active set tighter than the BUY-YES-only branch.
     maxActiveMarkets: 2,
 
-    // Category filter: locked to the two parent tags that cover all
-    // markets the bot's strategy is appropriate for.
+    // Category filter: enumerate every individual sport sub-tag plus
+    // esports. Polymarket's tag taxonomy is FLAT, not hierarchical —
+    // verified empirically (2026-04-30): the `sports` parent tag only
+    // overlaps with ~12% of the markets tagged under specific sub-tags
+    // like `nba`, `soccer`, `mlb` etc. Most match markets are tagged
+    // with their specific sport ONLY, not also with `sports`. Using
+    // just `["sports", "esports"]` loses ~90% of sports coverage
+    // (~3300 individual-sport markets vs ~500 in the parent tag).
     //
-    //   • "sports"  — Polymarket parent tag covering soccer, tennis,
-    //                 NBA, NFL, NHL, MLB, golf, cricket, MMA, baseball,
-    //                 basketball, football. Substituting one parent
-    //                 call for ~12 individual sport-tag calls yields
-    //                 the same coverage at 1/12 the API surface.
-    //   • "esports" — separate top-level category (CS:GO, Valorant,
-    //                 LoL, Dota tournaments). Not nested under sports,
-    //                 hence the second tag.
-    //
-    // Two API calls per scan (one per tag), results dedup'd by
-    // conditionId in the scanner.
+    // One API call per slug, results dedup'd by conditionId. Adding
+    // a new sport (e.g. boxing, rugby) means adding the slug here.
     //
     // INTENTIONALLY HARDCODED — not exposed as a runtime knob. The
     // bot's strategy (LP'ing time-bounded events with a
@@ -104,7 +101,11 @@ export const config: Config = {
     // time and are filtered by `no_event_schedule` downstream anyway,
     // so allowing operators to add them via dashboard would just add
     // noise. To change the locked set, edit this constant.
-    allowedTagSlugs: ["sports", "esports"],
+    allowedTagSlugs: [
+      "soccer", "tennis", "nba", "nfl", "nhl", "mlb",
+      "golf", "cricket", "mma", "baseball", "basketball",
+      "football", "esports",
+    ],
 
     // Skip markets whose event starts within this many hours. 12h gives a clean
     // window to accumulate rewards while staying well clear of pre-game volatility
