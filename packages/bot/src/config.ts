@@ -82,14 +82,23 @@ export const config: Config = {
     // so we cap the active set tighter than the BUY-YES-only branch.
     maxActiveMarkets: 2,
 
-    // Category filter: one API call is made per slug (results are rate-sorted
-    // per slug — combining them in a single request breaks the sort order).
-    // Add any new sport slug here to opt into its reward pool.
-    allowedTagSlugs: [
-      "soccer", "tennis", "nba", "nfl", "nhl", "mlb",
-      "golf", "cricket", "mma", "baseball", "basketball",
-      "football", "esports",
-    ],
+    // Category filter: empty array = no tag filter (one unfiltered call to
+    // /rewards/markets/multi covers all reward-eligible markets).
+    //
+    // Historically this was a hardcoded sports-only list, but that's
+    // redundant: the `no_event_schedule` filter downstream rejects any
+    // market without a `game_start_time`, which is set on sports
+    // markets only. So the tag filter was filtering twice for the same
+    // thing, just one layer earlier. Empty default lets the unified
+    // downstream filter do the work; an operator can still override
+    // via the dashboard settings tile (or scanner_config row) to
+    // restrict to specific categories if desired.
+    //
+    // To re-enable category restriction, set this to e.g.
+    //   ["soccer", "tennis", "nba", "nfl", "nhl", "mlb", "esports", ...]
+    // Note: one API call is made per slug (results are rate-sorted per
+    // slug — combining them in a single request breaks the sort order).
+    allowedTagSlugs: [],
 
     // Skip markets whose event starts within this many hours. 12h gives a clean
     // window to accumulate rewards while staying well clear of pre-game volatility
