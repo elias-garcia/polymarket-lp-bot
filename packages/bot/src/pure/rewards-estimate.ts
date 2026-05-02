@@ -20,19 +20,19 @@
  *
  *   expectedDailyReward = ratePerDay × marketShareFactor          [USDC / day]
  *
- * The composite ranking score then subtracts expected costs of fills (dump
- * slippage and maker fees), so a market with high reward but high fill
- * frequency can rank below — or even score *negative* against — a quieter
- * market with smaller earnings:
+ * The composite ranking score divides expected reward by (1 + expected fill
+ * events), so a quiet market with low fill rate ranks above an equally
+ * rewarded but high-flow market — without claiming to know the dollar cost
+ * of a fill (the unwind engine handles realised exit cost; the four safety
+ * belts cap downside per market and per fill):
  *
- *   expectedFillsPerDay = 24 × fillRiskShieldFullsPerHour
- *   dumpCostPerDay      = expectedFillsPerDay × capitalPerMarket × stopLossThreshold
- *   feeCostPerDay       = expectedFillsPerDay × capitalPerMarket × (makerFeeBps / 10_000)
- *   compositeScore      = expectedDailyReward − dumpCostPerDay − feeCostPerDay
+ *   expectedFillsPerDay = 24 × fillRiskQueueEatsPerHour
+ *   compositeScore      = expectedDailyReward / (1 + expectedFillsPerDay)
  *
  * All outputs are in USDC/day. Scanner ranks markets by compositeScore DESC
- * and only enters those in the top-N. Markets with negative compositeScore
- * are negative-EV and should ideally be filtered out before allocation.
+ * and only enters those in the top-N. `dumpCostPerDay` and `feeCostPerDay`
+ * are still computed (as informative diagnostics surfaced in the dashboard)
+ * but no longer affect ranking.
  */
 
 /**
@@ -121,20 +121,44 @@ export function computeFeeCostPerDay(
 }
 
 /**
- * Net composite ranking score in USDC/day.
+ * Composite ranking score in USDC/day.
  *
- *   compositeScore = expectedDailyReward − dumpCostPerDay − feeCostPerDay
+ *   compositeScore = expectedDailyReward / (1 + expectedFillsPerDay)
  *
- * Can go negative when expected fill costs exceed expected rewards — these
- * markets are negative-EV and should be skipped or, at worst, ranked below
- * any positive-EV alternative.
+ * Two ingredients only — both observable, no assumed dollar costs:
+ *   • expectedDailyReward: rewards we'd earn while quoted (Polymarket pool × share)
+ *   • expectedFillsPerDay: probability we'll be filled, derived from
+ *     vol-12h/queue-ahead per leg
  *
- * No clamping: a negative score is meaningful information, not a defect.
+ * Reasoning for the form:
+ *   • Higher reward → higher score (linear in numerator).
+ *   • Higher fillRisk → lower score (each expected fill increments the
+ *     denominator by 1 unit).
+ *   • The "+1" anchors the denominator at "always quoting": a market with
+ *     0 expected fills/day scores `reward / 1 = reward`. It's regularisation
+ *     to avoid divide-by-zero, not a tuning parameter.
+ *
+ * What's deliberately NOT here:
+ *   • No assumed dollar cost per fill (stopLossThreshold × capital, spread ×
+ *     capital, or a flat "$X/fill" — all of those are guesses about realised
+ *     unwind slippage). The unwind engine handles realised exit cost; the
+ *     four safety belts (maxPosition, stopLoss-gated FAK,
+ *     skipMarketsStartingWithinHours, passive→FAK ladder) cap downside per
+ *     market and per fill. The scoring formula no longer needs to act as a
+ *     third safety net.
+ *   • No fee cost subtraction (LP markets are 0 maker fee in steady state).
+ *
+ * `dumpCostPerDay` and `feeCostPerDay` remain available as functions for
+ * dashboard diagnostics, but they no longer feed compositeScore.
+ *
+ * Returns 0 for non-positive reward (markets with zero share factor produce
+ * 0 reward and shouldn't be ranked). Otherwise returns a positive number —
+ * there's no negative regime now.
  */
 export function computeCompositeScore(
   expectedDailyReward: number,
-  dumpCostPerDay: number,
-  feeCostPerDay: number,
+  expectedFillsPerDay: number,
 ): number {
-  return expectedDailyReward - dumpCostPerDay - feeCostPerDay;
+  if (expectedDailyReward <= 0) return 0;
+  return expectedDailyReward / (1 + expectedFillsPerDay);
 }

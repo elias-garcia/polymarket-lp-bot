@@ -1000,8 +1000,11 @@ export function createHttpRewardsAdapter({
           : 1;
 
       const estExpectedDailyReward = computeExpectedDailyReward(market.ratePerDay, estMarketShareFactor);
-      // No fill-dependent costs: fillRisk=0 → expectedFillsPerDay=0 → dump/fee cost=0
-      const estCompositeScore = computeCompositeScore(estExpectedDailyReward, 0, 0);
+      // Skipped pre-Phase-3 (incomplete trade data) — we don't know fillRisk
+      // here, so assume 0 fills/day (composite degenerates to gross reward).
+      // The market won't actually be ranked since it's being skipped; this
+      // value is only persisted for display consistency.
+      const estCompositeScore = computeCompositeScore(estExpectedDailyReward, 0);
 
       const incompleteReason = trades12h === undefined ? "fetch_failed" : "offset_cap_truncated";
       log.debug(
@@ -1208,33 +1211,15 @@ export function createHttpRewardsAdapter({
 
     const expectedDailyReward = computeExpectedDailyReward(market.ratePerDay, marketShareFactor);
     const expectedFillsPerDay = computeExpectedFillsPerDay(fillRisk);
-    // Per-leg dump cost: each fill burns ONLY its leg's allocated capital
-    // (capitalYes for a YES BUY fill, capitalNo for a NO BUY fill), not
-    // the full per-market capital.
-    //
-    //   dump_cost = expectedYesFills × yesCapital × lossPerFillFraction
-    //             + expectedNoFills  × noCapital  × lossPerFillFraction
-    //
-    // EXPECTED LOSS PER FILL (lossPerFillFraction):
-    // The previous formulation used `stopLossThreshold` here (e.g. 5%),
-    // which is the WORST-CASE per-fill loss the bot will tolerate before
-    // FAK'ing. Using it as the EXPECTED loss is wildly pessimistic — the
-    // unwind engine resolves most fills passively at near-zero cost; only
-    // a small minority hit the threshold. Result: the cost term dominated
-    // composite score on any market with non-trivial flow, rejecting
-    // ~50% of viable candidates.
-    //
-    // Replaced with `marketSpread / mid` — the round-trip transaction
-    // cost of a forced exit at current book state. Theoretically grounded
-    // (Glosten-Milgrom: spread IS the maker's implementation shortfall),
-    // self-adjusts per market (tight markets → low cost; wide → high),
-    // no magic constant or new knob. Still pessimistic in absolute terms
-    // (assumes worst-case FAK on every fill, ignoring passive recovery),
-    // but the order of magnitude is now realistic.
-    //
-    // `stopLossThreshold` continues to govern when the unwind engine
-    // actually fires its FAK — that's an operational behavior knob, NOT
-    // a cost estimator. Two distinct concerns now disentangled.
+    // Per-leg fills (used by diagnostic dump/fee cost computations below).
+    const expectedYesFillsPerDay = computeExpectedFillsPerDay(fillRiskBid);
+    const expectedNoFillsPerDay = computeExpectedFillsPerDay(fillRiskAsk);
+    // Diagnostic: spread-based dump cost estimate. NO LONGER feeds
+    // compositeScore — kept as an informational field surfaced in the
+    // dashboard so operators can see "if every fill realised the full
+    // round-trip spread cost, this is what we'd lose per day." The actual
+    // ranking formula uses fillRisk directly without claiming to know the
+    // dollar cost per fill (the unwind engine handles realised exit cost).
     const liveMid =
       liveBestBid !== undefined && liveBestAsk !== undefined
         ? (liveBestBid + liveBestAsk) / 2
@@ -1245,23 +1230,18 @@ export function createHttpRewardsAdapter({
         : 0;
     const lossPerFillFraction =
       liveMid !== undefined && liveMid > 0 ? marketSpread / liveMid : 0;
-    // Maker fee comes from the CLOB; before enrichment we have no value, so
-    // pass 0. LP reward markets are universally 0 bps maker — the field is
-    // retained on LpMarketConfig as an audit hook in case Polymarket ever
-    // introduces non-zero maker fees on the rewards feed.
     const makerFeeBpsForCost = clobMarket?.makerFeeRate ?? 0;
-    const expectedYesFillsPerDay = computeExpectedFillsPerDay(fillRiskBid);
-    const expectedNoFillsPerDay = computeExpectedFillsPerDay(fillRiskAsk);
     const dumpCostPerDay =
       computeDumpCostPerDay(expectedYesFillsPerDay, yesCapital, lossPerFillFraction) +
       computeDumpCostPerDay(expectedNoFillsPerDay, noCapital, lossPerFillFraction);
     const feeCostPerDay =
       computeFeeCostPerDay(expectedYesFillsPerDay, yesCapital, makerFeeBpsForCost) +
       computeFeeCostPerDay(expectedNoFillsPerDay, noCapital, makerFeeBpsForCost);
+    // Ranking score: reward / (1 + expected fills). No assumed dollar cost.
+    // See computeCompositeScore docstring for the reasoning.
     const compositeScore = computeCompositeScore(
       expectedDailyReward,
-      dumpCostPerDay,
-      feeCostPerDay,
+      expectedFillsPerDay,
     );
 
     const baseSkip = {

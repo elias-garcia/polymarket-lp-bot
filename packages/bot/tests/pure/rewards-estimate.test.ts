@@ -248,19 +248,18 @@ describe("dump cost with spread-based loss fraction", () => {
     expect(computeDumpCostPerDay(fillsPerDay, capital, lossFraction)).toBe(0);
   });
 
-  it("composite score correctly subtracts new dump cost", () => {
-    // Cavaliers-like example: $28.13 reward, ~0.4 fills/day, $1.2k
-    // capital per leg, 1¢ spread, 50¢ mid. Should flip from negative
-    // (under old formula) to positive (under new).
+  it("dump cost is now a diagnostic only — no longer feeds compositeScore", () => {
+    // computeDumpCostPerDay still exists and is still computed at the call
+    // site, but it's persisted as a display field, not a ranking input. The
+    // ranking formula compositeScore = reward / (1 + fills) does not take
+    // dumpCost as an argument anymore. This test pins the structural
+    // change: even if dumpCost is large, compositeScore is unaffected.
     const reward = 28.13;
-    const lossFraction = 0.01 / 0.50;  // 2%
-    const dumpCost =
-      computeDumpCostPerDay(fillsPerDay, capital, lossFraction) +
-      computeDumpCostPerDay(0.05, capital, lossFraction);  // small NO-leg fills
-    const composite = computeCompositeScore(reward, dumpCost, 0);
-
-    expect(composite).toBeGreaterThan(0); // flipped positive vs old formula
-    expect(dumpCost).toBeLessThan(15);    // way below old ~$73 estimate
+    const lossFraction = 0.01 / 0.50;
+    const dumpCost = computeDumpCostPerDay(fillsPerDay, capital, lossFraction);
+    expect(dumpCost).toBeGreaterThan(0); // dump cost is computed
+    // compositeScore depends only on reward and fillsPerDay:
+    expect(computeCompositeScore(reward, fillsPerDay)).toBeCloseTo(reward / (1 + fillsPerDay));
   });
 });
 
@@ -292,36 +291,66 @@ describe("computeFeeCostPerDay", () => {
 
 // ── computeCompositeScore ────────────────────────────────────────────────────
 
+// Ranking formula:  compositeScore = expectedDailyReward / (1 + expectedFillsPerDay)
+//
+// Two ingredients only — both observable, no assumed dollar costs:
+//   • numerator: rewards we'd earn while quoted
+//   • denominator: 1 + expected fill events (regularised by 1 to avoid
+//     divide-by-zero and anchor the "no-fill" case at full reward)
+//
+// What's deliberately NOT here: any subtraction of a dollar-amount loss
+// per fill (stopLossThreshold × capital, spread × capital, or a flat
+// "$X/fill"). The unwind engine handles realised exit cost; the four
+// safety belts cap downside per market and per fill. dumpCostPerDay and
+// feeCostPerDay are still computed elsewhere as display diagnostics, but
+// they no longer feed ranking.
 describe("computeCompositeScore", () => {
-  it("equals expected reward when both costs are zero", () => {
-    expect(computeCompositeScore(100, 0, 0)).toBeCloseTo(100);
+  it("zero fills/day: score equals full reward", () => {
+    expect(computeCompositeScore(100, 0)).toBeCloseTo(100);
   });
 
-  it("subtracts dump cost from reward", () => {
-    expect(computeCompositeScore(100, 30, 0)).toBeCloseTo(70);
+  it("1 fill/day: score is half the reward", () => {
+    expect(computeCompositeScore(100, 1)).toBeCloseTo(50);
   });
 
-  it("subtracts fee cost from reward", () => {
-    expect(computeCompositeScore(100, 0, 5)).toBeCloseTo(95);
+  it("0.5 fills/day: score is two-thirds of reward", () => {
+    // 100 / (1 + 0.5) = 100 / 1.5 ≈ 66.67
+    expect(computeCompositeScore(100, 0.5)).toBeCloseTo(100 / 1.5);
   });
 
-  it("subtracts both costs additively", () => {
-    expect(computeCompositeScore(100, 30, 5)).toBeCloseTo(65);
+  it("high fills decays smoothly without zeroing", () => {
+    // 5 fills: 100 / 6 ≈ 16.67
+    expect(computeCompositeScore(100, 5)).toBeCloseTo(100 / 6);
+    // 20 fills: 100 / 21 ≈ 4.76 — still positive
+    expect(computeCompositeScore(100, 20)).toBeCloseTo(100 / 21);
   });
 
-  it("can return a negative score for negative-EV markets", () => {
-    // $50 reward, $80 dump cost, $10 fees → −$40/day
-    expect(computeCompositeScore(50, 80, 10)).toBeCloseTo(-40);
+  it("non-positive reward returns 0 (markets with no share shouldn't rank)", () => {
+    expect(computeCompositeScore(0, 0.5)).toBe(0);
+    expect(computeCompositeScore(-10, 0.5)).toBe(0);
   });
 
-  it("does not clamp — negative inputs pass through (caller's responsibility)", () => {
-    // Defensive math is in the upstream cost helpers; this is pure subtraction.
-    expect(computeCompositeScore(100, -10, -10)).toBeCloseTo(120);
-  });
-
-  it("rank order: low-cost market outranks high-cost one with equal earnings", () => {
-    const calm  = computeCompositeScore(100, 5, 1);   // 94
-    const noisy = computeCompositeScore(100, 60, 5);  // 35
+  it("rank order: low-fill market outranks high-fill at equal reward", () => {
+    const calm = computeCompositeScore(100, 0.5);   // 66.67
+    const noisy = computeCompositeScore(100, 5);    // 16.67
     expect(calm).toBeGreaterThan(noisy);
+  });
+
+  it("rank order: high reward CAN compensate for higher fill rate", () => {
+    // SF Giants-like: $10.80 reward, 0.5 fills/day → 10.80 / 1.5 = 7.20
+    // Hypothetical: $50 reward, 5 fills/day → 50 / 6 ≈ 8.33
+    // High-flow market wins because reward is large enough to compensate.
+    const lowFlow = computeCompositeScore(10.80, 0.5);
+    const highReward = computeCompositeScore(50, 5);
+    expect(highReward).toBeGreaterThan(lowFlow);
+  });
+
+  it("rank order: low reward + low fills loses to high reward + low fills", () => {
+    // Boston Red Sox (no flow): $3.08, 0 fills → 3.08
+    // Cavaliers (some flow): $28.13, 1 fill → 14.07
+    // Cavaliers wins despite fillRisk because gross reward is much higher.
+    const boston = computeCompositeScore(3.08, 0);
+    const cavaliers = computeCompositeScore(28.13, 1);
+    expect(cavaliers).toBeGreaterThan(boston);
   });
 });
