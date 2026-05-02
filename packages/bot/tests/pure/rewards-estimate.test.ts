@@ -353,4 +353,146 @@ describe("computeCompositeScore", () => {
     const cavaliers = computeCompositeScore(28.13, 1);
     expect(cavaliers).toBeGreaterThan(boston);
   });
+
+  // ── Property tests ────────────────────────────────────────────────────
+
+  it("strictly monotonic in reward (holding fills constant)", () => {
+    // For any fixed fillRisk, more reward → higher score. Linear, so
+    // the ratio should match the reward ratio exactly.
+    const fills = 0.7;
+    const a = computeCompositeScore(10, fills);
+    const b = computeCompositeScore(20, fills);
+    const c = computeCompositeScore(100, fills);
+    expect(b).toBeGreaterThan(a);
+    expect(c).toBeGreaterThan(b);
+    expect(b / a).toBeCloseTo(2);
+    expect(c / a).toBeCloseTo(10);
+  });
+
+  it("strictly monotonic decreasing in fills (holding reward constant)", () => {
+    // For any fixed reward, more fills → lower score. Each successive
+    // fill brings less marginal penalty (1/(1+f) is convex from above).
+    const reward = 50;
+    const a = computeCompositeScore(reward, 0);
+    const b = computeCompositeScore(reward, 1);
+    const c = computeCompositeScore(reward, 5);
+    const d = computeCompositeScore(reward, 100);
+    expect(a).toBeGreaterThan(b);
+    expect(b).toBeGreaterThan(c);
+    expect(c).toBeGreaterThan(d);
+  });
+
+  it("asymptotic: very high fillRisk drives score toward 0 but never reaches it", () => {
+    // 1000 fills/day: 100 / 1001 ≈ 0.0999 — small but positive.
+    // The formula never returns exactly 0 for positive reward,
+    // matching the "all candidate markets are theoretically rankable"
+    // contract that the scanner's positive-EV gate relies on.
+    const score = computeCompositeScore(100, 1000);
+    expect(score).toBeGreaterThan(0);
+    expect(score).toBeCloseTo(100 / 1001, 6);
+  });
+
+  it("homogeneous of degree 1 in reward (scale-invariance)", () => {
+    // Doubling reward doubles score. Doubling fillRisk does NOT halve
+    // the score (the +1 regularisation breaks that symmetry on purpose:
+    // 0 fills = baseline always-quoting state).
+    const fills = 0.4;
+    const base = computeCompositeScore(10, fills);
+    expect(computeCompositeScore(20, fills)).toBeCloseTo(2 * base);
+    expect(computeCompositeScore(50, fills)).toBeCloseTo(5 * base);
+    // Scaling fills: NOT homogeneous, by design.
+    expect(computeCompositeScore(10, 2 * fills)).not.toBeCloseTo(base / 2);
+  });
+
+  it("transitivity of rank: if A > B and B > C then A > C", () => {
+    // Quick sanity that the scoring induces a total order. (If this ever
+    // failed, our rank-based selection in reward-scanner-engine would
+    // pick the wrong markets.)
+    const a = computeCompositeScore(50, 0.2);   // 41.67
+    const b = computeCompositeScore(20, 0.5);   // 13.33
+    const c = computeCompositeScore(8, 1);      // 4.00
+    expect(a).toBeGreaterThan(b);
+    expect(b).toBeGreaterThan(c);
+    expect(a).toBeGreaterThan(c); // transitively
+  });
+
+  // ── Screenshot regression suite ──────────────────────────────────────
+  //
+  // Pin down the rank order for the rejected markets in the operator's
+  // 2026-04-30 screenshot so a future change to the formula can't silently
+  // re-introduce the bug we just fixed (markets like SF Giants and
+  // Cavaliers being incorrectly rejected by negative C.Score).
+  describe("regression — screenshot 2026-04-30 (markets that should be picked)", () => {
+    // [reward $/d, est fills/day, expected to be picked?]
+    const screenshotRows: ReadonlyArray<readonly [string, number, number, boolean]> = [
+      ["Cavaliers vs Raptors",     28.13, 1.0,  true],
+      ["SF Giants vs Tampa",       10.80, 0.54, true],
+      ["Texas Rangers vs Detroit", 10.07, 0.5,  true],
+      ["Atlanta Braves vs Rockies", 8.24, 0.6,  true],
+      ["Cincinnati Reds vs Pgh",    5.84, 0.7,  true],
+      ["Sabres vs Bruins",          5.50, 0.4,  true],
+      ["Lightning vs Canadiens",    4.06, 0.3,  true],
+      ["Madrid Open Andreeva",      3.97, 0.3,  true],
+      ["Boston Red Sox (no flow)",  3.08, 0.0,  true],
+    ];
+
+    for (const [label, reward, fills, expectPicked] of screenshotRows) {
+      it(`${label} scores positive under new formula`, () => {
+        const score = computeCompositeScore(reward, fills);
+        if (expectPicked) {
+          expect(score).toBeGreaterThan(0);
+          expect(score).toBeCloseTo(reward / (1 + fills), 4);
+        }
+      });
+    }
+
+    it("Cavaliers ranks above SF Giants (high reward dominates moderate fills)", () => {
+      const cavaliers = computeCompositeScore(28.13, 1.0);  // 14.07
+      const sfGiants = computeCompositeScore(10.80, 0.54);  // 7.01
+      expect(cavaliers).toBeGreaterThan(sfGiants);
+    });
+
+    it("SF Giants ranks above Boston Red Sox (real reward beats zero-flow trickle)", () => {
+      // Boston had been ranking #1 in the old formula because zero
+      // fillRisk → zero dump cost → composite = full reward.
+      // Under the new formula it still doesn't get penalized for being
+      // safe (denominator is 1), but its modest gross reward keeps it
+      // out of the top tier.
+      const sfGiants = computeCompositeScore(10.80, 0.54);
+      const boston = computeCompositeScore(3.08, 0);
+      expect(sfGiants).toBeGreaterThan(boston);
+    });
+  });
+
+  // ── Numerical edge cases ────────────────────────────────────────────
+
+  it("handles very large rewards without overflow", () => {
+    // Sanity at the magnitudes Polymarket can reach (large pools).
+    expect(computeCompositeScore(1_000_000, 0.5)).toBeCloseTo(1_000_000 / 1.5);
+  });
+
+  it("handles fractional fills (the typical case)", () => {
+    // Real fillRisk values are usually 0.001–0.05 fills/h × 24h =
+    // 0.02–1.2 fills/day. Make sure small denominators don't lose
+    // precision.
+    expect(computeCompositeScore(50, 0.024)).toBeCloseTo(50 / 1.024, 6);
+  });
+
+  it("returns 0 when reward is exactly 0 (boundary, not -ε)", () => {
+    // Zero-reward markets shouldn't rank — no upside to taking the slot.
+    expect(computeCompositeScore(0, 5)).toBe(0);
+    // Behavior at the boundary is a clean 0, not a NaN / Infinity.
+    expect(Number.isFinite(computeCompositeScore(0, 0))).toBe(true);
+  });
+
+  it("never returns NaN or Infinity for valid finite inputs", () => {
+    const inputs: ReadonlyArray<readonly [number, number]> = [
+      [1, 0], [1e-9, 0], [1, 1e-9], [1e9, 0.5], [10, 1e9],
+    ];
+    for (const [reward, fills] of inputs) {
+      const score = computeCompositeScore(reward, fills);
+      expect(Number.isFinite(score)).toBe(true);
+      expect(Number.isNaN(score)).toBe(false);
+    }
+  });
 });

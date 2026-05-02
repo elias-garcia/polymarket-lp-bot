@@ -465,22 +465,22 @@ export function createRewardScannerEngine({
         : allConfigs;
 
       rankableConfigs.sort((a, b) => b.compositeScore - a.compositeScore);
-      // Positive-EV gate: compositeScore = expectedDailyReward − dumpCost − feeCost.
-      // A negative score means expected fill costs exceed expected rewards —
-      // entering such a market is strictly worse than leaving the slot empty
-      // (idle USDC has zero opportunity cost here). So we filter before the
-      // top-N slice rather than relying on the sort alone. Rare in practice,
-      // but happens on hot markets where dump cost dominates.
+      // Positive-score gate: compositeScore = expectedDailyReward / (1 + expectedFillsPerDay).
+      // A score of 0 means expected reward is zero (zero share factor) —
+      // entering such a market is strictly worse than leaving the slot empty.
+      // Filter before the top-N slice. Under the new formula compositeScore
+      // is always ≥ 0, so this gate only ever excludes the genuine zero-reward
+      // markets (typically those with stale/missing book data).
       const positiveEvConfigs = rankableConfigs.filter((m) => m.compositeScore > 0);
       const negativeEvCount = rankableConfigs.length - positiveEvConfigs.length;
       if (negativeEvCount > 0) {
         log.info(
           {
-            negativeEvCount,
-            positiveEvCount: positiveEvConfigs.length,
+            zeroScoreCount: negativeEvCount,
+            positiveScoreCount: positiveEvConfigs.length,
             worstScore: rankableConfigs[rankableConfigs.length - 1]?.compositeScore,
           },
-          "Reward scanner: excluded negative-EV markets from desired set",
+          "Reward scanner: excluded zero-reward markets from desired set",
         );
       }
 

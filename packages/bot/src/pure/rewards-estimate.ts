@@ -79,35 +79,43 @@ export function computeExpectedFillsPerDay(
 }
 
 /**
- * Compute the expected daily USD cost of dump-slippage losses on fills.
+ * Compute a per-day USD estimate of dump-slippage losses on fills.
  *
- *   dumpCostPerDay = expectedFillsPerDay × capitalPerMarket × stopLossThreshold
+ *   dumpCostPerDay = expectedFillsPerDay × capitalPerMarket × lossPerFillFraction
  *
- * `stopLossThreshold` is the *abort* threshold — actual dumps usually execute
- * at better prices, so this is also an upper bound. Acceptable conservative
- * bias: real dump cost ≤ this value.
+ * STATUS: diagnostic only. As of 2026-04-30 this no longer feeds
+ * compositeScore — the ranking formula is now `reward / (1 + fills/day)`
+ * with no assumed dollar cost per fill. We still compute and persist
+ * dumpCostPerDay so operators can see "if every fill realised the full
+ * round-trip spread cost, this is what we'd lose per day" as a
+ * sanity-check column in the markets dashboard.
+ *
+ * The `lossPerFillFraction` arg is intentionally generic — historical
+ * call sites used `stopLossThreshold` (worst-case ceiling), then
+ * `marketSpread / mid` (round-trip transaction cost). Callers pass
+ * whichever fraction they want to model.
  *
  * Returns 0 if any input is non-positive.
  */
 export function computeDumpCostPerDay(
   expectedFillsPerDay: number,
   capitalPerMarket: number,
-  stopLossThreshold: number,
+  lossPerFillFraction: number,
 ): number {
-  if (!(expectedFillsPerDay > 0) || !(capitalPerMarket > 0) || !(stopLossThreshold > 0)) return 0;
-  return expectedFillsPerDay * capitalPerMarket * stopLossThreshold;
+  if (!(expectedFillsPerDay > 0) || !(capitalPerMarket > 0) || !(lossPerFillFraction > 0)) return 0;
+  return expectedFillsPerDay * capitalPerMarket * lossPerFillFraction;
 }
 
 /**
- * Compute the expected daily USD cost of maker fees on fills.
+ * Compute a per-day USD estimate of maker fees on fills.
  *
  *   feeCostPerDay = expectedFillsPerDay × capitalPerMarket × (makerFeeBps / 10_000)
  *
- * `makerFeeBps` is the per-fill fee charged by the exchange in basis points
- * (e.g. 50 = 0.5%). LP-reward markets are universally 0 bps maker — this term
- * is therefore zero in steady state. The cost is still computed so the
- * composite score reflects the true after-fee EV if Polymarket ever
- * introduces a non-zero maker fee on the rewards feed.
+ * STATUS: diagnostic only — see `computeDumpCostPerDay`. LP reward
+ * markets are universally 0 bps maker, so this is always zero in
+ * steady state. Retained as an audit hook in case Polymarket ever
+ * introduces a non-zero maker fee on the rewards feed; surfaced in
+ * the dashboard, but no longer feeds compositeScore.
  *
  * Returns 0 if any input is non-positive.
  */
