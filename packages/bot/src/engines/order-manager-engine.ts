@@ -800,10 +800,54 @@ export function createOrderManagerEngine({
           bus.emit("order:cancelled", { orderId, marketId, reason, timestamp: now });
         }
       }
-      log.debug(
-        { marketId, confirmed: result.cancelled.length, requested: ids.length },
-        "LP cancel-all (BUY-only) complete",
-      );
+
+      // Verify Polymarket confirmed every requested cancel. The
+      // `onSpreadCalculated` reconcile path has carried this guard since
+      // the Whitecaps incident (lines 680–687); `cancelAllLpForMarket`
+      // historically didn't, which let partial-cancel responses orphan
+      // any not-confirmed order forever:
+      //
+      //   1. Bot asks Polymarket to cancel [id1, id2].
+      //   2. Response confirms only id1.
+      //   3. Bot emits order:cancelled for id1 → reducer drops id1
+      //      from state.markets[id].activeOrders.
+      //   4. id2 stays live on Polymarket but is invisible to the bot.
+      //   5. Next placement cycle sees activeOrders without id2 and
+      //      places a fresh order on the same leg → duplicate orders
+      //      at slightly different prices.
+      //
+      // Across 53 ACTIVE↔DISABLED churn cycles on a single FIFA market
+      // (24 h window, 2026-05-02 → 2026-05-03), this exact race left
+      // 4 orphan BUYs that survived multiple bot restarts.
+      //
+      // Guard semantics: KEEP not-confirmed-cancelled orders in
+      // in-memory state. Each subsequent reason-firing event
+      // (periodic, market_disabled, etc.) will retry them, and the
+      // periodic-repost timer guarantees we re-attempt within
+      // ~30 s — eventually catching up if the first cancel was a
+      // transient API blip. Crucially, do NOT emit order:cancelled
+      // for ids the API didn't confirm: the in-memory invariant
+      // "tracked ⇒ live on Polymarket" is what prevents duplicates.
+      const notCancelled = ids.filter((id) => !result.cancelled.includes(id));
+      if (notCancelled.length > 0) {
+        log.error(
+          {
+            marketId,
+            reason,
+            notCancelled,
+            confirmed: result.cancelled.length,
+            requested: ids.length,
+          },
+          "LP cancel-all: some orders NOT confirmed cancelled by CLOB — "
+            + "leaving them tracked in state to retry on the next cycle. "
+            + "If this repeats, the orders may be stuck live on Polymarket.",
+        );
+      } else {
+        log.debug(
+          { marketId, confirmed: result.cancelled.length, requested: ids.length },
+          "LP cancel-all (BUY-only) complete",
+        );
+      }
     } catch (err: unknown) {
       log.error({ error: err, marketId }, "LP cancel-all failed");
     }

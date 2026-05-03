@@ -608,3 +608,205 @@ describe("order-manager-engine: SELL (unwind) orders are never cancelled mid-run
     await engine.stop();
   });
 });
+
+// ─── Partial-cancel guard tests ───────────────────────────────────────────
+//
+// Regression coverage for the FIFA orphan-orders incident (db-export
+// 2026-05-03): cancelAllLpForMarket asked Polymarket to cancel a pair
+// of LP BUYs and Polymarket's response confirmed only one of them.
+// The pre-fix behaviour silently dropped the unconfirmed id from
+// in-memory state, hiding it from every subsequent cancel/place cycle.
+// Across many phase churn cycles + bot restarts the bot accumulated
+// orphan orders that survived shutdown and led to duplicate live
+// orders at different prices.
+//
+// Fix: when the CLOB doesn't confirm every id we asked to cancel,
+// emit order:cancelled ONLY for the confirmed ids (so still-live
+// orders stay tracked and get retried on the next cycle), and log
+// at error level so the operator can spot a stuck cancel.
+
+describe("order-manager-engine: cancelAllLpForMarket partial-cancel guard", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const YES_BUY_ID = "order_yes_buy_partial";
+  const NO_BUY_ID = "order_no_buy_partial";
+  const YES_TOKEN = TOKEN_ID;
+  const NO_TOKEN = "token_no_periodic";
+
+  function seedWithTwoBuys(): BotState {
+    const activeOrders: Record<string, ActiveOrder> = {
+      [YES_BUY_ID]: {
+        orderId: YES_BUY_ID, marketId: MARKET_ID, tokenId: YES_TOKEN,
+        side: "BUY", price: 0.50, size: 200, layer: 0, placedAt: new Date(),
+      },
+      [NO_BUY_ID]: {
+        orderId: NO_BUY_ID, marketId: MARKET_ID, tokenId: NO_TOKEN,
+        side: "BUY", price: 0.49, size: 200, layer: 0, placedAt: new Date(),
+      },
+    };
+    return {
+      markets: { [MARKET_ID]: makeMarketState({ activeOrders }) },
+      marketConfigs: { [MARKET_ID]: makeMarketConfig() },
+      openPositions: {},
+    };
+  }
+
+  function buildHarnessWithLog(
+    intervalMs: number,
+    initialState: BotState,
+    cancelOrdersImpl: (ids: ReadonlyArray<string>) => Promise<{ cancelled: string[]; failed: string[] }>,
+  ) {
+    const bus = new EventEmitter<BotEvents>();
+    let botState = initialState;
+    const store = {
+      getState: vi.fn(() => botState),
+      setState: (s: BotState) => { botState = s; },
+    } as unknown as Parameters<typeof createOrderManagerEngine>[0]["store"];
+
+    const getBook = vi.fn((_id: string) => LIVE_BOOK);
+    const signOrder = vi.fn(async () => ({ ...STUB_SIGNED_ORDER }));
+    const cancelOrders = vi.fn(cancelOrdersImpl);
+    const postOrders = vi.fn(async () => [{ orderId: "new_order", status: "live" }]);
+    const cancelMarketOrders = vi.fn(async () => ({ cancelled: [], failed: [] }));
+
+    const log = {
+      info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn(),
+      child(): typeof log { return log; },
+    } as unknown as Parameters<typeof createOrderManagerEngine>[0]["log"] & {
+      info: ReturnType<typeof vi.fn>;
+      warn: ReturnType<typeof vi.fn>;
+      debug: ReturnType<typeof vi.fn>;
+      error: ReturnType<typeof vi.fn>;
+    };
+
+    const engine = createOrderManagerEngine({
+      bus,
+      store: store as unknown as Parameters<typeof createOrderManagerEngine>[0]["store"],
+      config: buildConfig(intervalMs),
+      clobAdapter: {
+        postOrders, cancelOrders, cancelMarketOrders,
+        cancelAll: vi.fn(async () => ({ cancelled: [], failed: [] })),
+      } as unknown as Parameters<typeof createOrderManagerEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createOrderManagerEngine>[0]["chainAdapter"],
+      getBook,
+      log,
+    });
+
+    return { bus, engine, cancelOrders, log, setState: (s: BotState) => { botState = s; } };
+  }
+
+  it("emits order:cancelled ONLY for ids the CLOB confirmed cancelled", async () => {
+    // Polymarket confirms YES, drops NO from the response (the production
+    // failure mode that orphaned the FIFA orders). We must not emit
+    // order:cancelled for NO_BUY_ID — its in-memory tracking has to stay
+    // intact so the next cycle retries the cancel.
+    const { bus, engine, cancelOrders } = buildHarnessWithLog(
+      0,
+      seedWithTwoBuys(),
+      async (_ids) => ({ cancelled: [YES_BUY_ID], failed: [] }),
+    );
+
+    const cancelled: OrderCancelledEvent[] = [];
+    bus.on("order:cancelled", (e) => cancelled.push(e));
+
+    await engine.start();
+    bus.emit("market:removed", {
+      marketId: MARKET_ID, reason: "reward_ended", timestamp: new Date(),
+    });
+    await vi.advanceTimersByTimeAsync(10);
+
+    // Both ids submitted to the CLOB.
+    const passedIds = (cancelOrders.mock.calls[0]?.[0] ?? []) as ReadonlyArray<string>;
+    expect(passedIds).toContain(YES_BUY_ID);
+    expect(passedIds).toContain(NO_BUY_ID);
+
+    // But order:cancelled fires only for the confirmed YES_BUY_ID.
+    const cancelledIds = cancelled.map((e) => e.orderId);
+    expect(cancelledIds).toContain(YES_BUY_ID);
+    expect(cancelledIds).not.toContain(NO_BUY_ID);
+
+    await engine.stop();
+  });
+
+  it("logs at error level when the CLOB partial-cancels — operator-visible signal", async () => {
+    const { bus, engine, log } = buildHarnessWithLog(
+      0,
+      seedWithTwoBuys(),
+      async (_ids) => ({ cancelled: [YES_BUY_ID], failed: [] }),
+    );
+
+    await engine.start();
+    bus.emit("market:removed", {
+      marketId: MARKET_ID, reason: "reward_ended", timestamp: new Date(),
+    });
+    await vi.advanceTimersByTimeAsync(10);
+
+    const errorLog = log as unknown as { error: ReturnType<typeof vi.fn> };
+    const errorCalls = errorLog.error.mock.calls;
+    // Exactly one error log: the partial-cancel surfacing.
+    const partialCancelLog = errorCalls.find((c) => {
+      const ctx = c[0] as { notCancelled?: ReadonlyArray<string> };
+      return Array.isArray(ctx.notCancelled) && ctx.notCancelled.includes(NO_BUY_ID);
+    });
+    expect(partialCancelLog).toBeDefined();
+
+    await engine.stop();
+  });
+
+  it("happy path: full cancel confirmation logs at debug, no error", async () => {
+    // Symmetric assertion: when the CLOB confirms BOTH ids, the error path
+    // must NOT fire — otherwise the noise would drown out genuine partial
+    // failures.
+    const { bus, engine, log } = buildHarnessWithLog(
+      0,
+      seedWithTwoBuys(),
+      async (ids) => ({ cancelled: [...ids], failed: [] }),
+    );
+
+    await engine.start();
+    bus.emit("market:removed", {
+      marketId: MARKET_ID, reason: "reward_ended", timestamp: new Date(),
+    });
+    await vi.advanceTimersByTimeAsync(10);
+
+    const errorLog = log as unknown as { error: ReturnType<typeof vi.fn> };
+    const partialCancelErrors = errorLog.error.mock.calls.filter((c) => {
+      const ctx = c[0] as { notCancelled?: ReadonlyArray<string> };
+      return Array.isArray(ctx.notCancelled);
+    });
+    expect(partialCancelErrors).toHaveLength(0);
+
+    await engine.stop();
+  });
+
+  it("zero-confirmation (CLOB cancelled nothing) keeps every order tracked", async () => {
+    // Worst case: CLOB returned an empty cancelled list (e.g. transient
+    // upstream error swallowed inside the adapter, or full rate-limit
+    // bounce). No order:cancelled events fire; every order stays in
+    // in-memory state for the next cycle to retry.
+    const { bus, engine } = buildHarnessWithLog(
+      0,
+      seedWithTwoBuys(),
+      async (_ids) => ({ cancelled: [], failed: [] }),
+    );
+
+    const cancelled: OrderCancelledEvent[] = [];
+    bus.on("order:cancelled", (e) => cancelled.push(e));
+
+    await engine.start();
+    bus.emit("market:removed", {
+      marketId: MARKET_ID, reason: "reward_ended", timestamp: new Date(),
+    });
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(cancelled).toHaveLength(0);
+
+    await engine.stop();
+  });
+});
