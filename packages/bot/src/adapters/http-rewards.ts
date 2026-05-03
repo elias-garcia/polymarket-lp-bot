@@ -1498,57 +1498,46 @@ export function createHttpRewardsAdapter({
     // book for the NO-side check. No duplicated code — the same walker
     // treats mirrored-YES-asks as NO-bids transparently.
     if (stopLossThreshold !== undefined && bookData?.yesBook) {
-      // Per-side capital split — must match the order manager's allocation
-      // exactly so the dump-check's `minRequiredSize` estimate reflects
-      // the real fill size we'd need to exit.
-      const yesCapital = capitalPerMarket * (1 - askSideCapitalRatio);
-      const noCapital = capitalPerMarket * askSideCapitalRatio;
-
-      // Helper: run the dump-liquidity check on one bid-oriented level
-      // array. Returns true on success, false + logs on failure. The
-      // caller passes the capital that's actually on THIS side so the
-      // minRequiredSize estimate is accurate — the YES side only commands
-      // `yesCapital`, the NO side only commands `noCapital`.
+      // Helper: run the dump-liquidity PRICE check on one bid-oriented
+      // level array. Returns true on success, false + logs on failure.
+      //
+      // Size guard removed (was: minRequiredSize ≈ position notional).
+      // The unwind engine handles size-shortfall via iterative ticking:
+      // selectDumpPrice partial-fills what's available above the floor,
+      // and remaining inventory carries to the next 5 s tick. The size
+      // guard rejected ~85% of candidates that the engine would have
+      // exited cleanly given a few ticks; only the price guard survives
+      // here, catching markets with a true gap below bestBid (no bid
+      // within stopLossThreshold) where the engine would be permanently
+      // held-by-floor and forced to crystallise the maximum loss at
+      // pre-event FAK.
       const dumpCheckOneSide = (
         sideLabel: "yes" | "no",
         rawBids: ReadonlyArray<OrderbookLevel>,
         botOrder: { price: number; remainingSize: number } | undefined,
-        sideCapital: number,
       ): boolean => {
         const bidsForCheck = botOrder
           ? stripBotBuyOrder(rawBids, botOrder.price, botOrder.remainingSize)
           : rawBids;
-        const bestBidForSizeEst = bidsForCheck[0]?.price;
-        const minRequiredSize: number | undefined = botOrder !== undefined
-          ? botOrder.remainingSize
-          : bestBidForSizeEst !== undefined && bestBidForSizeEst > 0
-            ? Math.floor(sideCapital / bestBidForSizeEst)
-            : undefined;
-        if (hasSufficientDumpLiquidity(bidsForCheck, stopLossThreshold, minRequiredSize)) {
+        if (hasSufficientDumpLiquidity(bidsForCheck, stopLossThreshold)) {
           return true;
         }
         const bestBid = bidsForCheck[0]?.price;
         const nextDistinctBid = bidsForCheck.find((b) => b.price < (bestBid ?? 0))?.price;
         const rawMinDumpPrice = bestBid !== undefined ? bestBid * (1 - stopLossThreshold) : undefined;
-        const availableSizeAboveFloor = rawMinDumpPrice !== undefined
-          ? bidsForCheck.filter((b) => b.price >= rawMinDumpPrice).reduce((s, b) => s + b.size, 0)
-          : undefined;
         log.debug(
           {
             conditionId: market.conditionId,
             title: market.question,
             side: sideLabel,
-            sideCapital: Math.round(sideCapital),
             bestBid: bestBid?.toFixed(4),
             nextDistinctBid: nextDistinctBid?.toFixed(4),
             minDumpPrice: rawMinDumpPrice?.toFixed(4),
             stopLossThreshold,
             botOrderStripped: botOrder !== undefined,
             botOrderPrice: botOrder?.price.toFixed(4),
-            minRequiredSize,
-            availableSizeAboveFloor: availableSizeAboveFloor?.toFixed(2),
           },
-          `Skipping market — ${sideLabel.toUpperCase()}-side book too thin for safe dump after a fill`,
+          `Skipping market — ${sideLabel.toUpperCase()}-side has a price gap below bestBid (no bid within stopLossThreshold)`,
         );
         return false;
       };
@@ -1558,26 +1547,22 @@ export function createHttpRewardsAdapter({
       // check above which surfaces `shieldFailedSide` to the dashboard.
       //
       // YES-side dump check: bot's YES BUY is stripped from YES bids.
-      // Capital for the size estimate = yesCapital (half by default).
       const yesDumpOk = dumpCheckOneSide(
         "yes",
         bookData.yesBook.bids,
         activeBuyOrders.get(yesTokenId),
-        yesCapital,
       );
 
       // NO-side dump check: bot's NO BUY is stripped from NO bids (=
       // mirrored YES asks). Reuses the `noMirrored` array hoisted above
       // — same merged-book mirror, same tick size — so the scan does at
-      // most one mirrorBook() call per market. Capital for the size
-      // estimate = noCapital.
+      // most one mirrorBook() call per market.
       const noDumpOk = noMirrored === undefined
         ? true
         : dumpCheckOneSide(
             "no",
             noMirrored.bids,
             activeBuyOrders.get(noTokenId),
-            noCapital,
           );
 
       if (!yesDumpOk || !noDumpOk) {

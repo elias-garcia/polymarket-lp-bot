@@ -122,7 +122,6 @@ export const config: Config = {
       "soccer", "tennis", "nba", "nfl", "nhl", "mlb",
       "golf", "cricket", "mma", "baseball", "basketball",
       "football", "esports",
-      // Empirically-added (2026-04-30):
       "rugby", "ufc", "formula1", "ice-hockey",
       "racing", "rodeo", "boxing",
     ],
