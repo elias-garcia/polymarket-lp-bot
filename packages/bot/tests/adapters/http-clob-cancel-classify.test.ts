@@ -24,6 +24,7 @@ import { describe, it, expect } from "vitest";
 import {
   classifyCancelBatch,
   classifyCancelReason,
+  classifyCancelAllResponse,
 } from "../../src/adapters/http-clob";
 
 describe("classifyCancelReason — alreadyGone vs failure", () => {
@@ -170,5 +171,104 @@ describe("classifyCancelBatch — confirmation-first cancel attribution", () => 
     expect(result.cancelled).toEqual(["a", "c", "d"]);
     expect(result.failed).toEqual(["b"]);
     expect(result.phantom).toEqual(["b"]);
+  });
+});
+
+// ─── classifyCancelAllResponse — global wipe path ─────────────────────────
+//
+// Pre-fix history: the `cancelAll()` adapter returned
+// `{ cancelled: [], failed: failedIds }` regardless of what /cancel-all
+// actually did. This silently hid the cancellation count from the
+// reconciler's startup audit log — operators couldn't tell whether a
+// startup wipe touched 0 orders or 50. Worse, it meant any future
+// caller that wanted to reason about the cancelled-set (e.g. a
+// periodic Polymarket-state reconciler) had no signal to work with.
+//
+// `classifyCancelAllResponse` is the cancelAll counterpart to
+// `classifyCancelBatch`. It has NO concept of phantoms because
+// /cancel-all is a global wipe — there's no input "batch" to compare
+// against. Otherwise the rules match: explicit `canceled` →
+// cancelled, `not_canceled` with already-gone reason → cancelled
+// (alreadyGone subset), `not_canceled` with any other reason →
+// failed.
+
+describe("classifyCancelAllResponse — global wipe attribution", () => {
+  it("happy path: every orderId returned in `canceled` lands in cancelled", () => {
+    const result = classifyCancelAllResponse({
+      canceled: ["a", "b", "c"],
+      not_canceled: {},
+    });
+    expect(result.cancelled).toEqual(["a", "b", "c"]);
+    expect(result.failed).toEqual([]);
+    expect(result.alreadyGone).toEqual([]);
+  });
+
+  it("alreadyGone reasons fold into cancelled (filled / not-found / etc.)", () => {
+    // Stale orders that the matching engine has already discarded must NOT
+    // be reported as failures — they're effectively cancelled from the
+    // reconciler's perspective.
+    const result = classifyCancelAllResponse({
+      canceled: ["fresh"],
+      not_canceled: {
+        already_gone1: "order already filled",
+        already_gone2: "order not found",
+        already_gone3: "already cancelled",
+      },
+    });
+    expect(result.cancelled).toEqual(["fresh", "already_gone1", "already_gone2", "already_gone3"]);
+    expect(result.alreadyGone).toEqual(["already_gone1", "already_gone2", "already_gone3"]);
+    expect(result.failed).toEqual([]);
+  });
+
+  it("genuine rejection reasons land in `failed`", () => {
+    const result = classifyCancelAllResponse({
+      canceled: ["ok"],
+      not_canceled: {
+        bad: "insufficient balance",
+        also_bad: "invalid signature",
+      },
+    });
+    expect(result.cancelled).toEqual(["ok"]);
+    expect(result.failed).toEqual(["bad", "also_bad"]);
+    expect(result.alreadyGone).toEqual([]);
+  });
+
+  it("mixed: explicit cancel + alreadyGone + true failure", () => {
+    const result = classifyCancelAllResponse({
+      canceled: ["ok1", "ok2"],
+      not_canceled: {
+        gone: "order matched",
+        rejected: "rate limited",
+      },
+    });
+    expect(result.cancelled).toEqual(["ok1", "ok2", "gone"]);
+    expect(result.failed).toEqual(["rejected"]);
+    expect(result.alreadyGone).toEqual(["gone"]);
+  });
+
+  it("empty response → empty result, no crashes", () => {
+    const result = classifyCancelAllResponse({
+      canceled: [],
+      not_canceled: {},
+    });
+    expect(result.cancelled).toEqual([]);
+    expect(result.failed).toEqual([]);
+    expect(result.alreadyGone).toEqual([]);
+  });
+
+  it("regression: cancelAll's accurate cancellation count flows to the reconciler", () => {
+    // Pin the FIFA-incident invariant: a /cancel-all response that wiped
+    // 4 orphan BUYs from a previous session must surface as
+    // `cancelled.length === 4` to the reconciler — not 0 (the pre-fix
+    // hardcoded value). This is what lets a future startup self-heal
+    // from the duplicate-orders state.
+    const orphans = ["yes_buy_old", "no_buy_old", "yes_buy_yesterday", "no_buy_yesterday"];
+    const result = classifyCancelAllResponse({
+      canceled: orphans,
+      not_canceled: {},
+    });
+    expect(result.cancelled).toHaveLength(4);
+    expect(result.cancelled).toEqual(orphans);
+    expect(result.failed).toEqual([]);
   });
 });

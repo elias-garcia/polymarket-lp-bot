@@ -392,6 +392,61 @@ export function classifyCancelReason(reason: string | null | undefined): "alread
 }
 
 /**
+ * Classify the result of a `/cancel-all` REST call into `{cancelled, failed}`.
+ *
+ * `/cancel-all` is the global wipe path used by the startup reconciler
+ * (and unwind-engine.stop()). It cancels every open order on the wallet
+ * with no per-id targeting, so unlike `classifyCancelBatch` we don't
+ * have a "batch" to compare against — there are no phantoms by
+ * construction (the API tells us what it cancelled and what it
+ * couldn't, and any order it didn't enumerate simply wasn't open).
+ *
+ * Rules:
+ *   1. orderIds in `canceled` → cancelled.
+ *   2. orderIds in `not_canceled` with an "already gone" reason → cancelled
+ *      (filled / not-found / etc. — the order is no longer on the book
+ *      regardless of why, so the reconciler should treat it as cleaned up).
+ *   3. orderIds in `not_canceled` with any other reason → failed
+ *      (genuine rejection; surfaces to operator).
+ *
+ * Pure: no I/O, no logging. Callers handle telemetry on the returned
+ * `{cancelled, failed, alreadyGone}` triple. `alreadyGone` is a subset
+ * of `cancelled` for diagnostics — the matching-engine confirmed the
+ * order was no longer open when we asked, which is success but worth
+ * surfacing in logs separately from explicit cancellations.
+ *
+ * Pre-fix history: `cancelAll` returned `{ cancelled: [], failed: [...] }`
+ * regardless of what the API actually did, hiding all real-world
+ * cancellation activity from the reconciler's logs. This helper plus
+ * its caller restore observability: the reconciler now reports the
+ * accurate cancelled-count on every restart.
+ */
+export function classifyCancelAllResponse(
+  response: { canceled: ReadonlyArray<string>; not_canceled: Readonly<Record<string, string>> },
+): {
+  cancelled: string[];
+  failed: string[];
+  /** Subset of `cancelled` whose orderIds were classified as already-gone (filled / cancelled / not-found). Logged separately. */
+  alreadyGone: string[];
+} {
+  const explicitlyCancelled = [...response.canceled];
+  const alreadyGone: string[] = [];
+  const trueFailures: string[] = [];
+  for (const [orderId, reason] of Object.entries(response.not_canceled)) {
+    if (classifyCancelReason(reason) === "alreadyGone") {
+      alreadyGone.push(orderId);
+    } else {
+      trueFailures.push(orderId);
+    }
+  }
+  return {
+    cancelled: [...explicitlyCancelled, ...alreadyGone],
+    failed: trueFailures,
+    alreadyGone,
+  };
+}
+
+/**
  * Classify the result of a batch cancel REST call into `{cancelled, failed}`,
  * given:
  *   - the batch we requested,
@@ -946,11 +1001,27 @@ export async function createHttpClobAdapter({
       return { cancelled: [], failed: [] };
     }
 
-    const failedIds = Object.keys(parsed.data.not_canceled);
-    if (failedIds.length > 0) {
-      log.warn({ not_canceled: parsed.data.not_canceled }, "Some orders rejected during cancel-all");
+    // Pre-fix this returned `{ cancelled: [], failed: failedIds }`,
+    // hiding all real-world cancellations from the reconciler's audit
+    // log. classifyCancelAllResponse populates both lists from the
+    // explicit `canceled` array and absorbs already-gone reasons
+    // (filled / not-found / etc.) into `cancelled` so genuine
+    // rejections stay visible separately.
+    const result = classifyCancelAllResponse(parsed.data);
+
+    if (result.failed.length > 0) {
+      const failureDetails = Object.fromEntries(
+        result.failed.map((id) => [id, parsed.data.not_canceled[id]]),
+      );
+      log.warn({ not_canceled: failureDetails }, "Some orders genuinely rejected during cancel-all");
     }
-    return { cancelled: [], failed: failedIds };
+    if (result.alreadyGone.length > 0) {
+      log.debug(
+        { alreadyGone: result.alreadyGone, count: result.alreadyGone.length },
+        "Cancel-all: orders were already gone (filled / cancelled / not-found) — counted as cancelled",
+      );
+    }
+    return { cancelled: result.cancelled, failed: result.failed };
   }
 
   // ── read ──────────────────────────────────────────────────────

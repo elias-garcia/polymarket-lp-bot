@@ -72,9 +72,30 @@ export async function reconcile(
     );
     try {
       const result = await clob.cancelAll();
-      log.info(
-        { cancelled: result.cancelled.length, failed: result.failed.length },
-        "Reconciler: stale orders cancelled",
+      // After the cancelAll-adapter fix surfaced real counts, the
+      // (found vs cancelled) delta is the primary self-heal signal:
+      //   • equal → all stale orders wiped, clean slate.
+      //   • unconfirmed > 0 → some orders we found via getOpenOrders
+      //     were not in the API's `canceled` list AND not in
+      //     `not_canceled` either (transient gateway race, or the
+      //     /cancel-all endpoint silently dropped them). They may
+      //     still be live on Polymarket. Surface at error level so
+      //     the operator can investigate (manual cancel, or wait for
+      //     the next cycle to retry).
+      const unconfirmed = openOrders.length - result.cancelled.length - result.failed.length;
+      const logLevel = unconfirmed > 0 || result.failed.length > 0 ? "error" : "info";
+      log[logLevel](
+        {
+          found: openOrders.length,
+          cancelled: result.cancelled.length,
+          failed: result.failed.length,
+          unconfirmed,
+        },
+        unconfirmed > 0
+          ? "Reconciler: cancel-all left orders unaccounted for — possible orphans still live on Polymarket"
+          : result.failed.length > 0
+            ? "Reconciler: cancel-all rejected some orders — see warn log for details"
+            : "Reconciler: stale orders cancelled cleanly",
       );
     } catch (err: unknown) {
       log.error({ error: err }, "Reconciler: failed to cancel stale orders — manual cleanup may be required");
