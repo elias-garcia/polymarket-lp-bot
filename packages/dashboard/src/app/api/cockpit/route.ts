@@ -85,10 +85,18 @@ function buildL2Headers(
     addressOverride?: string;
     /**
      * Override POLY_SIGNATURE_TYPE. Default: creds.signatureType.
-     * The rewards endpoints only accept type 0 (EOA), even for Gnosis Safe wallets —
-     * you authenticate as the EOA and pass the Safe address as a query param instead.
+     * Direct CLOB endpoints (e.g. /data/orders) still expect this header.
      */
     signatureTypeOverride?: number;
+    /**
+     * Omit POLY_SIGNATURE_TYPE from the returned headers entirely. Required
+     * for CLOB v2's proxied rewards endpoints (polymarket.com/api/rewards/...) —
+     * the v2 proxy reads wallet type from the `walletMode=safe` query param
+     * and rejects requests whose l2Headers JSON includes POLY_SIGNATURE_TYPE
+     * (returns 503 with an empty body, no informative error message). The UI's
+     * own captured requests likewise omit this field.
+     */
+    omitSignatureType?: boolean;
   } = {},
 ): Record<string, string> {
   const timestamp = Math.floor(Date.now() / 1000);
@@ -101,15 +109,18 @@ function buildL2Headers(
   hmac.update(message);
   const signature = hmac.digest("base64").replace(/\+/g, "-").replace(/\//g, "_");
 
-  return {
+  const headers: Record<string, string> = {
     "Content-Type": "application/json",
     POLY_ADDRESS: opts.addressOverride ?? creds.address,
     POLY_SIGNATURE: signature,
     POLY_TIMESTAMP: timestamp.toString(),
     POLY_API_KEY: creds.apiKey,
     POLY_PASSPHRASE: creds.apiPassphrase,
-    POLY_SIGNATURE_TYPE: String(opts.signatureTypeOverride ?? creds.signatureType),
   };
+  if (opts.omitSignatureType !== true) {
+    headers.POLY_SIGNATURE_TYPE = String(opts.signatureTypeOverride ?? creds.signatureType);
+  }
+  return headers;
 }
 
 // ─── Live Polymarket fetchers ──────────────────────────────────────
@@ -308,7 +319,7 @@ async function fetchWalletEarnings(
         `&onlyOpenOrders=true`;
 
       const marketsHeaders = buildL2Headers(creds, "GET", marketsPath, undefined, {
-        signatureTypeOverride: 0,
+        omitSignatureType: true,
       });
       // Polymarket's proxy endpoint expects the l2Headers as a JSON query param
       const marketsUrlWithAuth =
@@ -408,9 +419,10 @@ async function fetchTotalEarnings(
       const date = new Date().toISOString().slice(0, 10);
       const requestPath = `/rewards/user/total`;
 
-      // Build headers with EOA signing and forced type 0 (same rule as markets endpoint)
+      // Same auth rule as markets endpoint: omit POLY_SIGNATURE_TYPE entirely;
+      // v2 reads wallet type from walletMode=safe and 503s when it's present.
       const l2Headers = buildL2Headers(creds, "GET", requestPath, undefined, {
-        signatureTypeOverride: 0,
+        omitSignatureType: true,
       });
 
       // proxy= param (not makerAddress=) is what the totalEarnings endpoint uses.
