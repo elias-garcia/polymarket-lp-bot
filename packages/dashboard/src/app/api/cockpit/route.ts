@@ -292,34 +292,20 @@ async function fetchWalletEarnings(
 
   const doFetch = async (): Promise<EarningsResult> => {
     try {
-      const date = new Date().toISOString().slice(0, 10);
-
       // ── per-market breakdown ────────────────────────────────────────
       // Endpoint: polymarket.com/api/rewards/markets → CLOB /rewards/user/markets
-      // After CLOB v2 migration the proxy expects `walletMode=safe` instead of
-      // the old `authenticationType=eoa`, plus the UI's full filter param set
-      // (orderBy/position/query/tagSlug/onlyMergeable/...) — without these the
-      // proxy returns 503 with an empty body. We keep onlyOpenOrders=true as
-      // a deliberate divergence from the UI default (false): server-side
-      // filtering to active markets is much faster for cockpit refresh.
+      // CLOB v2 requires walletMode=safe (replaces the old authenticationType=eoa).
+      // Everything else the UI sends (orderBy/position/tagSlug/sponsored/etc.) is
+      // a default the proxy fills in — omitting them works. We keep
+      // onlyOpenOrders=true so the proxy returns just the markets we have active
+      // orders on; UI default is false but we don't need the rest for the cockpit.
       const marketsPath = `/rewards/user/markets`;
       const marketsUrl =
         `https://polymarket.com/api/rewards/markets` +
         `?requestPath=${encodeURIComponent(marketsPath)}` +
-        `&date=${date}` +
         `&makerAddress=${makerAddress}` +
         `&walletMode=safe` +
-        `&orderBy=market` +
-        `&position=DESC` +
-        `&query=` +
-        `&showFavorites=false` +
-        `&tagSlug=all` +
-        `&onlyMergeable=false` +
-        `&noCompetition=false` +
-        `&onlyOpenOrders=true` +
-        `&onlyPositions=false` +
-        `&nextCursor=MA%3D%3D` +
-        `&sponsored=true`;
+        `&onlyOpenOrders=true`;
 
       const marketsHeaders = buildL2Headers(creds, "GET", marketsPath, undefined, {
         signatureTypeOverride: 0,
