@@ -5,9 +5,9 @@ export const config: Config = {
 
   // ─── LP Strategy ─────────────────────────────────────────────────
   lp: {
-    // Depth shield scales with bid-consuming 12h notional: bidVol12h × multiplier.
-    // Interpretation: multiplier × (12h/24h) ≈ target days-per-fill, so 0.4 over a
-    // 12h window ⇒ ~1.25 fills/day of bid-side flow before our shield is consumed.
+    // Depth shield scales with bid-consuming 24h notional: bidVol24h × multiplier.
+    // Interpretation: multiplier × (24h/24h) ≈ target days-per-fill, so 0.4 over a
+    // 24h window ⇒ ~0.6 fills/day of bid-side flow before our shield is consumed.
     // Higher multiplier ⇒ thicker shield ⇒ fewer markets qualify, fewer fills.
     // Higher multiplier ⇒ thicker shield ⇒ fewer markets qualify, fewer fills.
     depthShieldMultiplier: 0.4,

@@ -50,7 +50,7 @@ const LIVE_BOOK: BookSide = {
 
 /**
  * Build a market config with the given allocatedCapital.
- * bidVol12h = 0 → shield threshold from depthShieldMinUsdc only (100 USDC).
+ * bidVol24h = 0 → shield threshold from depthShieldMinUsdc only (100 USDC).
  * depthShieldMultiplier = 0.01 → shield = max(0, 0.01) = negligible vs 100k.
  */
 function makeMarketConfig(allocatedCapital: number) {
@@ -73,8 +73,8 @@ function makeMarketConfig(allocatedCapital: number) {
     outcomeYes: null,
     outcomeNo: null,
     volume24h: 10_000,
-    bidVol12h: 0,      // shield = depthShieldMinUsdc (100) only
-    askVol12h: 0,      // ask shield = depthShieldMinUsdc (100) only
+    bidVol24h: 0,      // shield = depthShieldMinUsdc (100) only
+    askVol24h: 0,      // ask shield = depthShieldMinUsdc (100) only
     noQueueAheadUsdc: 0,
     shieldUsdcNo: 100,
     depthBidUsdc: 50_000,
@@ -161,7 +161,7 @@ function buildHarness(tolerancePct: number, allocatedCapital: number, restingSiz
   const config: Config = {
     tickIntervalMs: 1000,
     lp: {
-      depthShieldMultiplier: 0.001, // tiny multiplier so bidVol12h=0 doesn't block
+      depthShieldMultiplier: 0.001, // tiny multiplier so bidVol24h=0 doesn't block
       depthShieldMinUsdc: 100,
       // Disable NO-side for this test suite — these tests exercise
       // single-order tolerance matching and only mount a YES-side resting

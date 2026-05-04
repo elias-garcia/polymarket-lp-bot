@@ -219,16 +219,16 @@ export const marketConfigs = pgTable("market_configs", {
    * The base metric for the YES-side depth-shield and fill-risk scoring.
    * Refreshed every scanner cycle; 0 when unknown (pre-first-scan or legacy rows).
    */
-  bidVol12h: numeric("bid_vol_12h").notNull().default("0"),
+  bidVol24h: numeric("bid_vol_24h").notNull().default("0"),
   /**
    * 12-hour ASK-consuming notional in NO-side USDC, derived from public
-   * trades. Mirror of `bidVol12h` for the NO BUY leg under two-sided
+   * trades. Mirror of `bidVol24h` for the NO BUY leg under two-sided
    * quoting — it scales the NO-side depth-shield independently of the
    * YES side. Notional is summed in NO prices (1 − YES price), consistent
    * with how the order-manager evaluates the NO leg's shield. Refreshed
    * every scanner cycle; 0 when unknown.
    */
-  askVol12h: numeric("ask_vol_12h").notNull().default("0"),
+  askVol24h: numeric("ask_vol_24h").notNull().default("0"),
   /**
    * Estimated fraction of the reward pool our capital will capture,
    * based on S(v,s) scoring at the shielded tick. ∈ [0, 1].
@@ -491,14 +491,14 @@ export const scannerCandidates = pgTable(
      * Threatens a resting YES BUY (taker SELL on YES + complementary NO BUY).
      * NULL when unknown.
      */
-    bidVol12h: numeric("bid_vol_12h"),
+    bidVol24h: numeric("bid_vol_24h"),
     /**
      * 12-hour ASK-consuming notional in NO-side USDC. Threatens a resting
      * NO BUY (taker SELL on NO + complementary YES BUY). Surfaced
      * separately so heavily-skewed markets (where only one side has flow)
      * are visible at a glance in the dashboard. NULL when unknown.
      */
-    askVol12h: numeric("ask_vol_12h"),
+    askVol24h: numeric("ask_vol_24h"),
     /** USDC depth at best bid level. NULL when unknown. */
     depthBidUsdc: numeric("depth_bid_usdc"),
     /** USDC depth at best ask level. NULL when unknown. */
@@ -544,7 +544,7 @@ export const scannerCandidates = pgTable(
     compositeScore: numeric("composite_score"),
     /**
      * YES-leg depth shield threshold in YES USDC — the bot-computed value of
-     * `max(bidVol12h × depthShieldMultiplier, depthShieldMinUsdc)`.
+     * `max(bidVol24h × depthShieldMultiplier, depthShieldMinUsdc)`.
      * Stored here so the dashboard can display the correct value without
      * needing to know the bot's config (which is not available to the dashboard process).
      * NULL when unknown.
@@ -552,7 +552,7 @@ export const scannerCandidates = pgTable(
     shieldUsdc: numeric("shield_usdc"),
     /**
      * NO-leg depth shield threshold in NO USDC — mirror of `shieldUsdc`,
-     * sized off `askVol12h × depthShieldMultiplier`. Stored separately
+     * sized off `askVol24h × depthShieldMultiplier`. Stored separately
      * because the same physical level prices very differently in YES vs NO
      * USDC space, so a single shared shield diverges from the runtime
      * placement on every asymmetric market. NULL when unknown.

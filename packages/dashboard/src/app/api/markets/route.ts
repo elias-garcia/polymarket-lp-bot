@@ -19,7 +19,7 @@ export async function GET(): Promise<Response> {
 
   try {
     // Single query: grab the latest scanned_at, then return all rows for that batch.
-    // Trade-derived metrics (bid_vol_12h, depth_*, queue_ahead_usdc, fill_risk,
+    // Trade-derived metrics (bid_vol_24h, depth_*, queue_ahead_usdc, fill_risk,
     // market_share_factor, expected_*, *_cost_per_day, composite_score) are nullable
     // in the DB — skipped markets that never reached Phase 3 leave them null. We
     // preserve null here so the UI can render `—` rather than a misleading 0.
@@ -38,8 +38,8 @@ export async function GET(): Promise<Response> {
       event_slug: string | null;
       min_order_size: number | null;
       volume_24h: string;
-      bid_vol_12h: string | null;
-      ask_vol_12h: string | null;
+      bid_vol_24h: string | null;
+      ask_vol_24h: string | null;
       depth_bid_usdc: string | null;
       depth_ask_usdc: string | null;
       queue_ahead_usdc: string | null;
@@ -77,8 +77,8 @@ export async function GET(): Promise<Response> {
         mc.event_slug,
         sc.min_order_size,
         COALESCE(sc.volume_24h, 0) AS volume_24h,
-        sc.bid_vol_12h,
-        sc.ask_vol_12h,
+        sc.bid_vol_24h,
+        sc.ask_vol_24h,
         sc.depth_bid_usdc,
         sc.depth_ask_usdc,
         sc.queue_ahead_usdc,
@@ -133,8 +133,8 @@ export async function GET(): Promise<Response> {
       eventSlug: r.event_slug ?? null,
       minOrderSize: r.min_order_size ?? null,
       volume24h: Number(r.volume_24h),
-      bidVol12h: toNum(r.bid_vol_12h),
-      askVol12h: toNum(r.ask_vol_12h),
+      bidVol24h: toNum(r.bid_vol_24h),
+      askVol24h: toNum(r.ask_vol_24h),
       depthBidUsdc: toNum(r.depth_bid_usdc),
       depthAskUsdc: toNum(r.depth_ask_usdc),
       queueAheadUsdc: toNum(r.queue_ahead_usdc),

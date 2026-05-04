@@ -68,8 +68,8 @@ function rowToPersistedMarketConfig(row: MarketConfigRow): PersistedMarketConfig
     outcomeNo: row.outcomeNo ?? null,
     makerFeeRate: row.makerFeeRate ?? 0,
     volume24h: 0, // two-sided, diagnostic only — not persisted
-    bidVol12h: Number(row.bidVol12h ?? 0),
-    askVol12h: Number(row.askVol12h ?? 0),
+    bidVol24h: Number(row.bidVol24h ?? 0),
+    askVol24h: Number(row.askVol24h ?? 0),
     depthBidUsdc: 0, // live book state — refreshed on next tick
     depthAskUsdc: 0,
     queueAheadUsdc: 0,
@@ -81,8 +81,8 @@ function rowToPersistedMarketConfig(row: MarketConfigRow): PersistedMarketConfig
     dumpCostPerDay: 0,
     feeCostPerDay: 0,
     compositeScore: Number(row.compositeScore ?? row.rewardScore),
-    shieldUsdc: 0, // derived from bidVol12h — recomputed on next tick
-    shieldUsdcNo: 0, // derived from askVol12h — recomputed on next tick
+    shieldUsdc: 0, // derived from bidVol24h — recomputed on next tick
+    shieldUsdcNo: 0, // derived from askVol24h — recomputed on next tick
     allocatedCapital: 0, // runtime-only — NOT stored in DB.
     // Zero here is intentional: on boot the order manager reads 0,
     // computes buySize = floor(0 / price) = 0, and produces no desired
@@ -288,9 +288,9 @@ export type DbAdapter = {
       minOrderSize?: number | null;
       volume24h?: number;
       // Trade-derived metrics — null when the market was pre-filtered before
-      // fetchTrades12h ran, so we genuinely don't know the value (not 0).
-      bidVol12h?: number | null;
-      askVol12h?: number | null;
+      // fetchTrades24h ran, so we genuinely don't know the value (not 0).
+      bidVol24h?: number | null;
+      askVol24h?: number | null;
       depthBidUsdc?: number | null;
       depthAskUsdc?: number | null;
       queueAheadUsdc?: number | null;
@@ -422,8 +422,8 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         outcomeYes: config.outcomeYes ?? null,
         outcomeNo: config.outcomeNo ?? null,
         makerFeeRate: config.makerFeeRate,
-        bidVol12h: String(config.bidVol12h),
-        askVol12h: String(config.askVol12h),
+        bidVol24h: String(config.bidVol24h),
+        askVol24h: String(config.askVol24h),
         marketShareFactor: String(config.marketShareFactor),
         compositeScore: String(config.compositeScore),
         negRisk: config.negRisk,
@@ -784,9 +784,9 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         minOrderSize?: number | null;
         volume24h?: number;
         // Trade-derived metrics — null when the market was pre-filtered before
-        // fetchTrades12h ran, so we genuinely don't know the value (not 0).
-        bidVol12h?: number | null;
-        askVol12h?: number | null;
+        // fetchTrades24h ran, so we genuinely don't know the value (not 0).
+        bidVol24h?: number | null;
+        askVol24h?: number | null;
         depthBidUsdc?: number | null;
         depthAskUsdc?: number | null;
         queueAheadUsdc?: number | null;
@@ -826,8 +826,8 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           volume24h: String(c.volume24h ?? 0),
           // Preserve "unknown" as null so the dashboard can render "—" for
           // preFilter skips that never fetched trades.
-          bidVol12h: toNumeric(c.bidVol12h),
-          askVol12h: toNumeric(c.askVol12h),
+          bidVol24h: toNumeric(c.bidVol24h),
+          askVol24h: toNumeric(c.askVol24h),
           depthBidUsdc: toNumeric(c.depthBidUsdc),
           depthAskUsdc: toNumeric(c.depthAskUsdc),
           queueAheadUsdc: toNumeric(c.queueAheadUsdc),

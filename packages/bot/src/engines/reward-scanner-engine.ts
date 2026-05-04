@@ -133,9 +133,9 @@ export function createRewardScannerEngine({
       minOrderSize: number | null;
       volume24h: number;
       // Trade-derived metrics: null when the market was rejected by preFilter
-      // before fetchTrades12h, so we never computed them.
-      bidVol12h: number | null;
-      askVol12h: number | null;
+      // before fetchTrades24h, so we never computed them.
+      bidVol24h: number | null;
+      askVol24h: number | null;
       depthBidUsdc: number | null;
       depthAskUsdc: number | null;
       queueAheadUsdc: number | null;
@@ -185,8 +185,8 @@ export function createRewardScannerEngine({
         eventStartTime: cfg.eventStartTime ?? null,
         minOrderSize: cfg.minOrderSize,
         volume24h: cfg.volume24h,
-        bidVol12h: cfg.bidVol12h,
-        askVol12h: cfg.askVol12h,
+        bidVol24h: cfg.bidVol24h,
+        askVol24h: cfg.askVol24h,
         depthBidUsdc: cfg.depthBidUsdc,
         depthAskUsdc: cfg.depthAskUsdc,
         queueAheadUsdc: cfg.queueAheadUsdc,
@@ -227,8 +227,8 @@ export function createRewardScannerEngine({
           eventStartTime: cfg.eventStartTime ?? null,
           minOrderSize: cfg.minOrderSize,
           volume24h: cfg.volume24h,
-          bidVol12h: cfg.bidVol12h,
-          askVol12h: cfg.askVol12h,
+          bidVol24h: cfg.bidVol24h,
+          askVol24h: cfg.askVol24h,
           depthBidUsdc: cfg.depthBidUsdc,
           depthAskUsdc: cfg.depthAskUsdc,
           queueAheadUsdc: cfg.queueAheadUsdc,
@@ -284,7 +284,7 @@ export function createRewardScannerEngine({
           outcomeDetail = "bid book too thin to dump safely after a fill";
         }
       } else if (sk.reason === "incomplete_volume_data") {
-        outcomeDetail = "12h trade history truncated — cannot size shield safely";
+        outcomeDetail = "24h trade history truncated — cannot size shield safely";
       }
       rows.push({
         marketId: sk.conditionId,
@@ -298,12 +298,12 @@ export function createRewardScannerEngine({
         eventStartTime: sk.eventStartTime ?? null,
         minOrderSize: sk.minOrderSize ?? null,
         volume24h: sk.volume24h ?? 0,
-        // sk.bidVol12h is populated when the skip ran through evaluate() (shield,
+        // sk.bidVol24h is populated when the skip ran through evaluate() (shield,
         // thin_dump_book, incomplete_volume_data — which carries a best-effort
         // estimate). preFilter skips never ran /trades, so every trade-derived
         // metric stays `null` to signal "not measured" (distinct from zero).
-        bidVol12h: sk.bidVol12h ?? null,
-        askVol12h: sk.askVol12h ?? null,
+        bidVol24h: sk.bidVol24h ?? null,
+        askVol24h: sk.askVol24h ?? null,
         depthBidUsdc: sk.depthBidUsdc ?? null,
         depthAskUsdc: sk.depthAskUsdc ?? null,
         queueAheadUsdc: sk.queueAheadUsdc ?? null,

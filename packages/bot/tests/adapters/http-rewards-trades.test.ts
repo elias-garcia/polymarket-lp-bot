@@ -1,10 +1,10 @@
 /**
- * Adapter-level tests for `fetchTrades12h` pagination.
+ * Adapter-level tests for `fetchTrades24h` pagination.
  *
  * data-api.polymarket.com/trades has no time filter, sorts newest-first, and
  * caps `offset` at 10_000. The adapter walks the endpoint in 1000-sized pages
  * and must stop as soon as any of:
- *   1. the oldest trade in a page falls outside the 12h window (→ complete), OR
+ *   1. the oldest trade in a page falls outside the 24h window (→ complete), OR
  *   2. a page returns fewer than `TRADES_PAGE_SIZE` records (→ complete,
  *      end-of-history), OR
  *   3. we'd advance `offset` past 10_000 (→ INCOMPLETE — caller must reject).
@@ -16,10 +16,10 @@
  */
 
 import { describe, it, expect, vi } from "vitest";
-import { fetchTrades12h } from "../../src/adapters/http-rewards";
+import { fetchTrades24h } from "../../src/adapters/http-rewards";
 
 const NOW_SEC = 1_700_000_000;
-const WINDOW_SEC = 43_200;
+const WINDOW_SEC = 86_400;
 const PAGE_SIZE = 1000;
 
 type ApiTrade = {
@@ -76,7 +76,7 @@ function buildFetchMock(pages: Array<Response | Error>) {
   return { impl, calls };
 }
 
-describe("fetchTrades12h — pagination state machine", () => {
+describe("fetchTrades24h — pagination state machine", () => {
   it("returns complete=true and stops when the batch is short (< PAGE_SIZE)", async () => {
     const trades = [
       makeTrade(NOW_SEC - 3600),   // 1h ago
@@ -85,7 +85,7 @@ describe("fetchTrades12h — pagination state machine", () => {
     ];
     const { impl, calls } = buildFetchMock([okJson(trades)]);
 
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
 
     expect(out).toBeDefined();
     expect(out!.trades).toHaveLength(3);
@@ -95,17 +95,17 @@ describe("fetchTrades12h — pagination state machine", () => {
     expect(calls[0]).toContain("limit=1000");
   });
 
-  it("stops early and reports complete=true when the oldest trade in a page falls outside the 12h window", async () => {
+  it("stops early and reports complete=true when the oldest trade in a page falls outside the 24h window", async () => {
     // First page: 1000 trades, oldest one JUST outside the window.
     const fullPage = Array.from({ length: PAGE_SIZE }, (_, i) =>
-      makeTrade(NOW_SEC - i * 45), // 45s apart → oldest ~12.5h back
+      makeTrade(NOW_SEC - i * 90), // 90s apart → oldest ~25h back
     );
     const { impl, calls } = buildFetchMock([okJson(fullPage)]);
 
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
 
     expect(out).toBeDefined();
-    // Only trades inside the 12h window are kept; the pre-cutoff tail is dropped.
+    // Only trades inside the 24h window are kept; the pre-cutoff tail is dropped.
     expect(out!.trades.every((t) => t.timestampSec >= NOW_SEC - WINDOW_SEC)).toBe(true);
     expect(out!.trades.length).toBeLessThan(PAGE_SIZE);
     expect(out!.complete).toBe(true);
@@ -122,7 +122,7 @@ describe("fetchTrades12h — pagination state machine", () => {
     const page3 = [makeTrade(NOW_SEC - 2 * PAGE_SIZE * 10 - 10)]; // short → stop
     const { impl, calls } = buildFetchMock([okJson(page1), okJson(page2), okJson(page3)]);
 
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
 
     expect(out).toBeDefined();
     expect(out!.trades).toHaveLength(PAGE_SIZE + PAGE_SIZE + 1);
@@ -143,7 +143,7 @@ describe("fetchTrades12h — pagination state machine", () => {
     const pages = Array.from({ length: 20 }, () => okJson(makeFreshPage()));
     const { impl, calls } = buildFetchMock(pages);
 
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
 
     expect(out).toBeDefined();
     expect(out!.complete).toBe(false);
@@ -155,19 +155,19 @@ describe("fetchTrades12h — pagination state machine", () => {
 
   it("returns undefined when the FIRST page fails with non-OK status", async () => {
     const { impl } = buildFetchMock([err(502)]);
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
     expect(out).toBeUndefined();
   });
 
   it("returns undefined when the FIRST page throws (network error)", async () => {
     const { impl } = buildFetchMock([new Error("ECONNRESET")]);
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
     expect(out).toBeUndefined();
   });
 
   it("returns undefined when the FIRST page response is not an array", async () => {
     const { impl } = buildFetchMock([okJson({ not: "an array" })]);
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
     expect(out).toBeUndefined();
   });
 
@@ -175,7 +175,7 @@ describe("fetchTrades12h — pagination state machine", () => {
     const page1 = Array.from({ length: PAGE_SIZE }, (_, i) => makeTrade(NOW_SEC - i * 10));
     const { impl, calls } = buildFetchMock([okJson(page1), err(500)]);
 
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
 
     expect(out).toBeDefined();
     expect(out!.trades).toHaveLength(PAGE_SIZE);
@@ -192,7 +192,7 @@ describe("fetchTrades12h — pagination state machine", () => {
       makeTrade(NOW_SEC - 120),
     ];
     const { impl } = buildFetchMock([okJson(mixed)]);
-    const out = await fetchTrades12h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
+    const out = await fetchTrades24h("0xmarket", { fetchImpl: impl, nowSec: NOW_SEC });
 
     expect(out).toBeDefined();
     expect(out!.trades).toHaveLength(2);
@@ -202,7 +202,7 @@ describe("fetchTrades12h — pagination state machine", () => {
 
   it("url-encodes the conditionId", async () => {
     const { impl, calls } = buildFetchMock([okJson([])]);
-    await fetchTrades12h("0xabc&weird?id=1", { fetchImpl: impl, nowSec: NOW_SEC });
+    await fetchTrades24h("0xabc&weird?id=1", { fetchImpl: impl, nowSec: NOW_SEC });
     expect(calls[0]).toContain("market=0xabc%26weird%3Fid%3D1");
   });
 });

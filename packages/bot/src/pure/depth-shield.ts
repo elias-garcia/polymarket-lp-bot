@@ -640,10 +640,10 @@ export function computeZoneAskDepthUsdc(
  * @param tickSize          Market tick size (e.g. 0.01).
  * @param rewardsMaxSpread  Rewards zone half-width in price units (e.g. 0.025).
  * @param shieldUsdcYes     Depth shield threshold for the YES BUY leg, in USDC.
- *   Sized off `bidVol12h × multiplier`. Drives the YES leg's `shieldedBidPrice`
+ *   Sized off `bidVol24h × multiplier`. Drives the YES leg's `shieldedBidPrice`
  *   placement walk, exactly matching what the order-manager will quote.
  * @param shieldUsdcNo      Depth shield threshold for the NO BUY leg, in
- *   NO-side USDC. Sized off `askVol12h × multiplier`. Drives the NO leg's
+ *   NO-side USDC. Sized off `askVol24h × multiplier`. Drives the NO leg's
  *   walk on the mirrored book. Must be passed independently because the same
  *   physical level produces very different USDC values in YES vs NO price
  *   space (3,100 tokens × $0.87 = $2,697 YES vs × $0.13 = $403 NO) — sharing

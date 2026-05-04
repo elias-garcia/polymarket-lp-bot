@@ -180,15 +180,15 @@ export function createOrderManagerEngine({
     const marketCfg = state.marketConfigs[spread.marketId];
     const rewardsMaxSpread = marketCfg?.rewardsMaxSpread ?? 0.05;
 
-    const bidVol12h = marketCfg?.bidVol12h ?? 0;
-    const askVol12h = marketCfg?.askVol12h ?? 0;
+    const bidVol24h = marketCfg?.bidVol24h ?? 0;
+    const askVol24h = marketCfg?.askVol24h ?? 0;
     // Per-leg shields: the same physical depth has different USDC values in
     // YES vs NO price space (a 3,100-token level prices to $2,697 at YES=$0.87
     // and $403 at NO=$0.13). Sizing each leg's shield off its own side's
-    // 12h flow keeps the gate symmetric on asymmetric markets and matches
+    // 24h flow keeps the gate symmetric on asymmetric markets and matches
     // the scanner's per-leg shield computation in http-rewards.
-    const shieldYes = computeShieldThreshold(bidVol12h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
-    const shieldNo = computeShieldThreshold(askVol12h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
+    const shieldYes = computeShieldThreshold(bidVol24h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
+    const shieldNo = computeShieldThreshold(askVol24h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
 
     // ── Two-sided quoting ─────────────────────────────────────────────
     //
@@ -305,7 +305,7 @@ export function createOrderManagerEngine({
       const slackTicks = Math.max(0, Math.floor((2 * maxSpreadTicks - spreadTicks) / 2));
       const reason = slackTicks === 0 ? "zone_too_narrow" : "shield_unsatisfied";
       const sideShield = side === "yes" ? shieldYes : shieldNo;
-      const sideVol = side === "yes" ? bidVol12h : askVol12h;
+      const sideVol = side === "yes" ? bidVol24h : askVol24h;
       log.warn(
         {
           marketId: spread.marketId,
@@ -315,7 +315,7 @@ export function createOrderManagerEngine({
           bestAsk: bAsk,
           slackTicks,
           depthShield: Math.round(sideShield),
-          vol12h: Math.round(sideVol),
+          vol24h: Math.round(sideVol),
           rewardsMaxSpread,
         },
         `${side.toUpperCase()} BUY placement suppressed — no valid shield-safe price in reward zone`,

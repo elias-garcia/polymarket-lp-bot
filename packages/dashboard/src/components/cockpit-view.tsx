@@ -65,7 +65,7 @@ type MarketConfig = {
   yesTokenId: string;
   noTokenId: string;
   volume24h: number;
-  bidVol12h: number;
+  bidVol24h: number;
   /**
    * Reward pool share (0–1). Preferred source: real-time computation from
    * actual open orders + live book (both YES bids and NO bids).
@@ -120,8 +120,8 @@ type MarketRow = {
   recentTrades: MarketTrade[];
   /**
    * Per-leg shields + queue-ahead. The shield value sized off
-   * `bidVol12h × multiplier` (or floor) lives in YES USDC for the YES
-   * BUY leg; the NO leg's shield is sized off `askVol12h` and lives
+   * `bidVol24h × multiplier` (or floor) lives in YES USDC for the YES
+   * BUY leg; the NO leg's shield is sized off `askVol24h` and lives
    * in NO USDC. We surface both so the cockpit can show the protection
    * each leg actually has, instead of collapsing them into one number.
    */
@@ -131,7 +131,7 @@ type MarketRow = {
   noQueueAheadUsdc: number;
   /**
    * Whether the floor (`depthShieldMinUsdc`) is binding for each leg's
-   * shield, vs. the vol-scaled term (`vol12h × multiplier`). true when
+   * shield, vs. the vol-scaled term (`vol24h × multiplier`). true when
    * vol-scaled would be smaller than the floor — i.e. the market is
    * thin enough that minimum protection takes over. null when bot
    * config wasn't loaded.
@@ -847,12 +847,12 @@ function ActivityPanel({
   trades,
   shieldUsdc,
   queueAheadUsdc,
-  bidVol12h,
+  bidVol24h,
 }: {
   trades: MarketTrade[];
   shieldUsdc: number;
   queueAheadUsdc: number;
-  bidVol12h: number;
+  bidVol24h: number;
 }): React.JSX.Element {
   const notionals = trades.map((t) => t.size * t.price);
   // Scale bars against queue-ahead: what % of our actual FIFO protection does this trade eat?
@@ -871,7 +871,7 @@ function ActivityPanel({
     return n < 1 ? `${(n * 100).toFixed(0)}¢` : fmtUsdc(n);
   }
 
-  const fillRate = queueAheadUsdc > 0 ? bidVol12h / 12 / queueAheadUsdc : null;
+  const fillRate = queueAheadUsdc > 0 ? bidVol24h / 12 / queueAheadUsdc : null;
   const fillRateStr = fillRate === null ? null
     : fillRate < 0.1 ? "<0.1"
     : fillRate < 10 ? fillRate.toFixed(1)
@@ -896,13 +896,13 @@ function ActivityPanel({
         </div>
       </div>
 
-      {/* ── Stats row: traded · bid/12h · fill rate ───────────────── */}
+      {/* ── Stats row: traded · bid/24h · fill rate ───────────────── */}
       <div className="flex items-center gap-1.5 text-xs font-mono text-muted-foreground">
         <span className="text-foreground font-semibold">{fmtNotional(totalNotional)}</span>
         <span>traded</span>
         <span className="text-border">·</span>
-        <span className="text-foreground font-medium">${fmtTokenSize(bidVol12h)}</span>
-        <span>bid/12h</span>
+        <span className="text-foreground font-medium">${fmtTokenSize(bidVol24h)}</span>
+        <span>bid/24h</span>
         {fillRateStr !== null && (
           <>
             <span className="text-border">·</span>
@@ -913,7 +913,7 @@ function ActivityPanel({
                   : fillRate! >= 0.5 ? "text-amber-500"
                   : "text-emerald-600 dark:text-emerald-400",
               )}
-              title="Estimated queue-eats per hour: (bid vol / 12h) ÷ queue ahead"
+              title="Estimated queue-eats per hour: (bid vol / 24h) ÷ queue ahead"
             >
               {fillRateStr}×/hr
             </span>
@@ -1548,7 +1548,7 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
                 title={
                   "Depth shield — minimum queue ahead required before placing each leg. " +
                   "yes = YES BUY in YES USDC; no = NO BUY in NO USDC. " +
-                  "shield = max(vol_12h × multiplier, depthShieldMinUsdc); " +
+                  "shield = max(vol_24h × multiplier, depthShieldMinUsdc); " +
                   "the dot after each value (˙) marks which leg is currently " +
                   "on the floor (vol-scaled term too small) vs vol-scaled."
                 }
@@ -1738,7 +1738,7 @@ function MarketCard({ row }: { row: MarketRow }): React.JSX.Element {
                 trades={recentTrades}
                 shieldUsdc={shieldUsdc}
                 queueAheadUsdc={queueAheadUsdc}
-                bidVol12h={config.bidVol12h}
+                bidVol24h={config.bidVol24h}
               />
             </div>
           </div>

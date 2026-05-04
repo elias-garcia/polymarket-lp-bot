@@ -58,7 +58,7 @@ export type ActiveBuyOrder = {
  * @param tickSize      Market tick (e.g. 0.01).
  * @param rewardsMaxSpread  Rewards zone half-width in price units (0–1).
  * @param shieldUsdc    This SIDE'S shield threshold in this side's USDC space.
- *                      Sized off the side-specific 12h flow × multiplier.
+ *                      Sized off the side-specific 24h flow × multiplier.
  * @param activeBuy     Our resting BUY on this side, if any. When provided,
  *                      our size is stripped from the book before walking.
  */

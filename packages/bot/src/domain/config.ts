@@ -287,22 +287,22 @@ type LpMarketConfigBase = {
   /** 24-hour trading volume in USDC (from rewards API). Two-sided, diagnostic only. */
   volume24h: number;
   /**
-   * 12-hour bid-consuming notional in YES-side USDC, derived from public trades:
+   * 24-hour bid-consuming notional in YES-side USDC, derived from public trades:
    *   Σ (yesPrice × size) over YES taker-SELL + NO taker-BUY (merged-book).
    * The base for the YES-side depth-shield and the flow metric that
    * threatens our resting YES BUY.  Falls back to `volume24h / 2` when
    * the /trades fetch is unavailable.
    */
-  bidVol12h: number;
+  bidVol24h: number;
   /**
-   * 12-hour ASK-consuming notional in NO-side USDC. Mirror of `bidVol12h`
+   * 24-hour ASK-consuming notional in NO-side USDC. Mirror of `bidVol24h`
    * for the NO BUY leg under two-sided quoting:
    *   Σ (noPrice × size) over NO taker-SELL + YES taker-BUY (merged-book).
    * Threatens our resting NO BUY. Notional is summed in NO prices so the
    * value is comparable to the NO-side shield (also denominated in NO USDC).
    * Falls back to `volume24h / 2` when /trades is unavailable.
    */
-  askVol12h: number;
+  askVol24h: number;
   /**
    * USDC depth at the best bid level (sum of tokens × price for all orders at best bid).
    * Measures how much capital shields our BUY order from being filled.
@@ -330,7 +330,7 @@ type LpMarketConfigBase = {
    * Mirror of `queueAheadUsdc` for the NO BUY leg under two-sided quoting.
    * Computed on the mirrored book (NO bids = YES asks at 1−p) using the
    * NO-side shield (`shieldUsdcNo`), denominated in NO-side USDC so it's
-   * directly comparable to the NO-side flow (`askVol12h`).
+   * directly comparable to the NO-side flow (`askVol24h`).
    *
    * Falls back to 0 when the live book is unavailable.
    */
@@ -404,13 +404,13 @@ type LpMarketConfigBase = {
   compositeScore: number;
   /**
    * YES-leg depth shield threshold in YES USDC —
-   *   max(bidVol12h × depthShieldMultiplier, depthShieldMinUsdc).
+   *   max(bidVol24h × depthShieldMultiplier, depthShieldMinUsdc).
    * Drives the YES BUY's `shieldedBidPrice` placement walk.
    */
   shieldUsdc: number;
   /**
    * NO-leg depth shield threshold in NO USDC —
-   *   max(askVol12h × depthShieldMultiplier, depthShieldMinUsdc).
+   *   max(askVol24h × depthShieldMultiplier, depthShieldMinUsdc).
    * Mirror of `shieldUsdc` for the NO BUY leg. Must be a separate value
    * because the same physical level prices very differently in YES vs NO
    * USDC space (e.g. 3,100 tokens × $0.87 = $2,697 vs × $0.13 = $403),

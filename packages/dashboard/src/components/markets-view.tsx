@@ -31,8 +31,8 @@ type Candidate = {
   eventSlug: string | null;
   minOrderSize: number | null;
   volume24h: number;
-  bidVol12h: number | null;
-  askVol12h: number | null;
+  bidVol24h: number | null;
+  askVol24h: number | null;
   depthBidUsdc: number | null;
   depthAskUsdc: number | null;
   queueAheadUsdc: number | null;
@@ -150,7 +150,7 @@ function _fmtEstEarnings(ratePerDay: number, marketShareFactor: number): string 
 }
 
 /**
- * Inline leg tag rendered before each value in a paired cell (Vol 12h,
+ * Inline leg tag rendered before each value in a paired cell (Vol 24h,
  * Depth, Queue). Three columns all show "$X / $Y" for two legs of the
  * same market, but the operator's mental model is YES BUY vs NO BUY —
  * not bid vs ask. Prefix the value with a muted "Y" or "N" so the
@@ -169,7 +169,7 @@ const fetcher = (url: string) => fetch(url).then((r) => r.json()) as Promise<Sca
 // rewardScore + fillRisk dropped from the table (folded into compositeScore
 // via the reward / (1 + fills/day) formula) — sort options removed in
 // lockstep so the type matches the visible columns.
-type SortKey = "rank" | "ratePerDay" | "competitiveness" | "compositeScore" | "marketShareFactor" | "bidVol12h" | "depthBidUsdc" | "queueAheadUsdc";
+type SortKey = "rank" | "ratePerDay" | "competitiveness" | "compositeScore" | "marketShareFactor" | "bidVol24h" | "depthBidUsdc" | "queueAheadUsdc";
 type SortDir = "asc" | "desc";
 
 function sortCandidates(candidates: Candidate[], key: SortKey, dir: SortDir): Candidate[] {
@@ -198,7 +198,7 @@ function Th({ col, label, align = "right", sortKey, sortDir, onSort, title }: {
   col: SortKey; label: string; align?: "left" | "right";
   sortKey: SortKey; sortDir: SortDir; onSort: (k: SortKey) => void;
   /** Native HTML tooltip surfaced on hover. Used to explain split columns
-   *  (e.g. "Vol 12h" shows "bid / ask") without taking up header real estate. */
+   *  (e.g. "Vol 24h" shows "bid / ask") without taking up header real estate. */
   title?: string;
 }) {
   const isActive = col === sortKey;
@@ -327,8 +327,8 @@ export function MarketsView() {
                   <Th col="compositeScore"   label="Score $/d"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
                       title="Final ranking score in $/day. Computed as expectedDailyReward / (1 + expectedFillsPerDay) — combines gross reward with fill-risk discount in a single actionable number." />
                   <Th col="marketShareFactor" label="Share · Reward $/d" sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <Th col="bidVol12h"        label="Vol 12h"     sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
-                      title="12h consuming notional per leg, YES · NO. YES = threats to our BUY YES (YES SELL + NO BUY); NO = threats to our BUY NO (NO SELL + YES BUY). Sorts by YES." />
+                  <Th col="bidVol24h"        label="Vol 24h"     sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
+                      title="24h consuming notional per leg, YES · NO. YES = threats to our BUY YES (YES SELL + NO BUY); NO = threats to our BUY NO (NO SELL + YES BUY). Sorts by YES." />
                   <Th col="depthBidUsdc"     label="Depth"       sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
                       title="In-zone depth per leg, YES · NO. Each leg measured in its own USDC space (YES bids in YES USDC, NO bids in NO USDC). Sorts by YES." />
                   <Th col="queueAheadUsdc"   label="Queue"       sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
@@ -462,31 +462,31 @@ export function MarketsView() {
                         </span>
                       </td>
 
-                      {/* 12h consuming notional, split YES (BUY YES threat) ·
+                      {/* 24h consuming notional, split YES (BUY YES threat) ·
                           NO (BUY NO threat). Each leg sizes its own shield;
                           we display them side-by-side so operators can spot
                           asymmetric markets at a glance. */}
                       <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
                         <LegTag leg="Y" />
                         <span className={cn(
-                          c.bidVol12h === null ? "text-muted-foreground/40" :
-                          c.bidVol12h === 0 ? "text-muted-foreground/40" :
-                          c.bidVol12h < 500 ? "text-emerald-600 dark:text-emerald-400" :
-                          c.bidVol12h < 5_000 ? "text-muted-foreground" :
+                          c.bidVol24h === null ? "text-muted-foreground/40" :
+                          c.bidVol24h === 0 ? "text-muted-foreground/40" :
+                          c.bidVol24h < 500 ? "text-emerald-600 dark:text-emerald-400" :
+                          c.bidVol24h < 5_000 ? "text-muted-foreground" :
                           "text-amber-500",
                         )}>
-                          {fmtVolume(c.bidVol12h)}
+                          {fmtVolume(c.bidVol24h)}
                         </span>
                         <span className="text-muted-foreground/40 mx-1.5">·</span>
                         <LegTag leg="N" />
                         <span className={cn(
-                          c.askVol12h === null ? "text-muted-foreground/40" :
-                          c.askVol12h === 0 ? "text-muted-foreground/40" :
-                          c.askVol12h < 500 ? "text-emerald-600 dark:text-emerald-400" :
-                          c.askVol12h < 5_000 ? "text-muted-foreground" :
+                          c.askVol24h === null ? "text-muted-foreground/40" :
+                          c.askVol24h === 0 ? "text-muted-foreground/40" :
+                          c.askVol24h < 500 ? "text-emerald-600 dark:text-emerald-400" :
+                          c.askVol24h < 5_000 ? "text-muted-foreground" :
                           "text-amber-500",
                         )}>
-                          {fmtVolume(c.askVol12h)}
+                          {fmtVolume(c.askVol24h)}
                         </span>
                       </td>
 

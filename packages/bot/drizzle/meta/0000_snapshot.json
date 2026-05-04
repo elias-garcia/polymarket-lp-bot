@@ -640,15 +640,15 @@
           "notNull": true,
           "default": 0
         },
-        "bid_vol_12h": {
-          "name": "bid_vol_12h",
+        "bid_vol_24h": {
+          "name": "bid_vol_24h",
           "type": "numeric",
           "primaryKey": false,
           "notNull": true,
           "default": "'0'"
         },
-        "ask_vol_12h": {
-          "name": "ask_vol_12h",
+        "ask_vol_24h": {
+          "name": "ask_vol_24h",
           "type": "numeric",
           "primaryKey": false,
           "notNull": true,
@@ -1513,14 +1513,14 @@
           "notNull": true,
           "default": "'0'"
         },
-        "bid_vol_12h": {
-          "name": "bid_vol_12h",
+        "bid_vol_24h": {
+          "name": "bid_vol_24h",
           "type": "numeric",
           "primaryKey": false,
           "notNull": false
         },
-        "ask_vol_12h": {
-          "name": "ask_vol_12h",
+        "ask_vol_24h": {
+          "name": "ask_vol_24h",
           "type": "numeric",
           "primaryKey": false,
           "notNull": false

@@ -136,7 +136,7 @@ export function computeFeeCostPerDay(
  * Two ingredients only — both observable, no assumed dollar costs:
  *   • expectedDailyReward: rewards we'd earn while quoted (Polymarket pool × share)
  *   • expectedFillsPerDay: probability we'll be filled, derived from
- *     vol-12h/queue-ahead per leg
+ *     vol-24h/queue-ahead per leg
  *
  * Reasoning for the form:
  *   • Higher reward → higher score (linear in numerator).

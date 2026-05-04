@@ -5,11 +5,11 @@
  *   3,100 tokens × $0.87 = $2,697   (YES)
  *   3,100 tokens × $0.13 =   $403   (NO)
  *
- * Sizing both legs' shields off `bidVol12h` would over-protect one side and
+ * Sizing both legs' shields off `bidVol24h` would over-protect one side and
  * under-protect the other on every asymmetric market. The fix wires each
- * leg to its own side's 12h flow:
- *   shieldYes = max(bidVol12h × multiplier, depthShieldMinUsdc)
- *   shieldNo  = max(askVol12h × multiplier, depthShieldMinUsdc)
+ * leg to its own side's 24h flow:
+ *   shieldYes = max(bidVol24h × multiplier, depthShieldMinUsdc)
+ *   shieldNo  = max(askVol24h × multiplier, depthShieldMinUsdc)
  *
  * This file pins the wiring with crafted books where the YES and NO legs
  * have wildly different shield thresholds and verifies that the placement
@@ -34,7 +34,7 @@ const NO_TOKEN = "token_no_dual";
 /**
  * Asymmetric book: high-priced YES, mid-thin and best-thin so the dual
  * shield can be observed walking back. depthShieldMultiplier = 0.4 so the
- * shield is 40% of the side-specific 12h vol.
+ * shield is 40% of the side-specific 24h vol.
  */
 const ASYMMETRIC_BOOK: BookSide = {
   // YES bids deep behind best (provides ~$11k cumulative behind 0.85)
@@ -55,8 +55,8 @@ const ASYMMETRIC_BOOK: BookSide = {
 };
 
 function makeMarketConfig(opts: {
-  bidVol12h: number;
-  askVol12h: number;
+  bidVol24h: number;
+  askVol24h: number;
   allocatedCapital: number;
 }) {
   return {
@@ -78,8 +78,8 @@ function makeMarketConfig(opts: {
     outcomeYes: null,
     outcomeNo: null,
     volume24h: 10_000,
-    bidVol12h: opts.bidVol12h,
-    askVol12h: opts.askVol12h,
+    bidVol24h: opts.bidVol24h,
+    askVol24h: opts.askVol24h,
     depthBidUsdc: 50_000,
     depthAskUsdc: 50_000,
     queueAheadUsdc: 0,
@@ -126,8 +126,8 @@ type Harness = {
 };
 
 function buildHarness(opts: {
-  bidVol12h: number;
-  askVol12h: number;
+  bidVol24h: number;
+  askVol24h: number;
   allocatedCapital: number;
   depthShieldMultiplier?: number;
   depthShieldMinUsdc?: number;
@@ -213,15 +213,15 @@ function spreadEvent(): LpSpreadCalculatedEvent {
 
 // ─── Tests ───────────────────────────────────────────────────────────
 
-describe("order-manager-engine: per-leg shields (askVol12h drives NO shield)", () => {
-  it("uses bidVol12h for the YES leg shield (does not consult askVol12h)", async () => {
-    // bidVol12h = 1000 → shieldYes = 1000 × 0.4 = $400
-    // askVol12h = 1_000_000 → shieldNo would be huge, but the YES leg
+describe("order-manager-engine: per-leg shields (askVol24h drives NO shield)", () => {
+  it("uses bidVol24h for the YES leg shield (does not consult askVol24h)", async () => {
+    // bidVol24h = 1000 → shieldYes = 1000 × 0.4 = $400
+    // askVol24h = 1_000_000 → shieldNo would be huge, but the YES leg
     // mustn't see it. With shieldYes = $400 and the YES bid at 0.85
     // having $4,250 of depth, the YES BUY rests AT best bid (no walkback).
     const { bus, engine, postOrders } = buildHarness({
-      bidVol12h: 1_000,
-      askVol12h: 1_000_000,
+      bidVol24h: 1_000,
+      askVol24h: 1_000_000,
       allocatedCapital: 1_000,
     });
 
@@ -240,13 +240,13 @@ describe("order-manager-engine: per-leg shields (askVol12h drives NO shield)", (
     await engine.stop();
   });
 
-  it("uses askVol12h for the NO leg shield (does not consult bidVol12h)", async () => {
-    // bidVol12h = 1_000_000 → would force NO walkback if shared shield.
-    // askVol12h = 250 → shieldNo = max(250 × 0.4, 100) = $100, satisfied
+  it("uses askVol24h for the NO leg shield (does not consult bidVol24h)", async () => {
+    // bidVol24h = 1_000_000 → would force NO walkback if shared shield.
+    // askVol24h = 250 → shieldNo = max(250 × 0.4, 100) = $100, satisfied
     // by the $130 sitting at NO best bid 0.13.
     const { bus, engine, postOrders } = buildHarness({
-      bidVol12h: 1_000_000,
-      askVol12h: 250,
+      bidVol24h: 1_000_000,
+      askVol24h: 250,
       allocatedCapital: 1_000,
     });
 
@@ -260,26 +260,26 @@ describe("order-manager-engine: per-leg shields (askVol12h drives NO shield)", (
     expect(noOrder).toBeDefined();
     // NO BUY rests at NO best bid (1 − 0.87 = 0.13) because the ask leg's
     // shield ($100) is satisfied by the $130 sitting at NO best bid.
-    // If the engine had used bidVol12h here, shieldNo would be $400_000
+    // If the engine had used bidVol24h here, shieldNo would be $400_000
     // and the NO leg would have been suppressed entirely.
     expect(noOrder!.price).toBeCloseTo(0.13, 5);
 
     await engine.stop();
   });
 
-  it("walks the NO leg back when askVol12h shield exceeds NO best-bid depth", async () => {
-    // askVol12h = 5_000 → shieldNo = 5_000 × 0.4 = $2_000.
+  it("walks the NO leg back when askVol24h shield exceeds NO best-bid depth", async () => {
+    // askVol24h = 5_000 → shieldNo = 5_000 × 0.4 = $2_000.
     // NO bid depth: best 0.13 has $130, next 0.12 has $600, next 0.11 has $550.
     // Cumulative ahead-of-us at 0.13 is $130 (insufficient).
     // Walking back to 0.12: cumulative protection is $130 (the level above us)
     // — still short of $2,000. To 0.11: $130 + $600 = $730. Still short.
     // The walker should suppress the NO leg with no shield-safe placement.
     //
-    // Use a low bidVol12h so the YES leg places normally — the test's
+    // Use a low bidVol24h so the YES leg places normally — the test's
     // contract is "NO leg behaves independently of bid flow".
     const { bus, engine, postOrders, signOrder } = buildHarness({
-      bidVol12h: 100,       // shieldYes ≈ $100 — easily satisfied
-      askVol12h: 5_000,     // shieldNo  = $2_000 — unsatisfied within zone
+      bidVol24h: 100,       // shieldYes ≈ $100 — easily satisfied
+      askVol24h: 5_000,     // shieldNo  = $2_000 — unsatisfied within zone
       allocatedCapital: 1_000,
     });
 
@@ -301,20 +301,20 @@ describe("order-manager-engine: per-leg shields (askVol12h drives NO shield)", (
     await engine.stop();
   });
 
-  it("walks the YES leg back when bidVol12h shield exceeds best-bid depth", async () => {
+  it("walks the YES leg back when bidVol24h shield exceeds best-bid depth", async () => {
     // Mirror of the prior test: high bid flow, low ask flow. YES leg must
     // walk back; NO leg places at best NO bid.
     //
-    // bidVol12h = 50_000 → shieldYes = 50_000 × 0.4 = $20_000.
+    // bidVol24h = 50_000 → shieldYes = 50_000 × 0.4 = $20_000.
     // YES bids: 0.85 → $4,250; 0.84 → $2,520; 0.83 → $4,150. Cumulative
     // queueAhead-at-0.85 (in-zone) = $0 (we'd place there); at 0.84 the
     // protection is just $4,250; at 0.83 it's $4,250+$2,520 = $6,770. None
     // reaches $20,000 within the zone → YES leg suppressed.
     //
-    // askVol12h = 100 → shieldNo ≈ $100, satisfied by NO best bid $130.
+    // askVol24h = 100 → shieldNo ≈ $100, satisfied by NO best bid $130.
     const { bus, engine, postOrders, signOrder } = buildHarness({
-      bidVol12h: 50_000,
-      askVol12h: 100,
+      bidVol24h: 50_000,
+      askVol24h: 100,
       allocatedCapital: 1_000,
     });
 
@@ -335,9 +335,9 @@ describe("order-manager-engine: per-leg shields (askVol12h drives NO shield)", (
   });
 
   it("symmetric vols produce symmetric placement (regression: parity case)", async () => {
-    // Sanity: when bidVol12h == askVol12h and the book is symmetric around
+    // Sanity: when bidVol24h == askVol24h and the book is symmetric around
     // its midpoint, both legs place at their own best-bid level. Catches
-    // accidental cross-wiring (e.g. shieldYes sourced from askVol12h).
+    // accidental cross-wiring (e.g. shieldYes sourced from askVol24h).
     const symmetricBook: BookSide = {
       bids: new Map([[0.50, 5_000], [0.49, 5_000]]),
       asks: new Map([[0.50, 5_000], [0.51, 5_000]]),
@@ -355,7 +355,7 @@ describe("order-manager-engine: per-leg shields (askVol12h drives NO shield)", (
           fillMetrics: initialFillMetrics(),
         },
       },
-      marketConfigs: { [MARKET_ID]: makeMarketConfig({ bidVol12h: 500, askVol12h: 500, allocatedCapital: 1_000 }) },
+      marketConfigs: { [MARKET_ID]: makeMarketConfig({ bidVol24h: 500, askVol24h: 500, allocatedCapital: 1_000 }) },
       openPositions: {},
     };
     const store = {
