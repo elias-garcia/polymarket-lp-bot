@@ -55,53 +55,130 @@ export async function reconcile(
   log.info({}, "Starting LP bot reconciliation...");
 
   // ── 1. Cancel any stale CLOB orders (crash recovery) ─────────────
-  // On a clean shutdown the bot cancels all orders before stopping, so this
-  // call returns immediately with an empty cancelled list. On a crash, any
-  // still-live orders are cancelled here before the scanner re-quotes.
+  // Verify-and-retry loop. The single cancelAll() call we used to run here
+  // has been observed in production to leave orders live on Polymarket
+  // (the Detroit Tigers AL Central incident — 4 orphans across two
+  // restarts). Root cause is unclear (transient gateway race, partial
+  // batch on Polymarket's side, /cancel-all silently dropping IDs) and
+  // probably unfixable on our end. Defending in depth instead:
+  //
+  //   1. Fetch open orders.
+  //   2. If any: try to cancel — first attempt uses cancelAll (single
+  //      batch call), subsequent attempts use cancelOrders with the
+  //      explicit list of survivors so we surface non-cancellable
+  //      individual IDs instead of letting them hide in a batch.
+  //   3. Re-fetch open orders. Repeat up to MAX_RETRY.
+  //   4. If anything is STILL live after the retry budget, log error
+  //      with the offending IDs so the operator can manually cancel.
+  //
+  // Each cancelled order is persisted to `order_cancelled_events` with
+  // reason="boot_reconcile" so the DB audit trail records what got
+  // cleaned up across the restart boundary (the previous version
+  // cancelled silently — that gap is what made the Detroit Tigers
+  // incident hard to diagnose).
   //
   // Note on unwind passives: cancelling every open order here also clears
   // any in-flight passive SELL from the previous session. That's intentional
   // — the unwind engine will re-post on the next tick once openPositions is
   // rehydrated below, starting from a known-clean book state.
-  const openOrders = await clob.getOpenOrders();
+  const MAX_RETRY = 3;
+  let totalCancelled = 0;
+  let lastSeen: ReadonlyArray<Awaited<ReturnType<typeof clob.getOpenOrders>>[number]> = [];
+  for (let attempt = 1; attempt <= MAX_RETRY; attempt++) {
+    const openOrders = await clob.getOpenOrders();
+    lastSeen = openOrders;
+    if (openOrders.length === 0) {
+      if (attempt === 1) {
+        log.info({}, "Reconciler: no stale open orders");
+      } else {
+        log.info(
+          { attempts: attempt - 1, totalCancelled },
+          "Reconciler: stale orders cancelled cleanly after retry",
+        );
+      }
+      break;
+    }
 
-  if (openOrders.length > 0) {
     log.warn(
-      { count: openOrders.length },
-      "Reconciler: found stale open orders from previous session — cancelling",
+      {
+        attempt,
+        count: openOrders.length,
+        orderIds: openOrders.map((o) => o.id),
+      },
+      attempt === 1
+        ? "Reconciler: found stale open orders from previous session — cancelling"
+        : "Reconciler: stale orders still live after previous attempt — retrying",
     );
+
     try {
-      const result = await clob.cancelAll();
-      // After the cancelAll-adapter fix surfaced real counts, the
-      // (found vs cancelled) delta is the primary self-heal signal:
-      //   • equal → all stale orders wiped, clean slate.
-      //   • unconfirmed > 0 → some orders we found via getOpenOrders
-      //     were not in the API's `canceled` list AND not in
-      //     `not_canceled` either (transient gateway race, or the
-      //     /cancel-all endpoint silently dropped them). They may
-      //     still be live on Polymarket. Surface at error level so
-      //     the operator can investigate (manual cancel, or wait for
-      //     the next cycle to retry).
+      // Attempt 1: cancelAll (single broad call, fastest if it works).
+      // Attempt 2+: cancelOrders by explicit ID list so the next
+      // verification round can identify which specific orders are
+      // refusing to cancel (vs. being silently dropped from a batch).
+      const result = attempt === 1
+        ? await clob.cancelAll()
+        : await clob.cancelOrders(openOrders.map((o) => o.id));
+
+      // Persist each confirmed cancellation with reason="boot_reconcile".
+      const now = new Date();
+      for (const orderId of result.cancelled) {
+        const order = openOrders.find((o) => o.id === orderId);
+        if (order !== undefined) {
+          await db.insertOrderCancelledEvent({
+            orderId,
+            marketId: order.market,
+            reason: "boot_reconcile",
+            timestamp: now,
+          });
+        }
+      }
+      totalCancelled += result.cancelled.length;
+
       const unconfirmed = openOrders.length - result.cancelled.length - result.failed.length;
-      const logLevel = unconfirmed > 0 || result.failed.length > 0 ? "error" : "info";
-      log[logLevel](
+      log.info(
         {
+          attempt,
           found: openOrders.length,
           cancelled: result.cancelled.length,
           failed: result.failed.length,
           unconfirmed,
         },
-        unconfirmed > 0
-          ? "Reconciler: cancel-all left orders unaccounted for — possible orphans still live on Polymarket"
-          : result.failed.length > 0
-            ? "Reconciler: cancel-all rejected some orders — see warn log for details"
-            : "Reconciler: stale orders cancelled cleanly",
+        `Reconciler: attempt ${attempt.toString()} cancelled ${result.cancelled.length.toString()} of ${openOrders.length.toString()} orders`,
       );
     } catch (err: unknown) {
-      log.error({ error: err }, "Reconciler: failed to cancel stale orders — manual cleanup may be required");
+      log.error(
+        { error: err, attempt },
+        "Reconciler: cancel call threw — will retry on next attempt",
+      );
     }
-  } else {
-    log.info({}, "Reconciler: no stale open orders");
+  }
+
+  // ── Final verification — anything still alive is a true orphan ───
+  // We've exhausted the retry budget (or short-circuited above on a
+  // clean attempt). One last fetch confirms whether we actually got
+  // everything; survivors here cannot be cleaned up automatically and
+  // require operator attention.
+  if (lastSeen.length > 0) {
+    // Re-fetch only if the last attempt actually ran a cancel call,
+    // otherwise lastSeen is already authoritative.
+    const finalCheck = await clob.getOpenOrders();
+    if (finalCheck.length > 0) {
+      log.error(
+        {
+          attempts: MAX_RETRY,
+          totalCancelled,
+          orphanCount: finalCheck.length,
+          orphans: finalCheck.map((o) => ({
+            orderId: o.id,
+            marketId: o.market,
+            side: o.side,
+            price: o.price,
+            size: o.originalSize,
+          })),
+        },
+        "Reconciler: orders STILL live after retry budget exhausted — manual Polymarket cancellation required",
+      );
+    }
   }
 
   // ── 2. Disable all non-FILL_TRIPPED market_configs rows ──────────

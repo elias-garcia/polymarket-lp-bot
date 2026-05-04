@@ -65,7 +65,8 @@ export type OrderCancelledEvent = Readonly<{
     | "fill_tripped"   // market tripped due to a fill — cancelling all orders
     | "shutdown"       // bot shutting down — all open orders cancelled on exit
     | "periodic"       // periodic cancel-and-repost to bound FIFO queue staleness
-    | "unwind_repost"; // unwind engine cancelled a passive SELL ASK to repost or escalate to FAK
+    | "unwind_repost"  // unwind engine cancelled a passive SELL ASK to repost or escalate to FAK
+    | "boot_reconcile";// boot reconciler cleaned up a stale order from a previous session
   timestamp: Date;
 }>;
 

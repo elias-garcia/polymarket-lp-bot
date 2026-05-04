@@ -62,26 +62,53 @@ function makeRecordingDb() {
   return { db, calls };
 }
 
-function makeClob(openOrders: Array<{ orderId: string }> = []) {
-  const getOpenOrders = vi.fn(async () => openOrders);
-  const cancelAll = vi.fn(async () => ({
-    cancelled: openOrders.map((o) => o.orderId),
-    failed: [] as string[],
-  }));
+function makeClob(initialOpenOrders: Array<{ id: string; market: string; side: "BUY" | "SELL"; price: number; originalSize: number }> = []) {
+  // Mutable book that drains on every successful cancel — mirrors how a real
+  // CLOB would respond. The reconciler's verify-and-retry loop hinges on
+  // getOpenOrders coming back empty after a clean cancel, so the test fixture
+  // has to model that or the loop spins forever.
+  let book = [...initialOpenOrders];
+  const getOpenOrders = vi.fn(async () => book);
+  const cancelAll = vi.fn(async () => {
+    const cancelled = book.map((o) => o.id);
+    book = [];
+    return { cancelled, failed: [] as string[] };
+  });
+  const cancelOrders = vi.fn(async (ids: ReadonlyArray<string>) => {
+    const idSet = new Set(ids);
+    const cancelled = book.filter((o) => idSet.has(o.id)).map((o) => o.id);
+    book = book.filter((o) => !idSet.has(o.id));
+    return { cancelled, failed: [] as string[] };
+  });
   return {
     getOpenOrders,
     cancelAll,
-    adapter: { getOpenOrders, cancelAll } as unknown as Parameters<typeof reconcile>[0]["clob"],
+    cancelOrders,
+    /** Make subsequent cancels fail (simulates Polymarket dropping IDs from the response). */
+    breakCancels: () => {
+      cancelAll.mockImplementation(async () => ({ cancelled: [], failed: [] as string[] }));
+      cancelOrders.mockImplementation(async () => ({ cancelled: [], failed: [] as string[] }));
+    },
+    adapter: { getOpenOrders, cancelAll, cancelOrders } as unknown as Parameters<typeof reconcile>[0]["clob"],
   };
 }
 
-// Every DbAdapter method that could persist a real fill / cancel / dump event.
+function makeOpenOrder(id: string): { id: string; market: string; side: "BUY"; price: number; originalSize: number } {
+  return { id, market: "0xmarket1", side: "BUY", price: 0.5, originalSize: 100 };
+}
+
+// Every DbAdapter method that could persist a real fill / position / dump event.
 // If anyone adds a method here (DELETE / TRUNCATE / "resetEvents" / etc.), it
 // MUST NOT appear in the reconciler's call list — fills have to survive a
 // restart.
+//
+// Intentionally NOT on this list: `insertOrderCancelledEvent`. The reconciler
+// IS allowed (and expected) to write order_cancelled_events with
+// reason="boot_reconcile" so the DB audit trail records what got cleaned up
+// across the restart boundary. That's an INSERT for an order we actually
+// cancelled, not a wipe of historical fill data.
 const EVENT_TABLE_METHODS_THAT_MUST_NOT_RUN = [
   "insertOrderExecution",
-  "insertOrderCancelledEvent",
   "insertOrderPlacedEvent",
   "insertLpDumpCompletedEvent",
   "insertPositionOpenedEvent",
@@ -129,9 +156,9 @@ describe("reconciler preserves fill_events across restart", () => {
     }
   });
 
-  it("stale open orders: cancelAll is called, event tables still untouched", async () => {
+  it("stale open orders, clean cancel: cancelAll runs once and wins", async () => {
     const { db, calls } = makeRecordingDb();
-    const clob = makeClob([{ orderId: "leftover_1" }, { orderId: "leftover_2" }]);
+    const clob = makeClob([makeOpenOrder("leftover_1"), makeOpenOrder("leftover_2")]);
     const log = makeLog();
 
     await reconcile({
@@ -141,18 +168,55 @@ describe("reconciler preserves fill_events across restart", () => {
       maxActiveMarkets: 0,
     });
 
-    expect(clob.getOpenOrders).toHaveBeenCalledTimes(1);
+    // Happy path: cancelAll on attempt 1 drains the book; getOpenOrders runs
+    // a second time at the top of attempt 2, sees [], breaks the loop.
+    // No final-verification re-fetch (lastSeen is empty, skip branch).
+    expect(clob.getOpenOrders).toHaveBeenCalledTimes(2);
     expect(clob.cancelAll).toHaveBeenCalledTimes(1);
+    expect(clob.cancelOrders).not.toHaveBeenCalled();
     expect(calls).toContain("disableAllMarkets");
+    // Every cancelled order writes a "boot_reconcile" row to the audit trail.
+    expect(calls.filter((c) => c === "insertOrderCancelledEvent").length).toBe(2);
 
     // The crucial invariant: cancelling stale exchange orders must NOT fan
-    // out into wiping historical fill_events / order_cancelled_events rows.
+    // out into wiping historical fill_events rows.
     for (const forbidden of EVENT_TABLE_METHODS_THAT_MUST_NOT_RUN) {
       expect(calls).not.toContain(forbidden);
     }
     for (const substr of DESTRUCTIVE_NAME_SUBSTRINGS) {
       expect(calls.every((c) => !c.toLowerCase().includes(substr))).toBe(true);
     }
+  });
+
+  it("stale open orders, persistent failure: retries cancelOrders, then logs error", async () => {
+    const { db, calls } = makeRecordingDb();
+    const clob = makeClob([makeOpenOrder("orphan_1"), makeOpenOrder("orphan_2")]);
+    // Simulate the Polymarket-drops-IDs failure mode that motivated this fix:
+    // every cancel call returns 0 cancelled, so the orders stay live across
+    // all 3 attempts.
+    clob.breakCancels();
+    const log = makeLog();
+
+    await reconcile({
+      clob: clob.adapter,
+      db,
+      log,
+      maxActiveMarkets: 0,
+    });
+
+    // Loop runs all 3 attempts (orders never drain), then a final verify
+    // confirms the survivors.
+    //   attempt 1 → getOpenOrders + cancelAll
+    //   attempt 2 → getOpenOrders + cancelOrders
+    //   attempt 3 → getOpenOrders + cancelOrders
+    //   final    → getOpenOrders
+    expect(clob.getOpenOrders).toHaveBeenCalledTimes(4);
+    expect(clob.cancelAll).toHaveBeenCalledTimes(1);
+    expect(clob.cancelOrders).toHaveBeenCalledTimes(2);
+    // No cancellations succeeded → no audit-trail rows written.
+    expect(calls).not.toContain("insertOrderCancelledEvent");
+    // Operator-facing error log is the audit trail of last resort here.
+    expect(log.error).toHaveBeenCalled();
   });
 
   it("the DbAdapter type itself has no delete/truncate/wipe method — compile-time guarantee check", () => {
