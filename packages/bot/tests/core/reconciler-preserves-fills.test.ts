@@ -166,11 +166,11 @@ describe("reconciler preserves fill_events across restart", () => {
       db,
       log,
       maxActiveMarkets: 0,
+      cancelRetryIntervalMs: 0, // skip sleep
     });
 
     // Happy path: cancelAll on attempt 1 drains the book; getOpenOrders runs
     // a second time at the top of attempt 2, sees [], breaks the loop.
-    // No final-verification re-fetch (lastSeen is empty, skip branch).
     expect(clob.getOpenOrders).toHaveBeenCalledTimes(2);
     expect(clob.cancelAll).toHaveBeenCalledTimes(1);
     expect(clob.cancelOrders).not.toHaveBeenCalled();
@@ -188,35 +188,39 @@ describe("reconciler preserves fill_events across restart", () => {
     }
   });
 
-  it("stale open orders, persistent failure: retries cancelOrders, then logs error", async () => {
+  it("stale orders, cancelAll silently fails: cancelOrders rescues on retry", async () => {
     const { db, calls } = makeRecordingDb();
     const clob = makeClob([makeOpenOrder("orphan_1"), makeOpenOrder("orphan_2")]);
-    // Simulate the Polymarket-drops-IDs failure mode that motivated this fix:
-    // every cancel call returns 0 cancelled, so the orders stay live across
-    // all 3 attempts.
-    clob.breakCancels();
     const log = makeLog();
+
+    // Simulate the Detroit Tigers pathology: cancelAll returns a successful
+    // response but Polymarket actually leaves the orders live (cancelled: [],
+    // failed: []). The next attempt's cancelOrders-by-ID is what catches
+    // and drains them. cancelOrders keeps the smart-mock's drain semantics
+    // intact — only cancelAll is broken here.
+    clob.cancelAll.mockImplementation(async () => ({
+      cancelled: [],
+      failed: [] as string[],
+    }));
 
     await reconcile({
       clob: clob.adapter,
       db,
       log,
       maxActiveMarkets: 0,
+      cancelRetryIntervalMs: 0, // skip sleep so the test runs instantly
     });
 
-    // Loop runs all 3 attempts (orders never drain), then a final verify
-    // confirms the survivors.
-    //   attempt 1 → getOpenOrders + cancelAll
-    //   attempt 2 → getOpenOrders + cancelOrders
-    //   attempt 3 → getOpenOrders + cancelOrders
-    //   final    → getOpenOrders
-    expect(clob.getOpenOrders).toHaveBeenCalledTimes(4);
+    // Attempt 1: getOpenOrders returns 2 → cancelAll returns 0 cancelled (silent fail).
+    // Attempt 2: getOpenOrders still returns 2 → cancelOrders drains the book.
+    // Attempt 3: getOpenOrders returns [] → loop exits cleanly.
+    expect(clob.getOpenOrders).toHaveBeenCalledTimes(3);
     expect(clob.cancelAll).toHaveBeenCalledTimes(1);
-    expect(clob.cancelOrders).toHaveBeenCalledTimes(2);
-    // No cancellations succeeded → no audit-trail rows written.
-    expect(calls).not.toContain("insertOrderCancelledEvent");
-    // Operator-facing error log is the audit trail of last resort here.
-    expect(log.error).toHaveBeenCalled();
+    expect(clob.cancelOrders).toHaveBeenCalledTimes(1);
+    // The recovery attempt's cancellations land in the audit trail (2 orders).
+    expect(calls.filter((c) => c === "insertOrderCancelledEvent").length).toBe(2);
+    // We recovered well before the "boot stuck" alert threshold (≥5 attempts).
+    expect(log.error).not.toHaveBeenCalled();
   });
 
   it("the DbAdapter type itself has no delete/truncate/wipe method — compile-time guarantee check", () => {
