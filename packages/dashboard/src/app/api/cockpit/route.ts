@@ -296,15 +296,28 @@ async function fetchWalletEarnings(
 
       // ── per-market breakdown ────────────────────────────────────────
       // Endpoint: polymarket.com/api/rewards/markets → CLOB /rewards/user/markets
-      // onlyOpenOrders=true — server-side filter to only active markets (much faster).
+      // After CLOB v2 migration the proxy expects `walletMode=safe` instead of
+      // the old `authenticationType=eoa`, plus the UI's full filter param set
+      // (orderBy/position/query/tagSlug/onlyMergeable/...) — without these the
+      // proxy returns 503 with an empty body. We keep onlyOpenOrders=true as
+      // a deliberate divergence from the UI default (false): server-side
+      // filtering to active markets is much faster for cockpit refresh.
       const marketsPath = `/rewards/user/markets`;
       const marketsUrl =
         `https://polymarket.com/api/rewards/markets` +
         `?requestPath=${encodeURIComponent(marketsPath)}` +
         `&date=${date}` +
         `&makerAddress=${makerAddress}` +
-        `&authenticationType=eoa` +
+        `&walletMode=safe` +
+        `&orderBy=market` +
+        `&position=DESC` +
+        `&query=` +
+        `&showFavorites=false` +
+        `&tagSlug=all` +
+        `&onlyMergeable=false` +
+        `&noCompetition=false` +
         `&onlyOpenOrders=true` +
+        `&onlyPositions=false` +
         `&nextCursor=MA%3D%3D` +
         `&sponsored=true`;
 
@@ -414,14 +427,16 @@ async function fetchTotalEarnings(
         signatureTypeOverride: 0,
       });
 
-      // proxy= param (not makerAddress=) is what the totalEarnings endpoint uses
+      // proxy= param (not makerAddress=) is what the totalEarnings endpoint uses.
+      // After CLOB v2 the proxy expects walletMode=safe in place of the old
+      // authenticationType=eoa flag, and no longer accepts sponsored=true on
+      // this endpoint (the UI doesn't send it either).
       const url =
         `https://polymarket.com/api/rewards/totalEarnings` +
         `?requestPath=${encodeURIComponent(requestPath)}` +
         `&date=${date}` +
         `&proxy=${makerAddress}` +
-        `&authenticationType=eoa` +
-        `&sponsored=true` +
+        `&walletMode=safe` +
         `&l2Headers=${encodeURIComponent(JSON.stringify(l2Headers))}`;
 
       const res = await fetch(url);
