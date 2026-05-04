@@ -511,7 +511,28 @@ function DepthLadder({
   );
 
   // ── Reward zone boundaries ─────────────────────────────────────
-  const mid = midpoint ?? ((liveBook.bids[0]?.price ?? 0.5) + (liveBook.asks[0]?.price ?? 0.5)) / 2;
+  //
+  // Prefer the live-book midpoint (computed from the WS feed every
+  // book change) over the `midpoint` prop. The prop ultimately resolves
+  // to `market_runtime_state.midpoint`, which the bot only persists
+  // when SNAPSHOT_TRIGGERS fires — and `midpoint:updated` is NOT in
+  // that trigger set. The DB value is therefore frozen at whatever
+  // mid was during the last fill / dump / phase change for this
+  // market, which on a slow-moving market can be hours stale and
+  // mis-render the reward-zone bounds (e.g. drawing the zone around
+  // a mid of 0.805 when the live book is sitting at 0.775).
+  //
+  // The live-book derived mid here is identical to what the bot uses
+  // internally for shield-walk and placement decisions, so the
+  // cockpit's zone visualisation now matches Polymarket's actual
+  // reward zone tick-for-tick. The DB-derived `midpoint` only kicks
+  // in as a last-ditch fallback (e.g. WS reconnecting and live book
+  // momentarily empty).
+  const liveMid =
+    liveBook.bids.length > 0 && liveBook.asks.length > 0
+      ? (liveBook.bids[0]!.price + liveBook.asks[0]!.price) / 2
+      : null;
+  const mid = liveMid ?? midpoint ?? 0.5;
   const v = rewardsMaxSpread;
   const zoneLo = mid - v;
   const zoneHi = mid + v;
