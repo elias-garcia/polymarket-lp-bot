@@ -459,69 +459,52 @@ describe("ceilToTick", () => {
 // ─── computeStuckFakFallbackPrice ──────────────────────────────────────
 //
 // Real-world anchor for these tests is the 2026-05-04 Detroit Tigers AL
-// Central position: bestBid 34¢, bestAsk 40¢, mid 34.5¢, v=0.045.
-// Operator's manual placement landed at 38¢ — one tick inside the
-// upper zone boundary 39¢ (where weight ((v-s)/v)² = 0). The helper
-// must reproduce that target.
+// Central position: actual book had bestBid 34¢, bestAsk 35¢, mid 34.5¢,
+// v=0.045. Upper zone edge is at mid + v = 39¢; one tick inside is 38¢
+// (where the reward weight ((v-s)/v)² is non-zero but smallest, at the
+// price farthest from mid). Operator's manual placement landed at 38¢ —
+// the helper must reproduce that target.
 describe("computeStuckFakFallbackPrice", () => {
   it("targets one tick inside the upper zone boundary (Detroit Tigers anchor)", () => {
-    // bestBid 0.34, bestAsk 0.40 → mid 0.37. v=0.045 → upper zone edge
-    // ceilToTick(0.37 + 0.045 = 0.415, 0.01) - 0.01 = 0.42 - 0.01 = 0.41.
-    // Cap by bestAsk-tick = 0.39. min(0.41, 0.39) = 0.39. mid+tick floor
-    // = 0.38. max(0.39, 0.38) = 0.39.
-    //
-    // (Live screenshot mid was 34.5¢ because the manual 38¢ ASK had
-    // already replaced 40¢ as best ask, shrinking the spread. Here we
-    // replay the pre-manual-placement book where mid = (34+40)/2 = 37,
-    // which gives 39¢ as the result — same answer the bot would compute
-    // before the operator's manual placement.)
+    // bestBid 0.34, bestAsk 0.35 → mid 0.345. v=0.045 → upper zone edge
+    // ceilToTick(0.345 + 0.045 = 0.39, 0.01) - 0.01 = 0.39 - 0.01 = 0.38.
+    // Floor at mid+tick (ceilToTick(0.355) = 0.36) doesn't bite.
+    // Result: 0.38 — sits BEHIND the existing 35-37¢ asks (intentional;
+    // we're farming rewards, not racing to the front of the queue).
     const result = computeStuckFakFallbackPrice(
-      bids([[0.34, 50]]),
-      asks([[0.40, 9_900]]),
+      bids([[0.34, 30]]),
+      asks([[0.35, 83], [0.36, 545], [0.37, 1_100], [0.40, 9_900]]),
       0.01,
       0.045,
     );
     expect(result.ok).toBe(true);
-    if (result.ok) expect(result.price).toBe(0.39);
+    if (result.ok) expect(result.price).toBe(0.38);
   });
 
-  it("post-placement equilibrium: mid 34.5¢ → target 38¢", () => {
-    // After the operator's 38¢ manual ASK becomes the new best ask,
-    // mid drops to 34.5¢ and the bot's recomputed target is one tick
-    // inside the new upper zone edge (34.5 + 4.5 = 39¢ → 38¢).
-    // bestAsk-tick = 38-1 = 37. zoneEdge = 38. min(37, 38) = 37.
-    // Hmm wait — once the manual placement IS the best ask, our
-    // target SHIFTS to undercut it (37¢). That's consistent with
-    // tick-improving on top-of-book. The 38¢ user placement is
-    // optimal until competition arrives; once we'd undercut, the
-    // dynamic resolves the steady state.
-    const result = computeStuckFakFallbackPrice(
-      bids([[0.34, 50]]),
-      asks([[0.38, 2_300], [0.40, 9_900]]),
-      0.01,
-      0.045,
-    );
-    expect(result.ok).toBe(true);
-    if (result.ok) expect(result.price).toBe(0.37);
-  });
-
-  it("caps target above by bestAsk - tick (never sit above best ask)", () => {
-    // Mid 0.50, v=0.045 → upper zone ~0.545 → zoneEdge tick 0.54.
-    // bestAsk = 0.51 → bestAsk-tick = 0.50.
-    // min(0.54, 0.50) = 0.50. minPrice = mid+tick = 0.51. max(0.50, 0.51) = 0.51.
-    // Result: 0.51 (= bestAsk, but the floor pushed us up to it).
+  it("happily sits above bestAsk — we WANT to be deep in queue, not at top", () => {
+    // The whole point of this helper is that it doesn't tick-improve
+    // on bestAsk. Posting deep in the zone behind a stack of asks is
+    // the correct move when the FAK is held by slippage: less likely
+    // to fill, max reward weight per unit fill probability. An earlier
+    // version of the helper capped at min(bestAsk-tick, zoneEdge),
+    // which dragged the target down to bestAsk-tick on tight books and
+    // gave away nearly all the reward weight. This test pins the
+    // behaviour down so the cap can't quietly come back.
     //
-    // Realistic scenario: a tight 1-tick spread book where the zone
-    // boundary is well above bestAsk. We'd love to post deep in zone
-    // but can't undercut bestAsk meaningfully without going below mid.
+    // Wide spread: bestBid 0.34, bestAsk 0.36, mid 0.35.
+    // zoneEdge = ceilToTick(0.395) - 0.01 = 0.40 - 0.01 = 0.39.
+    // bestAsk-tick = 0.35 — would have capped the result there.
     const result = computeStuckFakFallbackPrice(
-      bids([[0.49, 100]]),
-      asks([[0.51, 100]]),
+      bids([[0.34, 30]]),
+      asks([[0.36, 100]]),
       0.01,
       0.045,
     );
     expect(result.ok).toBe(true);
-    if (result.ok) expect(result.price).toBe(0.51);
+    if (result.ok) {
+      expect(result.price).toBe(0.39);
+      expect(result.price).toBeGreaterThan(0.36); // strictly above bestAsk
+    }
   });
 
   it("floors at mid + tick (never post a SELL at-or-below mid)", () => {

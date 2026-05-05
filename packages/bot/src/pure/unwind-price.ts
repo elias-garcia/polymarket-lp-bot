@@ -162,9 +162,17 @@ export type StuckFakFallbackResult =
  * probability — exactly the trade-off the operator wants when the
  * position is stuck and nothing better is available.
  *
+ * Intentionally NO `bestAsk − tick` competitive cap. An earlier draft
+ * of this helper capped the target at `min(bestAsk − tick, zoneEdge)`
+ * to "compete for top of queue", but that defeats the purpose of the
+ * fallback — when the FAK is held by slippage, we WANT to sit behind
+ * the existing ask stack, not at the front of it. The whole point is
+ * to maximise reward weight per unit of fill probability; tick-
+ * improving on bestAsk just makes the fill more likely without
+ * helping rewards. So the only price-direction cap is the binary
+ * < 1 ceiling.
+ *
  * Bounds:
- *   • Cap above by `bestAsk − tick` so we never post above the current
- *     best ask (would sit behind it indefinitely with no FIFO benefit).
  *   • Floor at `mid + tick` so a tight book where the upper zone edge
  *     sits below mid+tick can't push us into self-cross territory.
  *   • `price < 1` — binary-market probability cap.
@@ -201,12 +209,10 @@ export function computeStuckFakFallbackPrice(
   // boundary; subtracting one tick gives the last grid tick that's
   // still strictly inside the zone.
   const zoneEdgeRaw = ceilToTick(mid + rewardsMaxSpread, tickSize) - tickSize;
-  // Cap above by bestAsk-tick (no point posting above best ask).
-  const competitive = bestAsk - tickSize;
   // Floor at mid+tick (never post a SELL at-or-below mid).
   const minPrice = ceilToTick(mid + tickSize, tickSize);
 
-  const rawPrice = Math.max(Math.min(competitive, zoneEdgeRaw), minPrice);
+  const rawPrice = Math.max(zoneEdgeRaw, minPrice);
   const price = ceilToTick(rawPrice, tickSize);
 
   if (price <= 0 || price >= 1) {
