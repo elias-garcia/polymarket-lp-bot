@@ -113,6 +113,34 @@ function MsHint({ ms }: { ms: number | null | string }): React.JSX.Element | nul
   return <p className="mt-1 text-xs text-muted-foreground tabular-nums">≈ {hint}</p>;
 }
 
+// ─── Hours conversion hint ────────────────────────────────────────────────────
+//
+// For inputs expressed in hours that the operator may set to large values
+// (e.g. 336 = 14 days for season-winner markets), surfaces the days
+// equivalent in the same "≈ Nd Hh" style as MsHint. Sub-24h values are
+// shown as-is — no point cluttering the field with "≈ 6h" when the field
+// itself shows 6.
+
+function fmtHoursHint(hours: number | null | string): string | null {
+  const val = typeof hours === "string" ? parseFloat(hours) : hours;
+  if (val === null || val === undefined || isNaN(val as number) || (val as number) < 24) return null;
+  const totalHours = val as number;
+  const days = Math.floor(totalHours / 24);
+  const remainHours = totalHours - days * 24;
+  if (remainHours === 0) return `${days}d`;
+  // Round residual to one decimal so 0.5h fields still read naturally
+  // ("14d 0.5h" rather than "14d 0.5000000h"). Whole-hour values stay
+  // integer.
+  const remainStr = Number.isInteger(remainHours) ? remainHours.toString() : remainHours.toFixed(1);
+  return `${days}d ${remainStr}h`;
+}
+
+function HoursHint({ hours }: { hours: number | null | string }): React.JSX.Element | null {
+  const hint = fmtHoursHint(hours);
+  if (!hint) return null;
+  return <p className="mt-1 text-xs text-muted-foreground tabular-nums">≈ {hint}</p>;
+}
+
 // ─── Field component ──────────────────────────────────────────────────────────
 
 function Field({
@@ -522,6 +550,7 @@ export function SettingsView(): React.JSX.Element {
           >
             <input className={inputCls} type="number" step="0.5" min="0"
               value={form.skipMarketsStartingWithinHours ?? ""} onChange={str("skipMarketsStartingWithinHours")} placeholder="—" />
+            <HoursHint hours={form.skipMarketsStartingWithinHours} />
           </Field>
           <Field
             label="Absent scan tolerance (runs)"
@@ -589,6 +618,7 @@ export function SettingsView(): React.JSX.Element {
           >
             <input className={inputCls} type="number" step="any" min="0" max="48"
               value={form.preEventFakThresholdHours ?? ""} onChange={str("preEventFakThresholdHours")} placeholder="8" />
+            <HoursHint hours={form.preEventFakThresholdHours} />
           </Field>
         </Section>
 
