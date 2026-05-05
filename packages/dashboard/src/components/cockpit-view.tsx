@@ -1312,7 +1312,16 @@ function UnwindCard({
                 <span className="font-mono">{fmtCents(liveBestBid ?? 0)}</span>{" "}
                 &lt; floor{" "}
                 <span className="font-mono">{fmtCents(stopLossFloor)}</span>{" "}
-                ({(stopLossThreshold * 100).toFixed(1)}% threshold) — next tick FAKs.
+                ({(stopLossThreshold * 100).toFixed(1)}% threshold).{" "}
+                {passiveAsk !== null
+                  // Phase-2 fallback: when the FAK is held by the slippage cap
+                  // the bot reposts a passive at the deepest in-zone price to
+                  // farm rewards while waiting for the book to recover. The
+                  // passive being live during stop-loss is a reliable signal
+                  // we're in that state — Phase 1 doesn't post passives once
+                  // stop-loss has tripped.
+                  ? <>FAK held by safety floor — passive at zone edge to farm rewards.</>
+                  : <>FAK fires when book lifts above safety floor.</>}
               </div>
             )}
             <div className="mt-1.5 text-xs text-muted-foreground">

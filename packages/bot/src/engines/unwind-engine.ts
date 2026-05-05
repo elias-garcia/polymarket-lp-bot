@@ -1111,12 +1111,25 @@ export function createUnwindEngine({
                 : triggers.timeoutReason !== "none"
                   ? triggers.timeoutReason
                   : "phase_2";
+            // The fallback can only post a passive on the stop-loss path
+            // for sane sizes. Forced exits (timedOut, escalatedByEvent)
+            // and sub-min positions can't fall back — they hold quietly.
+            // Branch the closing line so the operator knows which mode
+            // we're in without having to grep cockpit state.
+            const willFallback =
+              triggers.panic &&
+              !triggers.timedOut &&
+              !triggers.escalatedByEvent &&
+              !triggers.subMinimumForceFak;
+            const tail = willFallback
+              ? `Posting passive at zone edge to farm rewards until book recovers.`
+              : `Position will hold until book recovers or you intervene.`;
             void notifier.notify(
               `⏸️ <b>FAK held</b> — book below safety floor (${reasonLabel})\n` +
                 `${title}\n` +
                 `${size.toFixed(2)} ${sideLabel} · entry $${avgFillPrice.toFixed(2)} · ` +
                 `bestBid $${bestBid.toFixed(2)} &lt; floor $${floor.toFixed(2)}\n` +
-                `Position will hold until book recovers or you intervene.`,
+                tail,
             );
           }
         }
