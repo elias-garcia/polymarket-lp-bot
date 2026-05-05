@@ -136,6 +136,86 @@ export function computePassivePrice(
   return { ok: true, price, mode };
 }
 
+/** Result of computing the stuck-FAK fallback ASK target. */
+export type StuckFakFallbackResult =
+  | { ok: true; price: number }
+  | { ok: false; reason: "empty_book" | "out_of_range" };
+
+/**
+ * Compute the SELL price for the Phase-2 stuck-FAK fallback.
+ *
+ * Context: when the unwind engine has tripped the stop-loss but the
+ * resulting FAK is held back by the slippage cap (the bid book is too
+ * thin to dump without exceeding `stopLossThreshold + maxDumpSlippage`),
+ * the engine falls back to posting a passive ASK so the position can at
+ * least farm LP rewards while waiting for the book to recover.
+ *
+ * The target is the deepest valid in-zone ASK price:
+ *
+ *   zoneEdge = ceilToTick(mid + v) − tick
+ *
+ * This sits exactly ONE TICK INSIDE the upper rewards-zone boundary.
+ * Posting at the boundary (`mid + v`) earns zero rewards because the
+ * weight `((v − s)/v)²` is zero at `s = v`; one tick closer to mid
+ * earns the smallest non-zero weight at the price farthest from mid
+ * (least likely to fill). That maximises rewards per unit of fill
+ * probability — exactly the trade-off the operator wants when the
+ * position is stuck and nothing better is available.
+ *
+ * Bounds:
+ *   • Cap above by `bestAsk − tick` so we never post above the current
+ *     best ask (would sit behind it indefinitely with no FIFO benefit).
+ *   • Floor at `mid + tick` so a tight book where the upper zone edge
+ *     sits below mid+tick can't push us into self-cross territory.
+ *   • `price < 1` — binary-market probability cap.
+ *
+ * Returns `ok: false` on:
+ *   • Empty bids OR asks (need both to compute mid).
+ *   • Computed price falling outside (0, 1).
+ *
+ * Differs from `computePassivePrice` (Phase 1) which targets
+ * `max(bestAsk − tick, bestBid + tick)` — Phase 1's goal is to actually
+ * sell, hence a price near the top of the queue. This helper's goal is
+ * to earn rewards while waiting, hence a price as far from mid as
+ * possible while still in zone.
+ */
+export function computeStuckFakFallbackPrice(
+  bids: ReadonlyArray<OrderbookLevel>,
+  asks: ReadonlyArray<OrderbookLevel>,
+  tickSize: number,
+  rewardsMaxSpread: number,
+): StuckFakFallbackResult {
+  if (bids.length === 0 || asks.length === 0) {
+    return { ok: false, reason: "empty_book" };
+  }
+  if (!(rewardsMaxSpread > 0)) {
+    return { ok: false, reason: "out_of_range" };
+  }
+
+  const bestBid = bids[0]!.price;
+  const bestAsk = asks[0]!.price;
+  const mid = (bestBid + bestAsk) / 2;
+
+  // Deepest valid in-zone ASK = one tick INSIDE the upper boundary.
+  // ceilToTick on (mid+v) gives the first grid tick at-or-above the
+  // boundary; subtracting one tick gives the last grid tick that's
+  // still strictly inside the zone.
+  const zoneEdgeRaw = ceilToTick(mid + rewardsMaxSpread, tickSize) - tickSize;
+  // Cap above by bestAsk-tick (no point posting above best ask).
+  const competitive = bestAsk - tickSize;
+  // Floor at mid+tick (never post a SELL at-or-below mid).
+  const minPrice = ceilToTick(mid + tickSize, tickSize);
+
+  const rawPrice = Math.max(Math.min(competitive, zoneEdgeRaw), minPrice);
+  const price = ceilToTick(rawPrice, tickSize);
+
+  if (price <= 0 || price >= 1) {
+    return { ok: false, reason: "out_of_range" };
+  }
+
+  return { ok: true, price };
+}
+
 /**
  * Compute the stop-loss panic threshold and decide whether to escalate.
  *

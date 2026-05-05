@@ -982,12 +982,23 @@ function ActivityPanel({
 // firstFilledAt ≥ timeoutMs`). postedAt is shown only as a cosmetic subtext
 // because cancel+repost resets it but does NOT reset the bot's timer.
 
-/** Format an ms duration as "Nh Mm" / "Mm Ss" / "Ss". Negative → "Now". */
+/**
+ * Format an ms duration as "Nd Hh" / "Nh Mm" / "Mm Ss" / "Ss". Negative → "Now".
+ *
+ * Long-dated futures markets (e.g. season-winner condition_ids that resolve in
+ * October from a May restart) put the force-FAK timer thousands of hours out
+ * — "3800h 26m" is unreadable. Switch to days when ≥ 24h so the eye can pick
+ * up the magnitude immediately. Sub-day countdowns keep the original
+ * hour/minute/second precision since those readers care about the next
+ * tick.
+ */
 function fmtDurationMs(ms: number): string {
   if (ms <= 0) return "Now";
   const secs = Math.floor(ms / 1_000);
   const mins = Math.floor(secs / 60);
   const hours = Math.floor(mins / 60);
+  const days = Math.floor(hours / 24);
+  if (days > 0) return `${days.toString()}d ${(hours % 24).toString()}h`;
   if (hours > 0) return `${hours.toString()}h ${(mins % 60).toString()}m`;
   if (mins > 0) return `${mins.toString()}m ${(secs % 60).toString()}s`;
   return `${secs.toString()}s`;

@@ -10,7 +10,11 @@ import type { OrderId } from "../domain/order";
 import type { OpenPosition } from "../domain/position";
 import type { Engine } from "./index";
 import { selectDumpPrice, ceilToTick, floorDumpSize, type OrderbookLevel } from "../pure/dump";
-import { computePassivePrice, computePanicTrigger } from "../pure/unwind-price";
+import {
+  computePassivePrice,
+  computePanicTrigger,
+  computeStuckFakFallbackPrice,
+} from "../pure/unwind-price";
 import { marketLink, shortMarketId } from "../pure/telegram-format";
 
 /**
@@ -685,8 +689,9 @@ export function createUnwindEngine({
           "Unwind: position below maker-order minimum — forcing Phase 2 FAK",
         );
       }
-      await runPhase2Fak(position, bids, dumpSize, {
+      await runPhase2Fak(position, bids, asks, dumpSize, {
         panic, timedOut, escalatedByEvent,
+        subMinimumForceFak,
         timeoutReason,
         panicFloor,
         walkedAvg,
@@ -869,16 +874,170 @@ export function createUnwindEngine({
     }
   }
 
+  // ─── Helpers shared by Phase 1 / Phase 2 ────────────────────────────
+
+  /**
+   * Cancel any tracked passive ASK for `tokenId` and clear local state.
+   * Emits `order:cancelled` with reason `unwind_repost` for the audit
+   * trail. Cancel-API failure is logged but not thrown — the bot's
+   * top-level cancelAll on shutdown is the safety net for any orphan.
+   */
+  async function cancelTrackedPassiveAsk(tokenId: TokenId): Promise<void> {
+    const existing = passiveAsks.get(tokenId);
+    if (existing === undefined) return;
+    let cancelledOk = false;
+    try {
+      await clobAdapter.cancelOrder(existing.orderId);
+      cancelledOk = true;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      log.warn(
+        { orderId: existing.orderId, tokenId, err: msg },
+        "Unwind: cancel of passive ASK failed — proceeding",
+      );
+    }
+    if (cancelledOk) {
+      bus.emit("order:cancelled", {
+        orderId: existing.orderId,
+        marketId: existing.marketId,
+        reason: "unwind_repost",
+        timestamp: new Date(),
+      });
+    }
+    passiveAsks.delete(tokenId);
+    orderIdToToken.delete(existing.orderId);
+  }
+
+  /**
+   * Maintain a passive ASK at the deepest valid in-zone price as a
+   * fallback when Phase 2's FAK is held by the slippage cap. See
+   * `computeStuckFakFallbackPrice` for the price-targeting rationale.
+   *
+   * This is structurally similar to runPhase1Passive — same cancel,
+   * sign, post lifecycle and same passiveAsks tracking — but with a
+   * different price target and no Phase-1 lifecycle telegram (the
+   * operator already got the "FAK held" telegram from runPhase2Fak).
+   */
+  async function maintainStuckFakFallbackPassive(
+    position: OpenPosition,
+    bids: ReadonlyArray<OrderbookLevel>,
+    asks: ReadonlyArray<OrderbookLevel>,
+    dumpSize: number,
+    rewardsMaxSpread: number,
+  ): Promise<void> {
+    const { tokenId, marketId, negRisk, makerFeeRate, tickSize } = position;
+
+    const priceResult = computeStuckFakFallbackPrice(
+      bids, asks, tickSize, rewardsMaxSpread,
+    );
+    if (!priceResult.ok) {
+      log.debug(
+        { tokenId, marketId, reason: priceResult.reason },
+        "Unwind Phase 2 fallback: zone-edge price unavailable — skipping",
+      );
+      return;
+    }
+    const desiredPrice = priceResult.price;
+
+    // No-op when an existing passive (Phase-1 carry-over OR last
+    // tick's fallback repost) already matches the desired price/size.
+    // Saves a cancel + post round-trip every 5 s while the book is
+    // unchanged.
+    const existing = passiveAsks.get(tokenId);
+    if (existing !== undefined && existing.price === desiredPrice && existing.size === dumpSize) {
+      log.debug(
+        { tokenId, marketId, price: desiredPrice, size: dumpSize },
+        "Unwind Phase 2 fallback: passive at desired price — no-op",
+      );
+      return;
+    }
+
+    inFlightPassive.add(tokenId);
+    try {
+      await cancelTrackedPassiveAsk(tokenId);
+
+      let signedOrder;
+      try {
+        signedOrder = await chainAdapter.signOrder({
+          tokenId,
+          side: "SELL",
+          price: desiredPrice,
+          size: dumpSize,
+          negRisk,
+          feeRateBps: makerFeeRate,
+        });
+      } catch (err: unknown) {
+        log.error(
+          { tokenId, marketId, price: desiredPrice, size: dumpSize, err: err instanceof Error ? err.message : String(err) },
+          "Unwind Phase 2 fallback: signing failed",
+        );
+        return;
+      }
+
+      let response;
+      try {
+        response = await clobAdapter.postOrder({
+          tokenId,
+          side: "SELL",
+          price: desiredPrice,
+          size: dumpSize,
+          signedOrder,
+          orderType: "GTC",
+          postOnly: true,
+        });
+      } catch (err: unknown) {
+        log.warn(
+          { tokenId, marketId, price: desiredPrice, size: dumpSize, err: err instanceof Error ? err.message : String(err) },
+          "Unwind Phase 2 fallback: postOrder failed — will retry next tick",
+        );
+        return;
+      }
+
+      const now = new Date();
+      log.info(
+        { tokenId, marketId, orderId: response.orderId, price: desiredPrice, size: dumpSize },
+        "Unwind Phase 2 fallback: passive zone-edge ASK posted",
+      );
+      passiveAsks.set(tokenId, {
+        orderId: response.orderId,
+        marketId,
+        price: desiredPrice,
+        size: dumpSize,
+        postedAt: now,
+      });
+      orderIdToToken.set(response.orderId, tokenId);
+      bus.emit("order:placed", {
+        orderId: response.orderId,
+        marketId,
+        tokenId,
+        side: "SELL",
+        price: desiredPrice,
+        size: dumpSize,
+        layer: 0,
+        timestamp: now,
+      });
+    } finally {
+      inFlightPassive.delete(tokenId);
+    }
+  }
+
   // ─── Phase 2: FAK fallback ──────────────────────────────────────────
 
   async function runPhase2Fak(
     position: OpenPosition,
     bids: ReadonlyArray<OrderbookLevel>,
+    asks: ReadonlyArray<OrderbookLevel>,
     dumpSize: number,
     triggers: {
       panic: boolean;
       timedOut: boolean;
       escalatedByEvent: boolean;
+      /**
+       * True iff the position size is below the maker-order minimum.
+       * Sub-min positions can't post passive orders (maker-only constraint),
+       * so the stuck-FAK passive fallback is unavailable for them.
+       */
+      subMinimumForceFak: boolean;
       /** Why the timeout fired ("none" if it didn't). */
       timeoutReason: "pre_event" | "fallback" | "disabled" | "none";
       /** Stop-loss floor at trigger time (fillPrice × (1 − threshold)). */
@@ -893,36 +1052,6 @@ export function createUnwindEngine({
 
     inFlightFaks.add(tokenId);
     try {
-      // Cancel stale passive ASK first so the FAK doesn't race against our own
-      // inventory still reserved on the book.
-      const existing = passiveAsks.get(tokenId);
-      if (existing !== undefined) {
-        let cancelledOk = false;
-        try {
-          await clobAdapter.cancelOrder(existing.orderId);
-          cancelledOk = true;
-        } catch (err: unknown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          log.warn(
-            { orderId: existing.orderId, tokenId, err: msg },
-            "Unwind Phase 2: cancel of passive ASK failed — proceeding",
-          );
-        }
-        if (cancelledOk) {
-          // Emit for the audit trail. Reason `unwind_repost` — the Phase-2
-          // escalation is conceptually a repost of the same intent (drain
-          // the position) via a different order type.
-          bus.emit("order:cancelled", {
-            orderId: existing.orderId,
-            marketId: existing.marketId,
-            reason: "unwind_repost",
-            timestamp: new Date(),
-          });
-        }
-        passiveAsks.delete(tokenId);
-        orderIdToToken.delete(existing.orderId);
-      }
-
       // ── Price selection ──────────────────────────────────────────
       // INVARIANT: the realized average sell price must NEVER drop below
       //   `avgFillPrice × (1 − stopLossThreshold − maxDumpSlippage)`
@@ -991,6 +1120,54 @@ export function createUnwindEngine({
             );
           }
         }
+
+        // ── Stuck-FAK passive fallback ───────────────────────────
+        // FAK is held by the slippage floor and the position is
+        // sitting idle, earning nothing. For long-dated futures
+        // markets where the force-FAK is days away, this can mean
+        // weeks of zero yield. Instead, post a passive ASK at the
+        // deepest valid in-zone price so the position farms LP
+        // rewards while we wait for the book to recover. If a
+        // buyer happens to lift the passive at this price, we
+        // exit at a price below the FAK safety floor — that's
+        // intentional: the alternative is no exit AND no rewards.
+        // The operator's safety guarantee shifts from "never sell
+        // below floor" to "never FAK below floor; passive fills
+        // are accepted at whatever price they happen to land
+        // because the position was already stuck."
+        //
+        // Skipped on:
+        //   • empty_book (selectDumpPrice's other reject path) —
+        //     no asks/bids to anchor against, nothing useful to
+        //     post.
+        //   • subMinimumForceFak — passive orders are MAKER, and
+        //     Polymarket enforces minimum_order_size on makers.
+        //   • forced-exit triggers (timedOut, escalatedByEvent)
+        //     — those paths MUST exit at the floor or hold; mixing
+        //     in passive farming would dilute the urgency signal.
+        const stopLossOnly =
+          triggers.panic && !triggers.timedOut && !triggers.escalatedByEvent;
+        const eligibleForFallback =
+          decision.reason === "slippage_exceeded" &&
+          stopLossOnly &&
+          !triggers.subMinimumForceFak;
+        if (eligibleForFallback) {
+          const mc = store.getState().marketConfigs[marketId];
+          if (mc !== undefined) {
+            await maintainStuckFakFallbackPassive(
+              position,
+              bids,
+              asks,
+              dumpSize,
+              mc.rewardsMaxSpread,
+            );
+          }
+        } else {
+          // Not eligible for passive farming — drop any existing
+          // passive so we're not leaving stale orders on the
+          // book between FAK retries.
+          await cancelTrackedPassiveAsk(tokenId);
+        }
         return;
       }
       // selectDumpPrice proceeded — reset the held-by-floor streak so
@@ -998,6 +1175,11 @@ export function createUnwindEngine({
       // alert window.
       fakHeldByFloorCount.delete(tokenId);
       fakHeldByFloorAlertSent.delete(tokenId);
+
+      // Cancel stale passive ASK — including any stuck-FAK fallback
+      // from a previous tick — so the FAK doesn't race against our own
+      // inventory still reserved on the book.
+      await cancelTrackedPassiveAsk(tokenId);
 
       const dumpPrice = ceilToTick(decision.dumpPrice, tickSize);
 
