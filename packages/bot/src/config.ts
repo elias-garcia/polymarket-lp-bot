@@ -57,7 +57,7 @@ export const config: Config = {
     // legacy single-knob behaviour is preserved on first boot, but the
     // dashboard can tune this lower (e.g. 2–4) when stopLossThreshold is
     // doing the heavy lifting on adverse-move protection.
-    preEventFakThresholdHours: 4,
+    preEventFakThresholdHours: 2,
 
     // Fallback cap for markets with no eventStartTime (should basically
     // never fire — LP reward markets all carry event times).
@@ -75,12 +75,12 @@ export const config: Config = {
 
   // ─── Reward Scanner ──────────────────────────────────────────────
   rewardScanner: {
-    pollIntervalMs: 10 * 60 * 1_000, // 10 min — full refresh
-    fastScanIntervalMs: 1.5 * 60 * 1_000,     // 2 min — book-only re-evaluate of active set
-    minRatePerDay: 50,              // skip micro-reward markets
+    pollIntervalMs: 10 * 60 * 1_000,      // 10 min — full refresh
+    fastScanIntervalMs: 2.5 * 60 * 1_000, // 2.5 min — book-only re-evaluate of active set
+    minRatePerDay: 13,                    // skip micro-reward markets
     // Two-sided quoting (YES + NO) doubles capital deployed per market,
     // so we cap the active set tighter than the BUY-YES-only branch.
-    maxActiveMarkets: 2,
+    maxActiveMarkets: 12,
 
     // Category filter: enumerate every individual sport sub-tag plus
     // esports. Polymarket's tag taxonomy is FLAT, not hierarchical —
@@ -129,7 +129,7 @@ export const config: Config = {
     // Skip markets whose event starts within this many hours. 8h gives a
     // window to accumulate rewards while staying well clear of pre-game
     // volatility and fill risk that spikes as kick-off approaches.
-    skipMarketsStartingWithinHours: 8,
+    skipMarketsStartingWithinHours: 336,
 
     // Tolerate up to 2 consecutive missed scans before removing an active market.
     // Prevents transient API blips from cancelling orders unnecessarily.
