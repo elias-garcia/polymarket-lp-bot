@@ -28,7 +28,10 @@ type CancelReason =
   | "fill_tripped"
   | "exchange"
   | "shutdown"
-  | "periodic";
+  | "periodic"
+  | "unwind_repost"
+  | "boot_reconcile"
+  | "orphan_sweep";
 
 type CancelledOrder = {
   id: number;
@@ -96,6 +99,13 @@ const CANCEL_REASON_STYLES: Record<CancelReason, { label: string; className: str
   exchange:        { label: "Exchange",         className: "bg-blue-500/15 text-blue-400" },
   shutdown:        { label: "Shutdown",         className: "bg-violet-500/15 text-violet-400" },
   periodic:        { label: "Periodic",         className: "bg-indigo-500/15 text-indigo-400" },
+  // Unwind engine cancels its passive ASK to repost or escalate to FAK.
+  unwind_repost:   { label: "Unwind Repost",    className: "bg-purple-500/15 text-purple-400" },
+  // Boot reconciler cleaned up a stale order from a previous session.
+  boot_reconcile:  { label: "Boot Reconcile",   className: "bg-teal-500/15 text-teal-400" },
+  // Periodic orphan reconciler cancelled an order live on Polymarket
+  // but missing from the bot's tracked-orderId state.
+  orphan_sweep:    { label: "Orphan Sweep",     className: "bg-pink-500/15 text-pink-400" },
 };
 
 function reasonLabel(reason: string): string {
