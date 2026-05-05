@@ -127,6 +127,18 @@ type PassiveAsk = Readonly<{
   postedAt: Date;
 }>;
 
+/**
+ * Unwind engine extends the base Engine contract with an introspection
+ * method consumed by the periodic orphan-order reconciler. Keeping the
+ * extra method on the engine surface (instead of hoisting passiveAsks
+ * into the global store) preserves the encapsulation that this engine
+ * is the single owner of its `passiveAsks` lifecycle.
+ */
+export type UnwindEngine = Engine & {
+  /** Snapshot of orderIds for unwind passive ASKs currently tracked locally. */
+  getTrackedPassiveAskIds(): ReadonlySet<string>;
+};
+
 export function createUnwindEngine({
   bus,
   store,
@@ -139,7 +151,7 @@ export function createUnwindEngine({
   maxDumpSlippage,
   preEventFakBufferMs,
   fallbackAbsoluteTimeoutMs,
-}: UnwindEngineDeps): Engine {
+}: UnwindEngineDeps): UnwindEngine {
   /** Tokens currently being FAK'd. Cleared in finally. */
   const inFlightFaks = new Set<TokenId>();
   /** Tokens currently being (re-)posted as passive ASK. Cleared in finally. */
@@ -1369,7 +1381,31 @@ export function createUnwindEngine({
     }
   }
 
+  /**
+   * Snapshot of orderIds the unwind engine currently believes are
+   * resting on Polymarket. Includes:
+   *   • Tracked passive ASKs (Phase-1 unwind + Phase-2 stuck-FAK fallback,
+   *     same `passiveAsks` map for both)
+   *
+   * Excludes:
+   *   • In-flight FAK takers — those are taker orders, not resting; they
+   *     don't appear in `getOpenOrders` and the orphan reconciler
+   *     wouldn't see them anyway.
+   *
+   * Used by the periodic orphan-order reconciler in `core/reconciler.ts`
+   * to build the union of all bot-tracked orderIds before diffing
+   * against Polymarket's `getOpenOrders` truth.
+   */
+  function getTrackedPassiveAskIds(): ReadonlySet<string> {
+    const ids = new Set<string>();
+    for (const ask of passiveAsks.values()) {
+      ids.add(ask.orderId);
+    }
+    return ids;
+  }
+
   return {
+    getTrackedPassiveAskIds,
     async start(): Promise<void> {
       bus.on("market:removed", onMarketRemoved);
       bus.on("order:cancelled", onOrderCancelled);

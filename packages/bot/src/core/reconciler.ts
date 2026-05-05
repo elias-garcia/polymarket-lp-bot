@@ -5,7 +5,10 @@ import type { ChainAdapter } from "../adapters/chain";
 import type { LogAdapter } from "../domain/log";
 import type { DbAdapter } from "../adapters/db";
 import type { NotifierAdapter } from "../adapters/notifier";
+import type { StateStore } from "./state";
 import { initialMarketState } from "../domain/state";
+import { findOrphanOrders } from "../pure/orphan-orders";
+import { marketLink } from "../pure/telegram-format";
 
 // ─── Dependencies ─────────────────────────────────────────────────
 
@@ -287,4 +290,182 @@ export async function reconcile(
     },
     markets,
   };
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// Periodic orphan-order reconcile
+// ═══════════════════════════════════════════════════════════════════
+
+/**
+ * Default grace window for the orphan check. An order on Polymarket
+ * younger than this is assumed to be in flight from a recent POST
+ * whose local-state update hasn't landed yet — skip it. Only orders
+ * older than this are treated as confirmed orphans. 60s covers the
+ * slowest plausible POST + tracking-update roundtrip.
+ */
+const ORPHAN_GRACE_WINDOW_MS = 60_000;
+
+export type ReconcileOrphanOrdersDeps = Readonly<{
+  clob: HttpClobAdapter;
+  store: StateStore;
+  db: DbAdapter;
+  log: LogAdapter;
+  notifier: NotifierAdapter;
+  /** Snapshot of the unwind engine's tracked passive ASKs. Keeps the
+   *  `passiveAsks` Map encapsulated inside the unwind engine instead
+   *  of hoisting it into the global store. */
+  getUnwindPassiveAskIds: () => ReadonlySet<string>;
+  /** Injectable for tests; defaults to Date.now() / 1000. */
+  nowSec?: () => number;
+}>;
+
+/**
+ * Periodic orphan-order reconcile. Compares Polymarket's open-orders
+ * truth against the bot's union of tracked orderIds (LP active
+ * orders in `state.markets[*].activeOrders` + unwind passive ASKs
+ * via `getUnwindPassiveAskIds`). Anything live on Polymarket but
+ * not in the union AND older than the grace window gets cancelled.
+ *
+ * Catches three failure modes simultaneously:
+ *
+ *   1. Cross-market orphan — market got removed from the active set
+ *      but cancelAll didn't fully take. Orders for that market are
+ *      now in `getOpenOrders` but have no `state.markets[mid]` entry
+ *      to be tracked under.
+ *
+ *   2. Same-market orphan — the bot called cancelOrder() on a still-
+ *      tracked market, the cancel returned "success", local state
+ *      dropped the orderId, but the order is actually still resting
+ *      on Polymarket. This is the "I got filled on something I
+ *      thought was cancelled" failure mode.
+ *
+ *   3. (Suppressed) In-flight POST race — order just signed and POST'd,
+ *      Polymarket has it but our `activeOrders` update hasn't run yet.
+ *      The grace window keeps us from cancelling our own freshly-placed
+ *      orders.
+ *
+ * Each cancellation is persisted to `order_cancelled_events` with
+ * reason='orphan_sweep' and a Telegram alert fires once per call
+ * with the count + a sample of the cancelled IDs (no throttling —
+ * every detection is interesting until we trust this pipeline).
+ *
+ * Boot-warmup guard: if `state.marketConfigs` is empty we're between
+ * boot reconciler and the scanner's first run; the LP engine hasn't
+ * tracked any orders yet, and treating that empty set as authoritative
+ * would cancel everything. Skip the tick instead — boot reconciler
+ * already swept stale orders before engines started, so there's
+ * nothing to do here for one cycle.
+ */
+export async function reconcileOrphanOrders(
+  deps: ReconcileOrphanOrdersDeps,
+): Promise<void> {
+  const { clob, store, db, log, notifier, getUnwindPassiveAskIds } = deps;
+  const nowSec = (deps.nowSec ?? (() => Date.now() / 1000))();
+
+  const state = store.getState();
+  if (Object.keys(state.marketConfigs).length === 0) {
+    log.debug({}, "Orphan reconcile: marketConfigs empty (warmup) — skipping tick");
+    return;
+  }
+
+  // Build the bot's tracked orderId set: LP BUYs from the store
+  // (state.markets[*].activeOrders) + unwind passive ASKs from the
+  // engine.
+  const tracked = new Set<string>();
+  for (const market of Object.values(state.markets)) {
+    for (const orderId of Object.keys(market.activeOrders)) {
+      tracked.add(orderId);
+    }
+  }
+  for (const orderId of getUnwindPassiveAskIds()) {
+    tracked.add(orderId);
+  }
+
+  let open;
+  try {
+    open = await clob.getOpenOrders();
+  } catch (err: unknown) {
+    log.error(
+      { err: err instanceof Error ? err.message : String(err) },
+      "Orphan reconcile: getOpenOrders failed — skipping tick",
+    );
+    return;
+  }
+
+  const orphans = findOrphanOrders(
+    open.map((o) => ({ id: o.id, createdAt: o.createdAt })),
+    tracked,
+    ORPHAN_GRACE_WINDOW_MS,
+    nowSec,
+  );
+  if (orphans.length === 0) {
+    log.debug(
+      { openCount: open.length, trackedCount: tracked.size },
+      "Orphan reconcile: no orphans",
+    );
+    return;
+  }
+
+  // Re-attach the full open-order details for the orphan IDs (we
+  // narrowed down to {id, createdAt} for the pure helper).
+  const orphanIds = new Set(orphans.map((o) => o.id));
+  const orphanDetails = open.filter((o) => orphanIds.has(o.id));
+
+  log.warn(
+    {
+      count: orphanDetails.length,
+      orderIds: orphanDetails.map((o) => o.id),
+      markets: orphanDetails.map((o) => o.market),
+    },
+    "Orphan reconcile: found untracked open orders — cancelling",
+  );
+
+  let cancelResult;
+  try {
+    cancelResult = await clob.cancelOrders(orphanDetails.map((o) => o.id));
+  } catch (err: unknown) {
+    log.error(
+      { err: err instanceof Error ? err.message : String(err) },
+      "Orphan reconcile: cancelOrders threw — will retry next tick",
+    );
+    return;
+  }
+
+  // Persist the audit trail for each confirmed cancellation.
+  const now = new Date();
+  for (const orderId of cancelResult.cancelled) {
+    const o = orphanDetails.find((x) => x.id === orderId);
+    if (o !== undefined) {
+      await db.insertOrderCancelledEvent({
+        orderId,
+        marketId: o.market,
+        reason: "orphan_sweep",
+        timestamp: now,
+      });
+    }
+  }
+
+  log.info(
+    {
+      found: orphanDetails.length,
+      cancelled: cancelResult.cancelled.length,
+      failed: cancelResult.failed.length,
+    },
+    "Orphan reconcile: sweep complete",
+  );
+
+  // Telegram — every detection, no throttling. Operator wants to
+  // see every orphan event until we have enough confidence in the
+  // pipeline to dial back.
+  const sample = orphanDetails.slice(0, 5).map((o) => {
+    const cfg = state.marketConfigs[o.market];
+    const link = marketLink(cfg?.title ?? o.market.slice(0, 14), cfg?.eventSlug);
+    return `• ${link} ${o.side} @ $${o.price.toFixed(2)} (${o.originalSize.toFixed(0)})`;
+  }).join("\n");
+  const more = orphanDetails.length > 5
+    ? `\n…and ${(orphanDetails.length - 5).toString()} more`
+    : "";
+  void notifier.notify(
+    `🧹 <b>Orphan sweep</b> — cancelled ${cancelResult.cancelled.length.toString()}/${orphanDetails.length.toString()} orders\n${sample}${more}`,
+  );
 }

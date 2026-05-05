@@ -3,7 +3,7 @@ import { config as defaultConfig } from "./config";
 import { mergeDbConfig, configToDbInsert } from "./core/config-loader";
 import { bus } from "./core/event-bus";
 import { createStateStore } from "./core/state";
-import { reconcile } from "./core/reconciler";
+import { reconcile, reconcileOrphanOrders } from "./core/reconciler";
 import { reconcilePositions } from "./core/position-reconciler";
 import { createLogAdapter } from "./adapters/log";
 import { createWsClobMarketAdapter, createWsClobUserAdapter } from "./adapters/ws-clob";
@@ -69,6 +69,7 @@ async function main(): Promise<void> {
   let notifierRef: import("./adapters/notifier").NotifierAdapter | undefined;
   let storeRef: { getState(): BotState; destroy(): void } | undefined;
   let dbRef: Awaited<ReturnType<typeof createDbAdapter>> | undefined;
+  let orphanReconcileIntervalRef: NodeJS.Timeout | undefined;
   let shuttingDown = false;
 
   const shutdown = async (signal: string): Promise<void> => {
@@ -191,6 +192,14 @@ async function main(): Promise<void> {
       } catch {
         // Notifier failure is non-fatal during shutdown.
       }
+    }
+
+    // Stop the periodic orphan-order reconcile timer first so it
+    // doesn't fire one last tick mid-shutdown after engines are
+    // already torn down (would log spurious "tick threw" errors).
+    if (orphanReconcileIntervalRef !== undefined) {
+      clearInterval(orphanReconcileIntervalRef);
+      orphanReconcileIntervalRef = undefined;
     }
 
     // Stop engines — wrap each in try/catch so one throwing doesn't
@@ -758,6 +767,27 @@ async function main(): Promise<void> {
     log: log.child("data-feed"),
   });
 
+  // Hoisted reference so the periodic orphan-order reconciler can ask
+  // the unwind engine for its tracked passive ASKs (see step 6 below).
+  // The engine is still wired into the engines[] array — capturing the
+  // ref doesn't change its lifecycle.
+  const unwindEngine = createUnwindEngine({
+    bus,
+    store,
+    clobAdapter,
+    chainAdapter,
+    notifier,
+    log: log.child("unwind"),
+    intervalMs: config.unwind.intervalMs,
+    stopLossThreshold: config.unwind.stopLossThreshold,
+    maxDumpSlippage: config.unwind.maxDumpSlippage,
+    // Independent of the scanner's skip-quoting window — see
+    // UnwindConfig.preEventFakThresholdHours for the rationale.
+    preEventFakBufferMs:
+      config.unwind.preEventFakThresholdHours * 60 * 60 * 1_000,
+    fallbackAbsoluteTimeoutMs: config.unwind.fallbackAbsoluteTimeoutMs,
+  });
+
   const engines: ReadonlyArray<Engine> = [
     dataFeedEngine,
     createFillHandlerEngine({
@@ -769,22 +799,7 @@ async function main(): Promise<void> {
       notifier,
       log: log.child("fill-handler"),
     }),
-    createUnwindEngine({
-      bus,
-      store,
-      clobAdapter,
-      chainAdapter,
-      notifier,
-      log: log.child("unwind"),
-      intervalMs: config.unwind.intervalMs,
-      stopLossThreshold: config.unwind.stopLossThreshold,
-      maxDumpSlippage: config.unwind.maxDumpSlippage,
-      // Independent of the scanner's skip-quoting window — see
-      // UnwindConfig.preEventFakThresholdHours for the rationale.
-      preEventFakBufferMs:
-        config.unwind.preEventFakThresholdHours * 60 * 60 * 1_000,
-      fallbackAbsoluteTimeoutMs: config.unwind.fallbackAbsoluteTimeoutMs,
-    }),
+    unwindEngine,
     createSnapshotEngine({
       bus,
       store,
@@ -839,6 +854,32 @@ async function main(): Promise<void> {
   for (const engine of engines) {
     engine.onReady?.();
   }
+
+  // ── 6. Periodic orphan-order reconcile ────────────────────────────
+  // Every 60 s, diff Polymarket's open-orders truth against the bot's
+  // tracked-orderId union (LP active + unwind passive ASKs). Anything
+  // live on Polymarket but untracked, older than the 60 s grace
+  // window, gets cancelled. Catches the "cancel-said-success-but-still-
+  // live" failure mode that bit us on Detroit Tigers.
+  //
+  // Ref to the interval is captured for shutdown so we don't leak the
+  // timer when SIGINT/SIGTERM fire.
+  const orphanReconcileInterval = setInterval(() => {
+    void reconcileOrphanOrders({
+      clob: clobAdapter,
+      store,
+      db,
+      log: log.child("orphan-reconcile"),
+      notifier,
+      getUnwindPassiveAskIds: () => unwindEngine.getTrackedPassiveAskIds(),
+    }).catch((err: unknown) => {
+      log.error(
+        { err: err instanceof Error ? err.message : String(err) },
+        "Orphan reconcile: tick threw",
+      );
+    });
+  }, 60_000);
+  orphanReconcileIntervalRef = orphanReconcileInterval;
 
   log.info(
     {

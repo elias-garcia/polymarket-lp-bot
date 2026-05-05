@@ -66,7 +66,8 @@ export type OrderCancelledEvent = Readonly<{
     | "shutdown"       // bot shutting down — all open orders cancelled on exit
     | "periodic"       // periodic cancel-and-repost to bound FIFO queue staleness
     | "unwind_repost"  // unwind engine cancelled a passive SELL ASK to repost or escalate to FAK
-    | "boot_reconcile";// boot reconciler cleaned up a stale order from a previous session
+    | "boot_reconcile" // boot reconciler cleaned up a stale order from a previous session
+    | "orphan_sweep";  // periodic orphan reconcile cancelled an order live on Polymarket but not in our tracked state
   timestamp: Date;
 }>;
 
