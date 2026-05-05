@@ -223,6 +223,60 @@ describe("reconciler preserves fill_events across restart", () => {
     expect(log.error).not.toHaveBeenCalled();
   });
 
+  it("stuck reconciler: telegram notifier fires exactly once at attempt ≥ 5", async () => {
+    const { db } = makeRecordingDb();
+    const clob = makeClob([makeOpenOrder("orphan_1"), makeOpenOrder("orphan_2")]);
+    const log = makeLog();
+    const notify = vi.fn(async (_msg: string) => {});
+    const notifier = { notify };
+
+    // Fail every cancel for 6 attempts (well past the alert threshold of 5),
+    // then recover on attempt 7. Asserts the notifier fires once on the
+    // first stuck attempt and is NOT spammed on subsequent stuck attempts.
+    let cancelsLeftFailing = 6;
+    clob.cancelAll.mockImplementation(async () => {
+      cancelsLeftFailing--;
+      return { cancelled: [], failed: [] as string[] };
+    });
+    clob.cancelOrders.mockImplementation(async (ids: ReadonlyArray<string>) => {
+      if (cancelsLeftFailing > 0) {
+        cancelsLeftFailing--;
+        return { cancelled: [], failed: [] as string[] };
+      }
+      // Recovery: drain the smart-mock's book so the loop exits.
+      const idSet = new Set(ids);
+      // Replicate makeClob's drain since we're overriding the impl:
+      const cancelled = [...idSet];
+      // Hack: drain by re-pointing the fixture's internal book through
+      // getOpenOrders mock — easier to just shrink to [] via the original
+      // smart impl. We can't access the closure's `book` here, but the
+      // fixture's getOpenOrders captures it; the cleanest path is to
+      // reset getOpenOrders to return [] after this call:
+      clob.getOpenOrders.mockResolvedValueOnce([]);
+      return { cancelled, failed: [] as string[] };
+    });
+
+    await reconcile({
+      clob: clob.adapter,
+      db,
+      log,
+      maxActiveMarkets: 0,
+      cancelRetryIntervalMs: 0,
+      notifier,
+    });
+
+    // Notifier was called exactly once — at attempt 5 when alertedThisBoot
+    // flipped from false to true. Attempt 6 (also stuck) should NOT page
+    // again because we suppress repeat alerts within the same boot.
+    expect(notify).toHaveBeenCalledTimes(1);
+    const msg = notify.mock.calls[0]![0]!;
+    expect(msg).toContain("Boot reconciler stuck");
+    expect(msg).toContain("orphan_1".slice(0, 14));
+    expect(msg).toContain("BUY 0.5");
+    // Error log fires alongside the page (attempt 5 is the first stuck warn).
+    expect(log.error).toHaveBeenCalled();
+  });
+
   it("the DbAdapter type itself has no delete/truncate/wipe method — compile-time guarantee check", () => {
     // Runtime reflection on the recorded object would only tell us what was
     // CALLED; this case documents the stronger API-surface guarantee. If

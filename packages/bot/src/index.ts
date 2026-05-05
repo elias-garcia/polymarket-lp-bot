@@ -385,6 +385,15 @@ async function main(): Promise<void> {
   });
   log.info({ address: chainAdapter.address }, "Wallet credentials persisted to DB");
 
+  // ── 1d. Notifier (Telegram, optional) — hoisted ───────────────────
+  // Created BEFORE reconcile so the boot reconciler can fire a single
+  // operator-facing alert if cancelOrders gets stuck retrying. The full
+  // event-notifier wiring (bus → telegram for fills/dumps/unwinds) still
+  // happens in step 4b once the bus + store exist; this just makes the
+  // raw notify channel available earlier.
+  const notifier = createNotifierFromEnv(log.child("notifier"));
+  notifierRef = notifier;
+
   // ── 2. Reconcile State ─────────────────────────────────────────────
   // Note: on first run, marketConfigs will be empty — the reward scanner
   // will populate them after starting. Reconcile handles this gracefully.
@@ -398,6 +407,7 @@ async function main(): Promise<void> {
     db,
     log: log.child("reconciler"),
     maxActiveMarkets: config.rewardScanner.maxActiveMarkets,
+    notifier,
   });
 
   // ── 2b. Reconcile on-chain positions (data-api → openPositions) ───
@@ -701,8 +711,9 @@ async function main(): Promise<void> {
   storeRef = store;
 
   // ── 4b. Wire Event Notifier (Telegram, optional) ───────────────────
-  const notifier = createNotifierFromEnv(log.child("notifier"));
-  notifierRef = notifier;
+  // `notifier` was already created in step 1d (hoisted so the boot
+  // reconciler could use it). Here we just hook it up to the bus for
+  // fill/dump/unwind notifications.
   const eventNotifier = createEventNotifier({
     bus,
     store,

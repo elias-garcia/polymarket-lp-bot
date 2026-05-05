@@ -4,6 +4,7 @@ import type { HttpClobAdapter } from "../adapters/http-clob";
 import type { ChainAdapter } from "../adapters/chain";
 import type { LogAdapter } from "../domain/log";
 import type { DbAdapter } from "../adapters/db";
+import type { NotifierAdapter } from "../adapters/notifier";
 import { initialMarketState } from "../domain/state";
 
 // ─── Dependencies ─────────────────────────────────────────────────
@@ -24,6 +25,18 @@ export type ReconcilerDeps = {
    * Default: 5_000.
    */
   cancelRetryIntervalMs?: number;
+  /**
+   * Optional Telegram notifier for boot-stuck alerts. When the cancel
+   * loop has retried `STUCK_ALERT_AFTER_ATTEMPTS` times without draining
+   * the open-orders book, the reconciler fires a single message with the
+   * offending order IDs / markets so the operator knows boot is blocked
+   * (vs. the bot just being slow to start). Subsequent stuck states
+   * within the same boot do NOT re-page — once is enough; the operator
+   * can watch logs from there.
+   * Omitting `notifier` (or passing `createNoopNotifier()`) disables the
+   * alert entirely; the warn/error logs still fire either way.
+   */
+  notifier?: NotifierAdapter;
 };
 
 // ─── Reconciler ───────────────────────────────────────────────────
@@ -58,7 +71,7 @@ export type ReconcilerDeps = {
  * On first run (no persisted state), every step is a graceful no-op.
  */
 export async function reconcile(
-  { clob, db, log, cancelRetryIntervalMs = 5_000 }: ReconcilerDeps,
+  { clob, db, log, cancelRetryIntervalMs = 5_000, notifier }: ReconcilerDeps,
 ): Promise<{ state: BotState; markets: Record<string, LpMarketConfig> }> {
   log.info({}, "Starting LP bot reconciliation...");
 
@@ -94,8 +107,10 @@ export async function reconcile(
   // — the unwind engine will re-post on the next tick once openPositions is
   // rehydrated below, starting from a known-clean book state.
   const ALERT_EVERY = 5;
+  const STUCK_ALERT_AFTER_ATTEMPTS = 5;
   let attempt = 0;
   let totalCancelled = 0;
+  let alertedThisBoot = false;
   while (true) {
     attempt++;
     const openOrders = await clob.getOpenOrders();
@@ -127,6 +142,25 @@ export async function reconcile(
           ? "Reconciler: found stale open orders from previous session — cancelling"
           : "Reconciler: stale orders still live after previous attempt — retrying",
     );
+
+    // Single Telegram page on first stuck-alert. Quiet from then on so we
+    // don't spam the operator every 5s while the loop is genuinely stuck.
+    if (notifier !== undefined && !alertedThisBoot && attempt >= STUCK_ALERT_AFTER_ATTEMPTS) {
+      alertedThisBoot = true;
+      const orderLines = openOrders
+        .slice(0, 8) // cap message length
+        .map((o) => `• <code>${o.id.slice(0, 14)}…</code> ${o.side} ${o.price.toString()} (${o.originalSize.toString()})`)
+        .join("\n");
+      const more = openOrders.length > 8 ? `\n…and ${(openOrders.length - 8).toString()} more` : "";
+      const msg =
+        `⚠️ <b>Boot reconciler stuck</b>\n` +
+        `${openOrders.length.toString()} order(s) won't cancel after ${attempt.toString()} attempts. Boot is blocked.\n\n` +
+        `${orderLines}${more}`;
+      // Fire-and-forget — telegram failure must not block boot recovery.
+      notifier.notify(msg).catch((err: unknown) => {
+        log.warn({ error: err }, "Reconciler: stuck-alert telegram send failed");
+      });
+    }
 
     try {
       // Attempt 1: cancelAll (single broad call, fastest if it works).

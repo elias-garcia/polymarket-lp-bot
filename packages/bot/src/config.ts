@@ -126,9 +126,9 @@ export const config: Config = {
       "racing", "rodeo", "boxing",
     ],
 
-    // Skip markets whose event starts within this many hours. 12h gives a clean
-    // window to accumulate rewards while staying well clear of pre-game volatility
-    // and fill risk that spikes as kick-off approaches.
+    // Skip markets whose event starts within this many hours. 8h gives a
+    // window to accumulate rewards while staying well clear of pre-game
+    // volatility and fill risk that spikes as kick-off approaches.
     skipMarketsStartingWithinHours: 8,
 
     // Tolerate up to 2 consecutive missed scans before removing an active market.
