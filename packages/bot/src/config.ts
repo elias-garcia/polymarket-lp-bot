@@ -66,11 +66,11 @@ export const config: Config = {
 
   // ─── Order Sizing ────────────────────────────────────────────────
   orderSizing: {
-    totalCapital: 20,
-    bypassMinOrderSizeCheck: true,
+    totalCapital: 25000,
+    bypassMinOrderSizeCheck: false,
     // Allow up to 25% size drift before cancelling + replacing an order.
     // Absorbs allocatedCapital oscillations (active-set ±1 market ≈ 7% swing).
-    orderSizingTolerancePct: 0.15,
+    orderSizingTolerancePct: 0.1,
   },
 
   // ─── Reward Scanner ──────────────────────────────────────────────

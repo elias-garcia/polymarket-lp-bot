@@ -305,6 +305,30 @@ export async function reconcile(
  */
 const ORPHAN_GRACE_WINDOW_MS = 60_000;
 
+/**
+ * Polymarket's CLOB documents `created_at` on orders as a Unix
+ * timestamp — but doesn't pin down seconds vs milliseconds, and the
+ * dry-run adapter uses ms (Date.getTime()) while real production
+ * responses are seconds. Auto-detect at the boundary so the pure
+ * helper has a single contract (seconds, matching nowSec).
+ *
+ * Heuristic: any timestamp > 1e12 is necessarily milliseconds — a
+ * value in seconds that big would be year ~33658, well past any
+ * reasonable order lifetime.
+ */
+function normalizeCreatedAtToSec(createdAt: number): number {
+  return createdAt > 1e12 ? createdAt / 1000 : createdAt;
+}
+
+/**
+ * Module-scoped guard preventing concurrent orphan-reconcile ticks
+ * from stepping on each other. setInterval(60s) keeps firing on its
+ * schedule even if the previous callback is still awaiting (slow
+ * getOpenOrders). Two concurrent reconciles would each cancel the
+ * same orphans + write duplicate audit rows + double-fire telegram.
+ */
+let orphanReconcileInFlight = false;
+
 export type ReconcileOrphanOrdersDeps = Readonly<{
   clob: HttpClobAdapter;
   store: StateStore;
@@ -360,112 +384,164 @@ export async function reconcileOrphanOrders(
   deps: ReconcileOrphanOrdersDeps,
 ): Promise<void> {
   const { clob, store, db, log, notifier, getUnwindPassiveAskIds } = deps;
-  const nowSec = (deps.nowSec ?? (() => Date.now() / 1000))();
 
-  const state = store.getState();
-  if (Object.keys(state.marketConfigs).length === 0) {
-    log.debug({}, "Orphan reconcile: marketConfigs empty (warmup) — skipping tick");
+  // Single-flight guard. setInterval keeps firing every 60s even
+  // when the previous tick is still awaiting; two concurrent ticks
+  // would each call cancelOrders on the same orphan IDs and write
+  // duplicate audit rows.
+  if (orphanReconcileInFlight) {
+    log.debug({}, "Orphan reconcile: previous tick still in flight — skipping");
     return;
   }
+  orphanReconcileInFlight = true;
+  try {
+    const nowSec = (deps.nowSec ?? (() => Date.now() / 1000))();
 
-  // Build the bot's tracked orderId set: LP BUYs from the store
-  // (state.markets[*].activeOrders) + unwind passive ASKs from the
-  // engine.
-  const tracked = new Set<string>();
-  for (const market of Object.values(state.markets)) {
-    for (const orderId of Object.keys(market.activeOrders)) {
+    const state = store.getState();
+    if (Object.keys(state.marketConfigs).length === 0) {
+      log.debug({}, "Orphan reconcile: marketConfigs empty (warmup) — skipping tick");
+      return;
+    }
+
+    // Build the bot's tracked orderId set:
+    //   • LP BUYs from state.markets[*].activeOrders, BUT only for
+    //     markets currently in marketConfigs. `reduceMarketRemoved`
+    //     keeps state.markets[m] entries around with phase=DISABLED
+    //     after a market:removed; if the cancel-on-removal failed
+    //     (not the same as cancel-said-success-but-didn't-take), the
+    //     activeOrders for that DISABLED market still contain the
+    //     orderIds the bot couldn't kill. Trusting those would mask
+    //     the very orphans we're trying to catch. Restricting to
+    //     marketConfigs membership ensures only currently-active
+    //     markets contribute to the tracked set.
+    //   • Unwind passive ASKs from the unwind engine (Phase-1 +
+    //     Phase-2 stuck-FAK fallback share the same passiveAsks
+    //     map). These span their own lifecycle independent of
+    //     market active-set membership.
+    const tracked = new Set<string>();
+    for (const marketId of Object.keys(state.marketConfigs)) {
+      const market = state.markets[marketId];
+      if (market === undefined) continue;
+      for (const orderId of Object.keys(market.activeOrders)) {
+        tracked.add(orderId);
+      }
+    }
+    for (const orderId of getUnwindPassiveAskIds()) {
       tracked.add(orderId);
     }
-  }
-  for (const orderId of getUnwindPassiveAskIds()) {
-    tracked.add(orderId);
-  }
 
-  let open;
-  try {
-    open = await clob.getOpenOrders();
-  } catch (err: unknown) {
-    log.error(
-      { err: err instanceof Error ? err.message : String(err) },
-      "Orphan reconcile: getOpenOrders failed — skipping tick",
-    );
-    return;
-  }
-
-  const orphans = findOrphanOrders(
-    open.map((o) => ({ id: o.id, createdAt: o.createdAt })),
-    tracked,
-    ORPHAN_GRACE_WINDOW_MS,
-    nowSec,
-  );
-  if (orphans.length === 0) {
-    log.debug(
-      { openCount: open.length, trackedCount: tracked.size },
-      "Orphan reconcile: no orphans",
-    );
-    return;
-  }
-
-  // Re-attach the full open-order details for the orphan IDs (we
-  // narrowed down to {id, createdAt} for the pure helper).
-  const orphanIds = new Set(orphans.map((o) => o.id));
-  const orphanDetails = open.filter((o) => orphanIds.has(o.id));
-
-  log.warn(
-    {
-      count: orphanDetails.length,
-      orderIds: orphanDetails.map((o) => o.id),
-      markets: orphanDetails.map((o) => o.market),
-    },
-    "Orphan reconcile: found untracked open orders — cancelling",
-  );
-
-  let cancelResult;
-  try {
-    cancelResult = await clob.cancelOrders(orphanDetails.map((o) => o.id));
-  } catch (err: unknown) {
-    log.error(
-      { err: err instanceof Error ? err.message : String(err) },
-      "Orphan reconcile: cancelOrders threw — will retry next tick",
-    );
-    return;
-  }
-
-  // Persist the audit trail for each confirmed cancellation.
-  const now = new Date();
-  for (const orderId of cancelResult.cancelled) {
-    const o = orphanDetails.find((x) => x.id === orderId);
-    if (o !== undefined) {
-      await db.insertOrderCancelledEvent({
-        orderId,
-        marketId: o.market,
-        reason: "orphan_sweep",
-        timestamp: now,
-      });
+    let open;
+    try {
+      open = await clob.getOpenOrders();
+    } catch (err: unknown) {
+      log.error(
+        { err: err instanceof Error ? err.message : String(err) },
+        "Orphan reconcile: getOpenOrders failed — skipping tick",
+      );
+      return;
     }
+
+    const orphans = findOrphanOrders(
+      open.map((o) => ({
+        id: o.id,
+        // Defensive unit normalization. The CLOB's `created_at` field is
+        // documented as Unix timestamp but the unit (sec vs ms) is not
+        // pinned down — and the dry-run adapter writes ms. Auto-detect
+        // and convert to seconds so the pure helper's contract is
+        // unambiguous.
+        createdAt: normalizeCreatedAtToSec(o.createdAt),
+      })),
+      tracked,
+      ORPHAN_GRACE_WINDOW_MS,
+      nowSec,
+    );
+    if (orphans.length === 0) {
+      log.debug(
+        { openCount: open.length, trackedCount: tracked.size },
+        "Orphan reconcile: no orphans",
+      );
+      return;
+    }
+
+    // Re-attach the full open-order details for the orphan IDs (we
+    // narrowed down to {id, createdAt} for the pure helper).
+    const orphanIds = new Set(orphans.map((o) => o.id));
+    const orphanDetails = open.filter((o) => orphanIds.has(o.id));
+
+    log.warn(
+      {
+        count: orphanDetails.length,
+        orderIds: orphanDetails.map((o) => o.id),
+        markets: orphanDetails.map((o) => o.market),
+      },
+      "Orphan reconcile: found untracked open orders — cancelling",
+    );
+
+    let cancelResult;
+    try {
+      cancelResult = await clob.cancelOrders(orphanDetails.map((o) => o.id));
+    } catch (err: unknown) {
+      log.error(
+        { err: err instanceof Error ? err.message : String(err) },
+        "Orphan reconcile: cancelOrders threw — will retry next tick",
+      );
+      return;
+    }
+
+    // Persist the audit trail for each confirmed cancellation. Wrap
+    // each insert individually — a single DB error must not bail the
+    // loop and prevent the telegram alert from firing (operator
+    // visibility matters more than a perfectly complete audit row).
+    const now = new Date();
+    for (const orderId of cancelResult.cancelled) {
+      const o = orphanDetails.find((x) => x.id === orderId);
+      if (o === undefined) continue;
+      try {
+        await db.insertOrderCancelledEvent({
+          orderId,
+          marketId: o.market,
+          reason: "orphan_sweep",
+          timestamp: now,
+        });
+      } catch (err: unknown) {
+        log.error(
+          { err: err instanceof Error ? err.message : String(err), orderId },
+          "Orphan reconcile: failed to persist audit row — continuing",
+        );
+      }
+    }
+
+    log.info(
+      {
+        found: orphanDetails.length,
+        cancelled: cancelResult.cancelled.length,
+        failed: cancelResult.failed.length,
+      },
+      "Orphan reconcile: sweep complete",
+    );
+
+    // Telegram — every detection, no throttling. Operator wants to
+    // see every orphan event until we have enough confidence in the
+    // pipeline to dial back.
+    const sample = orphanDetails.slice(0, 5).map((o) => {
+      const cfg = state.marketConfigs[o.market];
+      const link = marketLink(cfg?.title ?? o.market.slice(0, 14), cfg?.eventSlug);
+      return `• ${link} ${o.side} @ $${o.price.toFixed(2)} (${o.originalSize.toFixed(0)})`;
+    }).join("\n");
+    const more = orphanDetails.length > 5
+      ? `\n…and ${(orphanDetails.length - 5).toString()} more`
+      : "";
+    notifier
+      .notify(
+        `🧹 <b>Orphan sweep</b> — cancelled ${cancelResult.cancelled.length.toString()}/${orphanDetails.length.toString()} orders\n${sample}${more}`,
+      )
+      .catch((err: unknown) => {
+        log.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          "Orphan reconcile: telegram notify failed",
+        );
+      });
+  } finally {
+    orphanReconcileInFlight = false;
   }
-
-  log.info(
-    {
-      found: orphanDetails.length,
-      cancelled: cancelResult.cancelled.length,
-      failed: cancelResult.failed.length,
-    },
-    "Orphan reconcile: sweep complete",
-  );
-
-  // Telegram — every detection, no throttling. Operator wants to
-  // see every orphan event until we have enough confidence in the
-  // pipeline to dial back.
-  const sample = orphanDetails.slice(0, 5).map((o) => {
-    const cfg = state.marketConfigs[o.market];
-    const link = marketLink(cfg?.title ?? o.market.slice(0, 14), cfg?.eventSlug);
-    return `• ${link} ${o.side} @ $${o.price.toFixed(2)} (${o.originalSize.toFixed(0)})`;
-  }).join("\n");
-  const more = orphanDetails.length > 5
-    ? `\n…and ${(orphanDetails.length - 5).toString()} more`
-    : "";
-  void notifier.notify(
-    `🧹 <b>Orphan sweep</b> — cancelled ${cancelResult.cancelled.length.toString()}/${orphanDetails.length.toString()} orders\n${sample}${more}`,
-  );
 }
