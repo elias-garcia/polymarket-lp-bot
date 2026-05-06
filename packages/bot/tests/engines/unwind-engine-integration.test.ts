@@ -5,10 +5,11 @@
  *   1. Fill-handler receives a WS trade message for our LP BUY → emits
  *      order:filled + market:phase-changed → FILL_TRIPPED + position:opened.
  *   2. State reducer grows state.openPositions[tokenId].
- *   3. Unwind-engine tick reads openPositions, fetches the orderbook, calls
- *      selectDumpPrice, signs a FAK SELL, posts it, emits position:dumped
- *      immediately, and emits dump:submitted to hand off to the fill-handler.
- *      The fill-handler emits lp:dump-completed only on WS MINED confirmation.
+ *   3. Unwind-engine tick reads openPositions, fetches the orderbook,
+ *      computes the safety floor, signs a FAK SELL, posts it, emits
+ *      position:dumped immediately, and emits dump:submitted to hand off
+ *      to the fill-handler. The fill-handler emits lp:dump-completed
+ *      only on WS MINED confirmation.
  *   4. State reducer subtracts matched size (deleting below dust).
  *
  * Uses real createStateStore + createFillHandlerEngine + createUnwindEngine
@@ -716,9 +717,10 @@ describe("passive-first unwind (Phase 1)", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    // Panic path aborts in selectDumpPrice → no FAK posted, no GTC posted.
-    // But signing/posting never happened because the price guard failed first.
-    // The critical assertion is that we DID NOT post a GTC passive ASK.
+    // Panic path signs+posts a FAK at the safety floor; the matching
+    // engine refuses fills below the limit (mock returns matchedSize=0).
+    // The critical assertion is that we DID NOT fall back to a GTC
+    // passive ASK at the rewards-zone edge — that fallback is gone.
     const postedTypes = (postOrder.mock.calls as unknown as Array<[{ orderType: string }]>).map((c) => c[0]!.orderType);
     expect(postedTypes.every((t) => t !== "GTC")).toBe(true);
 

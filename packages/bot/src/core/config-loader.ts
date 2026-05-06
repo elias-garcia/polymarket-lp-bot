@@ -67,6 +67,32 @@ function validateConfig(config: Config): void {
       `filter to the rewards API. Update the bot_config row or src/config.ts.`,
     );
   }
+  // Phase-2 FAK safety floor = `fillPrice × (1 − stopLossThreshold − maxDumpSlippage)`.
+  // The sum of the two knobs must stay strictly below 1 — at sum = 1 the floor is
+  // exactly 0; above 1 the floor is negative; either makes ceilToTick produce a
+  // non-positive limit price the exchange immediately rejects. Cap at 0.5 (50%
+  // tolerated loss per fill) to make outright misconfigurations fail at boot
+  // rather than silently turning every Phase-2 attempt into a rejected order.
+  const sl = config.unwind.stopLossThreshold;
+  const ms = config.unwind.maxDumpSlippage;
+  if (!Number.isFinite(sl) || sl < 0 || sl > 0.5) {
+    throw new Error(
+      `Invalid unwind.stopLossThreshold: ${String(sl)} (must be a finite number in [0, 0.5]).`,
+    );
+  }
+  if (!Number.isFinite(ms) || ms < 0 || ms > 0.5) {
+    throw new Error(
+      `Invalid unwind.maxDumpSlippage: ${String(ms)} (must be a finite number in [0, 0.5]).`,
+    );
+  }
+  if (sl + ms >= 0.5) {
+    throw new Error(
+      `Invalid unwind config: stopLossThreshold (${String(sl)}) + maxDumpSlippage (${String(ms)}) ` +
+      `= ${String(sl + ms)} (must be < 0.5). Together these set the Phase-2 FAK safety floor at ` +
+      `fillPrice × (1 − sl − ms); a sum at-or-above 0.5 produces a floor below half of entry, ` +
+      `which is almost certainly a misconfiguration.`,
+    );
+  }
 }
 
 /**

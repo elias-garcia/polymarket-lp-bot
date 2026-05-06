@@ -414,10 +414,9 @@ export async function reconcileOrphanOrders(
     //     the very orphans we're trying to catch. Restricting to
     //     marketConfigs membership ensures only currently-active
     //     markets contribute to the tracked set.
-    //   • Unwind passive ASKs from the unwind engine (Phase-1 +
-    //     Phase-2 stuck-FAK fallback share the same passiveAsks
-    //     map). These span their own lifecycle independent of
-    //     market active-set membership.
+    //   • Unwind passive ASKs from the unwind engine (Phase-1
+    //     resting SELLs). These span their own lifecycle independent
+    //     of market active-set membership.
     const tracked = new Set<string>();
     for (const marketId of Object.keys(state.marketConfigs)) {
       const market = state.markets[marketId];

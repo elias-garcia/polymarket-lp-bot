@@ -9,11 +9,10 @@ import type { TokenId, MarketId } from "../domain/market";
 import type { OrderId } from "../domain/order";
 import type { OpenPosition } from "../domain/position";
 import type { Engine } from "./index";
-import { selectDumpPrice, ceilToTick, floorDumpSize, type OrderbookLevel } from "../pure/dump";
+import { ceilToTick, floorDumpSize, type OrderbookLevel } from "../pure/dump";
 import {
   computePassivePrice,
   computePanicTrigger,
-  computeStuckFakFallbackPrice,
 } from "../pure/unwind-price";
 import { marketLink, shortMarketId } from "../pure/telegram-format";
 
@@ -199,20 +198,6 @@ export function createUnwindEngine({
    */
   const orderbookFetchFailureCount = new Map<TokenId, number>();
   const orderbookFetchAlertSent = new Set<TokenId>();
-
-  /**
-   * Phase-2 was reached but `selectDumpPrice` refused because the
-   * book's bestBid is below the safety floor. The position is held
-   * through the next tick — possibly through the event resolution if
-   * the book never recovers. Without a telegram the operator has no
-   * signal to intervene manually (e.g., relax slippage, sell via UI).
-   *
-   * Throttled: silent on the first few refusals, one compact alert
-   * after `ALERT_AFTER_FAILURES` consecutive ticks, reset when the FAK
-   * eventually proceeds or the position drains.
-   */
-  const fakHeldByFloorCount = new Map<TokenId, number>();
-  const fakHeldByFloorAlertSent = new Set<TokenId>();
 
   /**
    * Phase-2 (FAK) per-tokenId throttle state.
@@ -483,8 +468,6 @@ export function createUnwindEngine({
       phase1AlertSent.delete(tokenId);
       orderbookFetchFailureCount.delete(tokenId);
       orderbookFetchAlertSent.delete(tokenId);
-      fakHeldByFloorCount.delete(tokenId);
-      fakHeldByFloorAlertSent.delete(tokenId);
       phase2Streak.delete(tokenId);
       escalated.delete(tokenId);
     }
@@ -701,7 +684,7 @@ export function createUnwindEngine({
           "Unwind: position below maker-order minimum — forcing Phase 2 FAK",
         );
       }
-      await runPhase2Fak(position, bids, asks, dumpSize, {
+      await runPhase2Fak(position, bids, dumpSize, {
         panic, timedOut, escalatedByEvent,
         subMinimumForceFak,
         timeoutReason,
@@ -921,124 +904,25 @@ export function createUnwindEngine({
   }
 
   /**
-   * Maintain a passive ASK at the deepest valid in-zone price as a
-   * fallback when Phase 2's FAK is held by the slippage cap. See
-   * `computeStuckFakFallbackPrice` for the price-targeting rationale.
+   * REMOVED — historical comment for context.
    *
-   * This is structurally similar to runPhase1Passive — same cancel,
-   * sign, post lifecycle and same passiveAsks tracking — but with a
-   * different price target and no Phase-1 lifecycle telegram (the
-   * operator already got the "FAK held" telegram from runPhase2Fak).
+   * `maintainStuckFakFallbackPassive` used to post a passive ASK at the
+   * deepest valid in-zone price when Phase 2's FAK was refused by the
+   * slippage cap. That fallback was retired because in deep spikes the
+   * passive ended up filling well below the safety floor it was meant
+   * to protect (the zone-edge floats with the current mid; in a flash
+   * crash the mid drops far below fillPrice × (1 − stopLoss) and the
+   * passive lands deep in the loss). Stop-loss now FAKs unconditionally
+   * at the slippage floor every tick — fills cleanly when the book has
+   * any qualifying bid, fills 0 (and retries next tick) when it doesn't.
+   * Forced exits (pre-event timeout, market-removed, shutdown) bypass
+   * the floor entirely and FAK at any available bid.
    */
-  async function maintainStuckFakFallbackPassive(
-    position: OpenPosition,
-    bids: ReadonlyArray<OrderbookLevel>,
-    asks: ReadonlyArray<OrderbookLevel>,
-    dumpSize: number,
-    rewardsMaxSpread: number,
-  ): Promise<void> {
-    const { tokenId, marketId, negRisk, makerFeeRate, tickSize } = position;
-
-    const priceResult = computeStuckFakFallbackPrice(
-      bids, asks, tickSize, rewardsMaxSpread,
-    );
-    if (!priceResult.ok) {
-      log.debug(
-        { tokenId, marketId, reason: priceResult.reason },
-        "Unwind Phase 2 fallback: zone-edge price unavailable — skipping",
-      );
-      return;
-    }
-    const desiredPrice = priceResult.price;
-
-    // No-op when an existing passive (Phase-1 carry-over OR last
-    // tick's fallback repost) already matches the desired price/size.
-    // Saves a cancel + post round-trip every 5 s while the book is
-    // unchanged.
-    const existing = passiveAsks.get(tokenId);
-    if (existing !== undefined && existing.price === desiredPrice && existing.size === dumpSize) {
-      log.debug(
-        { tokenId, marketId, price: desiredPrice, size: dumpSize },
-        "Unwind Phase 2 fallback: passive at desired price — no-op",
-      );
-      return;
-    }
-
-    inFlightPassive.add(tokenId);
-    try {
-      await cancelTrackedPassiveAsk(tokenId);
-
-      let signedOrder;
-      try {
-        signedOrder = await chainAdapter.signOrder({
-          tokenId,
-          side: "SELL",
-          price: desiredPrice,
-          size: dumpSize,
-          negRisk,
-          feeRateBps: makerFeeRate,
-        });
-      } catch (err: unknown) {
-        log.error(
-          { tokenId, marketId, price: desiredPrice, size: dumpSize, err: err instanceof Error ? err.message : String(err) },
-          "Unwind Phase 2 fallback: signing failed",
-        );
-        return;
-      }
-
-      let response;
-      try {
-        response = await clobAdapter.postOrder({
-          tokenId,
-          side: "SELL",
-          price: desiredPrice,
-          size: dumpSize,
-          signedOrder,
-          orderType: "GTC",
-          postOnly: true,
-        });
-      } catch (err: unknown) {
-        log.warn(
-          { tokenId, marketId, price: desiredPrice, size: dumpSize, err: err instanceof Error ? err.message : String(err) },
-          "Unwind Phase 2 fallback: postOrder failed — will retry next tick",
-        );
-        return;
-      }
-
-      const now = new Date();
-      log.info(
-        { tokenId, marketId, orderId: response.orderId, price: desiredPrice, size: dumpSize },
-        "Unwind Phase 2 fallback: passive zone-edge ASK posted",
-      );
-      passiveAsks.set(tokenId, {
-        orderId: response.orderId,
-        marketId,
-        price: desiredPrice,
-        size: dumpSize,
-        postedAt: now,
-      });
-      orderIdToToken.set(response.orderId, tokenId);
-      bus.emit("order:placed", {
-        orderId: response.orderId,
-        marketId,
-        tokenId,
-        side: "SELL",
-        price: desiredPrice,
-        size: dumpSize,
-        layer: 0,
-        timestamp: now,
-      });
-    } finally {
-      inFlightPassive.delete(tokenId);
-    }
-  }
-
   // ─── Phase 2: FAK fallback ──────────────────────────────────────────
 
   async function runPhase2Fak(
     position: OpenPosition,
     bids: ReadonlyArray<OrderbookLevel>,
-    asks: ReadonlyArray<OrderbookLevel>,
     dumpSize: number,
     triggers: {
       panic: boolean;
@@ -1046,8 +930,9 @@ export function createUnwindEngine({
       escalatedByEvent: boolean;
       /**
        * True iff the position size is below the maker-order minimum.
-       * Sub-min positions can't post passive orders (maker-only constraint),
-       * so the stuck-FAK passive fallback is unavailable for them.
+       * Sub-min positions can't post passive orders (maker-only
+       * constraint), so we always exit them via Phase-2 FAK at the
+       * safety floor — never via Phase 1.
        */
       subMinimumForceFak: boolean;
       /** Why the timeout fired ("none" if it didn't). */
@@ -1065,156 +950,44 @@ export function createUnwindEngine({
     inFlightFaks.add(tokenId);
     try {
       // ── Price selection ──────────────────────────────────────────
-      // INVARIANT: the realized average sell price must NEVER drop below
-      //   `avgFillPrice × (1 − stopLossThreshold − maxDumpSlippage)`
-      // regardless of why Phase 2 fired. The same hard floor applies to
-      // all three escalation paths:
+      // INVARIANT: realized clearing price never drops below
+      //   `avgFillPrice × (1 − stopLossThreshold − maxDumpSlippage)`,
+      // regardless of which Phase-2 trigger fired. The FAK is signed at
+      // exactly that floor across all four paths (panic, pre-event
+      // timer, fallback timeout, market-removed) — the exchange refuses
+      // to match any bid below the SELL's limit, so on a hostile book
+      // the FAK fills 0 and the engine retries next tick.
       //
-      //   • Stop-loss reached (`computePanicTrigger` says walkedAvg
-      //     dropped below `entry × (1 − stopLossThreshold)`).
-      //   • Pre-event timer (`timedOut` because eventStart is within
-      //     `preEventFakBufferMs`).
-      //   • Market removed (`escalatedByEvent`).
+      // We used to refuse the FAK pre-flight when bestBid was below
+      // floor and post a passive ASK at the rewards-zone edge as a
+      // fallback. That fallback caught fills at the zone edge — which
+      // floats with the current mid — meaning in deep spikes the
+      // passive lined up well *below* the safety floor and crystallised
+      // worse losses than the floor was meant to permit. The fallback
+      // is gone; the floor itself is the only guarantee, and it holds
+      // strictly because the matching engine enforces the FAK limit.
       //
-      // The FAK is signed at this floor. Bids below it never match — the
-      // exchange enforces "no fills below the limit price." If the
-      // bestBid itself is below the floor, `selectDumpPrice` returns
-      // `proceed:false` and we skip the tick: better to hold the
-      // position through the event resolution than to crystallize a
-      // loss bigger than the operator's tolerance. The catastrophic
-      // `SELL N tokens @ $0.01` Galatasaray-style sweep is structurally
-      // impossible because the floor never drops to 0.
+      // The catastrophic `SELL N tokens @ $0.01` sweep remains
+      // structurally impossible — the floor never drops to 0.
       const floor = avgFillPrice * (1 - stopLossThreshold - maxDumpSlippage);
-      const decision = selectDumpPrice(bids, floor);
-      if (!decision.proceed) {
+      const bestBid = bids[0]?.price;
+      if (bestBid === undefined) {
         log.info(
-          {
-            tokenId,
-            marketId,
-            reason: decision.reason,
-            bestPrice: decision.bestPrice,
-            avgFillPrice,
-            floor,
-            size,
-            triggers,
-          },
-          decision.reason === "empty_book"
-            ? "Unwind Phase 2: skipping this tick — bid book empty"
-            : "Unwind Phase 2: skipping this tick — bestBid below slippage floor",
+          { tokenId, marketId, avgFillPrice, floor, size, triggers },
+          "Unwind Phase 2: skipping this tick — bid book empty",
         );
-        // Track the streak only for `slippage_exceeded` (the
-        // book-too-low case), not `empty_book` — an empty book on a
-        // small market is normal and not actionable. After three
-        // consecutive ticks below the floor, fire ONE compact telegram
-        // so the operator knows the position is being held.
-        if (decision.reason === "slippage_exceeded") {
-          const count = (fakHeldByFloorCount.get(tokenId) ?? 0) + 1;
-          fakHeldByFloorCount.set(tokenId, count);
-          if (count >= ALERT_AFTER_FAILURES && !fakHeldByFloorAlertSent.has(tokenId)) {
-            fakHeldByFloorAlertSent.add(tokenId);
-            const mc = store.getState().marketConfigs[marketId];
-            const sideLabel = sideOf(mc, tokenId);
-            const title = marketLink(mc?.title ?? shortMarketId(marketId), mc?.eventSlug);
-            const bestBid = decision.bestPrice ?? 0;
-            const reasonLabel: string = triggers.escalatedByEvent
-              ? "market_removed"
-              : triggers.panic
-                ? "stop_loss"
-                : triggers.timeoutReason !== "none"
-                  ? triggers.timeoutReason
-                  : "phase_2";
-            // The fallback can only post a passive on the stop-loss path
-            // for sane sizes. Forced exits (timedOut, escalatedByEvent)
-            // and sub-min positions can't fall back — they hold quietly.
-            // Branch the closing line so the operator knows which mode
-            // we're in without having to grep cockpit state.
-            const willFallback =
-              triggers.panic &&
-              !triggers.timedOut &&
-              !triggers.escalatedByEvent &&
-              !triggers.subMinimumForceFak;
-            const tail = willFallback
-              ? `Posting passive at zone edge to farm rewards until book recovers.`
-              : `Position will hold until book recovers or you intervene.`;
-            void notifier.notify(
-              `⏸️ <b>FAK held</b> — book below safety floor (${reasonLabel})\n` +
-                `${title}\n` +
-                `${size.toFixed(2)} ${sideLabel} · entry $${avgFillPrice.toFixed(2)} · ` +
-                `bestBid $${bestBid.toFixed(2)} &lt; floor $${floor.toFixed(2)}\n` +
-                tail,
-            );
-          }
-        }
-
-        // ── Stuck-FAK passive fallback ───────────────────────────
-        // FAK is held by the slippage floor and the position is
-        // sitting idle, earning nothing. For long-dated futures
-        // markets where the force-FAK is days away, this can mean
-        // weeks of zero yield. Instead, post a passive ASK at the
-        // deepest valid in-zone price so the position farms LP
-        // rewards while we wait for the book to recover. If a
-        // buyer happens to lift the passive at this price, we
-        // exit at a price below the FAK safety floor — that's
-        // intentional: the alternative is no exit AND no rewards.
-        // The operator's safety guarantee shifts from "never sell
-        // below floor" to "never FAK below floor; passive fills
-        // are accepted at whatever price they happen to land
-        // because the position was already stuck."
-        //
-        // Skipped on:
-        //   • empty_book (selectDumpPrice's other reject path) —
-        //     no asks/bids to anchor against, nothing useful to
-        //     post.
-        //   • subMinimumForceFak — passive orders are MAKER, and
-        //     Polymarket enforces minimum_order_size on makers.
-        //   • forced-exit triggers (timedOut, escalatedByEvent)
-        //     — those paths MUST exit at the floor or hold; mixing
-        //     in passive farming would dilute the urgency signal.
-        const stopLossOnly =
-          triggers.panic && !triggers.timedOut && !triggers.escalatedByEvent;
-        const eligibleForFallback =
-          decision.reason === "slippage_exceeded" &&
-          stopLossOnly &&
-          !triggers.subMinimumForceFak;
-        if (eligibleForFallback) {
-          const mc = store.getState().marketConfigs[marketId];
-          if (mc !== undefined) {
-            await maintainStuckFakFallbackPassive(
-              position,
-              bids,
-              asks,
-              dumpSize,
-              mc.rewardsMaxSpread,
-            );
-          }
-        } else {
-          // Not eligible for passive farming — drop any existing
-          // passive so we're not leaving stale orders on the
-          // book between FAK retries.
-          await cancelTrackedPassiveAsk(tokenId);
-        }
         return;
       }
-      // selectDumpPrice proceeded — reset the held-by-floor streak so
-      // the next time the book dips below the floor we get a fresh
-      // alert window.
-      fakHeldByFloorCount.delete(tokenId);
-      fakHeldByFloorAlertSent.delete(tokenId);
 
-      // Cancel stale passive ASK — including any stuck-FAK fallback
-      // from a previous tick — so the FAK doesn't race against our own
-      // inventory still reserved on the book.
+      // Cancel any Phase-1 passive ASK still resting so the FAK doesn't
+      // race against our own inventory reserved on the book.
       await cancelTrackedPassiveAsk(tokenId);
 
-      const dumpPrice = ceilToTick(decision.dumpPrice, tickSize);
-
-      // The FAK limit (`dumpPrice`) is bounded below by `floor`. The
-      // exchange refuses to fill a SELL below its limit, so the realized
-      // average on this FAK is *guaranteed* ≥ floor by the order-book
-      // semantics — no further client-side simulation guard needed. The
-      // earlier "execution-price guard" that walked the book client-side
-      // for a VW-avg check became redundant once forced paths stopped
-      // using `floor = 0`; it has been removed.
+      // Snap the floor up to the nearest tick — the FAK limit must land
+      // on the exchange grid, and rounding up rather than down avoids
+      // leaving a sub-tick gap where the order would refuse a bid that
+      // is mathematically above the unsnapped floor.
+      const dumpPrice = ceilToTick(floor, tickSize);
 
       log.info(
         {
@@ -1223,10 +996,8 @@ export function createUnwindEngine({
           size,
           dumpSize,
           dumpPrice,
-          bestBid: decision.bestPrice,
-          worstBid: decision.worstPrice,
+          bestBid,
           floor,
-          floorClamped: decision.floorClamped,
           avgFillPrice,
           triggers,
         },
@@ -1256,17 +1027,16 @@ export function createUnwindEngine({
       const sideFak = sideOf(mcFak, tokenId);
       const titleFak = marketLink(mcFak?.title ?? shortMarketId(marketId), mcFak?.eventSlug);
       const fakSignCost = costVsEntry >= 0 ? "-" : "+"; // cost is positive ⇒ loss
-      // Extra context line only surfaces when the trigger carries info
-      // beyond the reason — walked-avg-vs-floor on stop-loss, floor clamp
-      // on a shallow book. Drop it entirely on the timeout paths so the
+      // Extra context line only surfaces when the stop-loss trigger
+      // carries enough information to be worth showing — the walked-
+      // average vs. the panic floor and whether the walk could fully
+      // fill at all. Drop it entirely on the timeout paths so the
       // message stays two lines for the most common case. No leading
       // emoji here — the header already carries the reason icon.
       const extra = triggers.panic && triggers.walkedAvg !== undefined
         ? `Walked avg $${triggers.walkedAvg.toFixed(2)} &lt; floor $${triggers.panicFloor.toFixed(2)}` +
           (triggers.walkFilled ? "" : " · book shallow")
-        : decision.floorClamped
-          ? `Capped at slippage floor $${floor.toFixed(2)}`
-          : "";
+        : "";
       const streak = getOrCreatePhase2Streak(tokenId);
       if (!streak.triggerAlerted) {
         streak.triggerAlerted = true;
@@ -1384,8 +1154,7 @@ export function createUnwindEngine({
   /**
    * Snapshot of orderIds the unwind engine currently believes are
    * resting on Polymarket. Includes:
-   *   • Tracked passive ASKs (Phase-1 unwind + Phase-2 stuck-FAK fallback,
-   *     same `passiveAsks` map for both)
+   *   • Tracked Phase-1 passive ASKs.
    *
    * Excludes:
    *   • In-flight FAK takers — those are taker orders, not resting; they
@@ -1490,8 +1259,6 @@ export function createUnwindEngine({
       phase1StartNotified.clear();
       orderbookFetchFailureCount.clear();
       orderbookFetchAlertSent.clear();
-      fakHeldByFloorCount.clear();
-      fakHeldByFloorAlertSent.clear();
       phase2Streak.clear();
       positionLedger.clear();
       log.info({}, "Unwind engine stopped");

@@ -185,3 +185,62 @@ describe("mergeDbConfig validation: scannerMode", () => {
     expect(["sports", "all"]).toContain(cfg.rewardScanner.scannerMode);
   });
 });
+
+describe("mergeDbConfig validation: stopLossThreshold + maxDumpSlippage", () => {
+  // Phase-2 FAK signs at fillPrice × (1 − stopLossThreshold − maxDumpSlippage).
+  // If the sum approaches or exceeds 1 the floor goes to/below 0 and every FAK
+  // would land at a non-positive limit price the matching engine rejects.
+  // The validator caps the sum strictly below 0.5 so misconfigurations fail
+  // at boot rather than silently turning every Phase-2 attempt into a refused
+  // order.
+
+  it("accepts the production defaults (0.075 + 0.05 = 0.125)", () => {
+    expect(() => mergeDbConfig(defaults, validRow({ stopLossThreshold: "0.075" }))).not.toThrow();
+  });
+
+  it("accepts the upper edge (sum just below 0.5)", () => {
+    // stopLossThreshold up to its own 0.5 cap is allowed AS LONG AS the
+    // combined sum stays below 0.5. Pin maxDumpSlippage at default (0.05)
+    // and pick stopLoss=0.44 → sum=0.49.
+    expect(() => mergeDbConfig(defaults, validRow({ stopLossThreshold: "0.44" }))).not.toThrow();
+  });
+
+  it("rejects negative stopLossThreshold", () => {
+    expect(() => mergeDbConfig(defaults, validRow({ stopLossThreshold: "-0.05" })))
+      .toThrow(/stopLossThreshold/);
+  });
+
+  it("rejects stopLossThreshold above its own 0.5 cap", () => {
+    expect(() => mergeDbConfig(defaults, validRow({ stopLossThreshold: "0.6" })))
+      .toThrow(/stopLossThreshold/);
+  });
+
+  it("rejects non-numeric stopLossThreshold (NaN)", () => {
+    expect(() => mergeDbConfig(defaults, validRow({ stopLossThreshold: "not a number" })))
+      .toThrow(/stopLossThreshold/);
+  });
+
+  it("rejects when stopLoss + slippage ≥ 0.5 (combined floor too aggressive)", () => {
+    // With defaults.unwind.maxDumpSlippage = 0.05, any stopLossThreshold ≥ 0.45
+    // pushes the sum to-or-above the 0.5 cap. The error message must point
+    // at the COMBINED value, not just one knob.
+    let captured: Error | undefined;
+    try {
+      mergeDbConfig(defaults, validRow({ stopLossThreshold: "0.45" }));
+    } catch (err) {
+      captured = err as Error;
+    }
+    expect(captured).toBeDefined();
+    expect(captured!.message).toMatch(/stopLossThreshold/);
+    expect(captured!.message).toMatch(/maxDumpSlippage/);
+    // 0.45 + 0.05 = 0.5 — sum reported in the message.
+    expect(captured!.message).toContain("0.5");
+  });
+
+  it("validates the hardcoded defaults too (defends against bad commits)", () => {
+    // No-row boot path validates defaults.unwind.{stopLossThreshold,maxDumpSlippage}
+    // even with no DB row. A future commit that bumped slippage to 0.5
+    // would otherwise silently ship.
+    expect(() => mergeDbConfig(defaults, null)).not.toThrow();
+  });
+});

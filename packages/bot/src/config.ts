@@ -54,11 +54,35 @@ export const config: Config = {
     // card to display the FAK P&L scenario.
     stopLossThreshold: 0.075,
 
-    // Execution slippage tolerance past the stop-loss trigger. When a
-    // stop-loss-triggered FAK would clear below fillPrice × (1 − stopLoss −
-    // maxDumpSlippage), the dump refuses this tick and waits. Forced-exit
-    // paths (pre-event, market-removed, fallback) bypass this check.
-    maxDumpSlippage: 0.01,
+    // Slippage allowance below the stop-loss trigger. Drives the FAK limit
+    // sent on every Phase-2 tick:
+    //   FAK limit = fillPrice × (1 − stopLossThreshold − maxDumpSlippage)
+    //
+    // Combined with stopLossThreshold, this is the maximum acceptable loss
+    // per token we'll sell on adverse moves: at the defaults of 0.075 +
+    // 0.05 = 0.125, we'll never sell below 87.5% of fillPrice — the
+    // matching engine enforces the limit and refuses any fill below it.
+    //
+    // Behaviour is "FAK and retry": every tick on a tripped position
+    // sends a FAK at this limit. If the book has any qualifying bid
+    // ≥ limit, the engine fills against the highest one (best price
+    // first). If no qualifying bid exists, the FAK fills 0 — capital
+    // stays on-position and the next tick takes another shot. The
+    // earlier "refuse-and-post-passive-at-zone-edge" fallback was
+    // removed: it caught fills at far worse prices than this floor
+    // when spikes overshot, and the slippage knob alone bounds per-fill
+    // loss cleanly.
+    //
+    // The same floor applies to ALL Phase-2 trigger paths — stop-loss
+    // panic, pre-event timer, fallback timeout, and market-removed.
+    // None of them bypass the floor; in deep adverse moves the position
+    // simply waits across multiple retries until the book lifts back
+    // above the floor.
+    //
+    // Tune larger when you want exits to clear deeper spikes; tune
+    // smaller to hold the line tighter at the cost of capital pinned
+    // for longer.
+    maxDumpSlippage: 0.05,
 
     // Independent pre-event FAK threshold for open positions. Defaults to
     // the same value as `rewardScanner.skipMarketsStartingWithinHours` so

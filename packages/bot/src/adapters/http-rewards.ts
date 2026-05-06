@@ -1650,14 +1650,14 @@ export function createHttpRewardsAdapter({
       //
       // Size guard removed (was: minRequiredSize ≈ position notional).
       // The unwind engine handles size-shortfall via iterative ticking:
-      // selectDumpPrice partial-fills what's available above the floor,
-      // and remaining inventory carries to the next 5 s tick. The size
-      // guard rejected ~85% of candidates that the engine would have
-      // exited cleanly given a few ticks; only the price guard survives
-      // here, catching markets with a true gap below bestBid (no bid
-      // within stopLossThreshold) where the engine would be permanently
-      // held-by-floor and forced to crystallise the maximum loss at
-      // pre-event FAK.
+      // each Phase-2 FAK fills what the matching engine can clear above
+      // the safety floor, and remaining inventory carries to the next
+      // 5 s tick. The size guard rejected ~85% of candidates that the
+      // engine would have exited cleanly given a few ticks; only the
+      // price guard survives here, catching markets with a true gap
+      // below bestBid (no bid within stopLossThreshold) where the
+      // engine would be permanently held-by-floor and forced to
+      // crystallise the maximum loss at pre-event FAK.
       const dumpCheckOneSide = (
         sideLabel: "yes" | "no",
         rawBids: ReadonlyArray<OrderbookLevel>,
@@ -2083,8 +2083,8 @@ export function createHttpRewardsAdapter({
       }
       log.debug({ activeBuyOrderCount: activeBuyOrders.size }, "scanner: fetched open BUY orders for dump check");
     } catch (err) {
-      // Non-fatal: fall back to uncorrected book. The runtime selectDumpPrice
-      // guard remains the last line of defence.
+      // Non-fatal: fall back to uncorrected book. The runtime Phase-2
+      // safety floor remains the last line of defence.
       log.warn({ error: err }, "scanner: failed to fetch open orders — dump check will use raw book");
     }
 

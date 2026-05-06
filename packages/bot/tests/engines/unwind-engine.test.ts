@@ -455,17 +455,19 @@ describe("unwind-engine decision logic", () => {
     await engine.stop();
   });
 
-  it("execution-price guard: thin top-of-book + deep stub — FAK refused, no order posted", async () => {
+  it("execution-price guard: thin top-of-book + deep stub — FAK signs at floor, exchange refuses fills", async () => {
     // Galatasaray-style book: a wisp of liquidity at a fair price followed
-    // by a thick stub at $0.01. Without the guard, a forced FAK would set
+    // by a thick stub at $0.01. Without the floor, a forced FAK could set
     // its limit at the stub and sweep the entire book, clearing at ~$0.10
-    // (98% loss) — that's the whole reason the guard exists.
+    // (98% loss) — that's the whole reason the floor exists.
     //
     // Position: 10 tokens at avgFillPrice $0.50.
-    // stopLoss 0.05, slippage 0.10 → safetyFloor = 0.50 × 0.85 = $0.425.
+    // stopLoss 0.05, slippage 0.10 → safetyFloor = 0.50 × 0.85 = $0.425
+    // → ceilToTick = $0.43.
     // Book: 2 tokens @ $0.40 (top) + 100 tokens @ $0.01 (deep stub).
-    // selectDumpPrice on forced path uses floor=0 → dumpPrice = $0.01.
-    // VW-avg over 10 = (2×0.40 + 8×0.01) / 10 = $0.088. < $0.425 → REFUSE.
+    // FAK is signed at $0.43; the matching engine refuses to fill against
+    // the $0.40 and $0.01 bids (both below limit). matchedSize = 0; the
+    // engine retries on the next tick.
     const bus = new EventEmitter<BotEvents>();
     const store = makeStore(makePosition({ avgFillPrice: 0.5, size: 10 }));
     const log = makeLog();
@@ -480,8 +482,20 @@ describe("unwind-engine decision logic", () => {
       asks: [{ price: 0.55, size: 500 }],
       timestamp: new Date(),
     }));
-    const postOrder = vi.fn();
-    const signOrder = vi.fn(async () => signedOrder());
+    // Simulate exchange rejecting the FAK because every bid is below the
+    // SELL's limit price.
+    const postOrder = vi.fn(async () => ({
+      orderId: "fak_held_floor_guard",
+      status: "refused",
+      makingAmount: 0,
+      takingAmount: 0,
+      transactionsHashes: [],
+    }));
+    let signedReq: { tokenId: string; side: string; price: number } | undefined;
+    const signOrder = vi.fn(async (req: { tokenId: string; side: string; price: number }) => {
+      signedReq = req;
+      return signedOrder();
+    });
     const notify = vi.fn(async () => {});
 
     const dumped = vi.fn();
@@ -508,9 +522,11 @@ describe("unwind-engine decision logic", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    // The guard rejects before signing — neither sign nor post is called.
-    expect(signOrder).not.toHaveBeenCalled();
-    expect(postOrder).not.toHaveBeenCalled();
+    // FAK is signed at the safety floor (ceilToTick'd), posted, and the
+    // exchange refuses every bid (all below limit). No dump emitted.
+    expect(signedReq).toBeDefined();
+    expect(signedReq!.price).toBeCloseTo(0.43, 5);
+    expect(postOrder).toHaveBeenCalledTimes(1);
     expect(dumped).not.toHaveBeenCalled();
     // First failure stays silent (10-failure throttle on the operator alert).
     expect(errorNotifyCalls(notify)).toHaveLength(0);
@@ -777,12 +793,12 @@ describe("unwind-engine decision logic", () => {
     await engine.stop();
   });
 
-  it("sub-minimum position + book below floor: held by floor (still safe, not silently stuck)", async () => {
+  it("sub-minimum position + book below floor: FAK signs at floor, fills 0 (still safe)", async () => {
     // Same setup as above but with a hostile book (bestBid below safety
-    // floor). The force-FAK path STILL applies the safety-floor invariant.
-    // selectDumpPrice refuses, fakHeldByFloor streak counts up, and the
-    // operator gets the `⏸️ FAK held` alert after 3 ticks. No catastrophic
-    // sub-minimum dump.
+    // floor). The new design always signs the FAK at floor — the
+    // exchange enforces the limit and refuses any fill below it, so
+    // the order returns matchedSize=0 and we retry next tick. Capital
+    // stays safe because the FAK *cannot* fill below the floor.
     const bus = new EventEmitter<BotEvents>();
     const store = makeStore(
       makePosition({
@@ -795,7 +811,8 @@ describe("unwind-engine decision logic", () => {
     );
     const log = makeLog();
 
-    // Floor = 0.4 × 0.85 = 0.34. bestBid 0.30 < 0.34 → refuse.
+    // Floor = 0.4 × (1 − 0.05 − 0.10) = 0.34. bestBid 0.30 < 0.34 →
+    // exchange returns 0 fills.
     const getOrderbook = vi.fn(async () => ({
       marketId: MARKET_ID,
       tokenId: TOKEN_ID,
@@ -804,7 +821,16 @@ describe("unwind-engine decision logic", () => {
       timestamp: new Date(),
     }));
     const signOrder = vi.fn(async () => signedOrder());
-    const postOrder = vi.fn();
+    // Simulate the matching engine refusing the FAK (no qualifying bids
+    // ≥ limit). The bot's response interpreter logs and returns; no
+    // dump event emitted.
+    const postOrder = vi.fn(async () => ({
+      orderId: "fak_held_floor",
+      status: "refused",
+      makingAmount: 0,
+      takingAmount: 0,
+      transactionsHashes: [],
+    }));
     const notify = vi.fn(async () => {});
 
     const engine = createUnwindEngine({
@@ -823,20 +849,22 @@ describe("unwind-engine decision logic", () => {
 
     await engine.start();
 
-    // Tick 1, 2, 3 — silent until threshold.
+    // Three ticks — FAK signed each time, all rejected by the floor.
     for (let i = 0; i < 3; i++) {
       await vi.advanceTimersByTimeAsync(50);
       await Promise.resolve();
       await Promise.resolve();
     }
 
-    // No FAK was signed (held by floor).
-    expect(signOrder).not.toHaveBeenCalled();
-    expect(postOrder).not.toHaveBeenCalled();
-    // Operator alert fires once after 3 refusals.
-    const errors = errorNotifyCalls(notify);
-    expect(errors).toHaveLength(1);
-    expect(errors[0]!).toMatch(/FAK held/);
+    // FAK signed every tick at floor 0.34; never fills (no bid ≥ 0.34).
+    expect(signOrder).toHaveBeenCalled();
+    const callPrices = (signOrder.mock.calls as unknown as Array<[{ price: number }]>).map(
+      ([req]) => req.price,
+    );
+    for (const price of callPrices) {
+      expect(price).toBeCloseTo(0.34, 5);
+    }
+    expect(postOrder).toHaveBeenCalled();
 
     await engine.stop();
   });
@@ -1622,7 +1650,12 @@ describe("unwind-engine: FAK safety floor invariants", () => {
     expect(signed!).toBeCloseTo(0.45, 5);
   });
 
-  it("bestBid one tick BELOW the floor: refused, no FAK signed", async () => {
+  it("bestBid one tick BELOW the floor: signs FAK at floor (matching engine rejects fills below)", async () => {
+    // The matching engine enforces the SELL limit, so signing at floor
+    // when bestBid < floor is safe — no fills happen, and we retry next
+    // tick. The earlier "refuse pre-flight" path was retired because
+    // the passive fallback it activated landed below the floor in deep
+    // spikes (zone-edge floats with mid).
     const signed = await signedFakPrice({
       avgFillPrice: 0.5,
       stopLossThreshold: 0.05,
@@ -1630,10 +1663,11 @@ describe("unwind-engine: FAK safety floor invariants", () => {
       bids: [{ price: 0.44, size: 1 }, { price: 0.01, size: 1000 }],
       trigger: "pre_event",
     });
-    expect(signed).toBeUndefined();
+    expect(signed).toBeDefined();
+    expect(signed!).toBeCloseTo(0.45, 5);
   });
 
-  it("bestBid one tick ABOVE the floor: proceeds, signs at floor (worstBid below)", async () => {
+  it("bestBid one tick ABOVE the floor: signs at floor (worstBid below floor)", async () => {
     const signed = await signedFakPrice({
       avgFillPrice: 0.5,
       stopLossThreshold: 0.05,
@@ -1645,7 +1679,12 @@ describe("unwind-engine: FAK safety floor invariants", () => {
     expect(signed!).toBeCloseTo(0.45, 5);
   });
 
-  it("worstBid above the floor: signs at worstBid (not the floor)", async () => {
+  it("worstBid above the floor: still signs at floor (always — no worstBid sweep)", async () => {
+    // The new design pins the FAK limit at floor regardless of how
+    // generous the visible book looks. Bids above floor still match
+    // (the limit lets them through), but the limit is never lowered
+    // to walk down to a deeper bid; that walk-down is exactly what
+    // the catastrophic flash-crash sweep used to do.
     const signed = await signedFakPrice({
       avgFillPrice: 0.5,
       stopLossThreshold: 0.05,
@@ -1654,12 +1693,16 @@ describe("unwind-engine: FAK safety floor invariants", () => {
       trigger: "pre_event",
     });
     expect(signed).toBeDefined();
-    expect(signed!).toBeCloseTo(0.46, 5);
+    // Floor = 0.5 × 0.85 = 0.425 → ceilToTick(0.425, 0.01) = 0.43.
+    expect(signed!).toBeCloseTo(0.43, 5);
   });
 
   // ── C. Same floor across all trigger paths ──────────────────────
   for (const trigger of ["pre_event", "fallback", "market_removed", "panic"] as const) {
     it(`trigger=${trigger}: same floor formula produces same signed price`, async () => {
+      // Floor = 0.5 × (1 − 0.05 − 0.10) = 0.425 → ceilToTick(.., 0.01) = 0.43.
+      // Exchange will match the 0.45 bid against this 0.43 limit (0.45 ≥ 0.43)
+      // so the order fills cleanly across all four trigger paths.
       const signed = await signedFakPrice({
         avgFillPrice: 0.5,
         stopLossThreshold: 0.05,
@@ -1668,7 +1711,7 @@ describe("unwind-engine: FAK safety floor invariants", () => {
         trigger,
       });
       expect(signed).toBeDefined();
-      expect(signed!).toBeCloseTo(0.45, 5);
+      expect(signed!).toBeCloseTo(0.43, 5);
       expect(signed!).toBeGreaterThanOrEqual(0.425 - 1e-9);
     });
   }
@@ -1693,7 +1736,9 @@ describe("unwind-engine: FAK safety floor invariants", () => {
   });
 
   // ── E. Zero-tolerance config ────────────────────────────────────
-  it("zero stopLoss + zero slippage: refuses any FAK below entry price", async () => {
+  it("zero stopLoss + zero slippage: signs FAK at entry — exchange rejects sub-entry bids", async () => {
+    // Floor = entry. Bids below entry never match; the FAK fills 0 and
+    // we retry next tick. No fills below entry can ever happen.
     const signed = await signedFakPrice({
       avgFillPrice: 0.5,
       stopLossThreshold: 0,
@@ -1701,7 +1746,8 @@ describe("unwind-engine: FAK safety floor invariants", () => {
       bids: [{ price: 0.49, size: 100 }],
       trigger: "pre_event",
     });
-    expect(signed).toBeUndefined();
+    expect(signed).toBeDefined();
+    expect(signed!).toBeCloseTo(0.5, 5);
   });
 
   it("zero stopLoss + zero slippage: proceeds when bestBid = entry", async () => {
@@ -1727,6 +1773,86 @@ describe("unwind-engine: FAK safety floor invariants", () => {
     });
     expect(signed).toBeDefined();
     expect(signed!).toBeCloseTo(0.425, 5);
+  });
+
+  // ── G. Multi-tick retry on hostile book ─────────────────────────
+  // The most important behavioural guarantee of the new design: when
+  // stop-loss trips and the bid book stays below the safety floor, the
+  // engine retries the FAK at the same floor on every tick. It NEVER
+  // falls back to a passive-at-zone-edge (which used to fill below the
+  // floor in spikes), and the limit price never drifts down.
+  it("hostile book persists: signs FAK at the SAME floor every tick", async () => {
+    // Force panic by walking the book at avgFillPrice 0.5 with stopLoss
+    // 0.05 → panicFloor = 0.475; bestBid 0.40 < 0.475 → panic. Safety
+    // floor = 0.5 × (1 − 0.05 − 0.10) = 0.425 → ceilToTick(0.01) = 0.43.
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makePosition({
+        avgFillPrice: 0.5,
+        size: 100,
+        firstFilledAt: new Date(),
+      }),
+      // No event time → panic is the only trigger active.
+      { eventStartTime: null },
+    );
+    const log = makeLog();
+
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [{ price: 0.40, size: 1000 }],
+      asks: [{ price: 0.55, size: 500 }],
+      timestamp: new Date(),
+    }));
+    // Matching engine refuses every tick (no qualifying bid ≥ 0.43).
+    const postOrder = vi.fn(async () => ({
+      orderId: "fak_held_retry",
+      status: "refused",
+      makingAmount: 0,
+      takingAmount: 0,
+      transactionsHashes: [],
+    }));
+    const signedPrices: number[] = [];
+    const signOrder = vi.fn(async (req: { price: number }) => {
+      signedPrices.push(req.price);
+      return signedOrder();
+    });
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.05,
+      maxDumpSlippage: 0.10,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 365 * 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    // Five ticks — every one should sign at the same floor.
+    for (let i = 0; i < 5; i++) {
+      await vi.advanceTimersByTimeAsync(50);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+
+    expect(signedPrices.length).toBeGreaterThanOrEqual(3);
+    for (const price of signedPrices) {
+      expect(price).toBeCloseTo(0.43, 5);
+    }
+    // Operator gets exactly ONE telegram for the trigger; subsequent
+    // refused FAKs stay silent (the cockpit shows the state).
+    const triggerCalls = (notify.mock.calls as unknown as Array<[string]>)
+      .map(([msg]) => msg)
+      .filter((msg) => msg.includes("FAK triggered"));
+    expect(triggerCalls).toHaveLength(1);
+
+    await engine.stop();
   });
 });
 
@@ -1912,12 +2038,12 @@ describe("unwind-engine — NO position handling", () => {
     await engine.stop();
   });
 
-  it("Phase 2 FAK on NO position: refuses to dump when NO bestBid is below the slippage floor", async () => {
+  it("Phase 2 FAK on NO position: signs at floor when NO bestBid is below the floor (matching engine refuses fills)", async () => {
     // Same setup, but pre-event timeout fires (forcing FAK) AND the NO
     // book is even thinner — bestBid 0.20 is below the safety floor
-    // 0.34. selectDumpPrice returns proceed:false; nothing is signed.
-    // The FAK held alert path is exercised after enough consecutive
-    // refusals (default 3); we just verify the immediate refusal here.
+    // 0.34. New design always signs at the floor; the matching engine
+    // enforces the limit and refuses to fill against the 0.20 bid.
+    // Capital stays safe: the FAK *cannot* match any bid below floor.
     const bus = new EventEmitter<BotEvents>();
     const store = makeStore(
       makeNoPosition({ avgFillPrice: 0.4, size: 100 }),
@@ -1933,8 +2059,18 @@ describe("unwind-engine — NO position handling", () => {
       timestamp: new Date(),
     }));
 
-    const signOrder = vi.fn(async () => signedOrder());
-    const postOrder = vi.fn();
+    let signedReq: { tokenId: string; side: string; price: number } | undefined;
+    const signOrder = vi.fn(async (req: { tokenId: string; side: string; price: number }) => {
+      signedReq = req;
+      return signedOrder();
+    });
+    const postOrder = vi.fn(async () => ({
+      orderId: "no_fak_held",
+      status: "refused",
+      makingAmount: 0,
+      takingAmount: 0,
+      transactionsHashes: [],
+    }));
     const notify = vi.fn(async () => {});
 
     const engine = createUnwindEngine({
@@ -1957,9 +2093,11 @@ describe("unwind-engine — NO position handling", () => {
     await Promise.resolve();
 
     expect(getOrderbook).toHaveBeenCalledWith(NO_TOKEN_ID);
-    // Refused — nothing signed, nothing posted. Position holds.
-    expect(signOrder).not.toHaveBeenCalled();
-    expect(postOrder).not.toHaveBeenCalled();
+    // FAK signed at floor 0.34, posted, exchange rejects (no bids ≥ 0.34).
+    expect(signedReq).toBeDefined();
+    expect(signedReq!.tokenId).toBe(NO_TOKEN_ID);
+    expect(signedReq!.side).toBe("SELL");
+    expect(signedReq!.price).toBeCloseTo(0.34, 5);
 
     await engine.stop();
   });
