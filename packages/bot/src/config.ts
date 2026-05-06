@@ -74,8 +74,8 @@ export const config: Config = {
 
   // ─── Order Sizing ────────────────────────────────────────────────
   orderSizing: {
-    totalCapital: 25000,
-    bypassMinOrderSizeCheck: false,
+    totalCapital: 100,
+    bypassMinOrderSizeCheck: true,
     // Allow up to 25% size drift before cancelling + replacing an order.
     // Absorbs allocatedCapital oscillations (active-set ±1 market ≈ 7% swing).
     orderSizingTolerancePct: 0.1,
@@ -133,6 +133,14 @@ export const config: Config = {
       "rugby", "ufc", "formula1", "ice-hockey",
       "racing", "rodeo", "boxing",
     ],
+
+    // Scanner category gate. "sports" applies the slug filter above (one API
+    // call per slug, results dedup'd by conditionId). "all" skips the filter
+    // and makes a single unfiltered call to /rewards/markets/multi, returning
+    // every reward-eligible market regardless of category. Dashboard-tunable.
+    // Default "sports" preserves the bot's original LP-time-bounded-event
+    // strategy and matches operator expectation on first deploy.
+    scannerMode: "sports",
 
     // Skip markets whose event starts within this many hours. 8h gives a
     // window to accumulate rewards while staying well clear of pre-game

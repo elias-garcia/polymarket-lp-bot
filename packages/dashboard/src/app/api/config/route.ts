@@ -117,6 +117,14 @@ export async function POST(request: Request): Promise<Response> {
         // so the column stays empty for new rows. The bot's config-loader
         // ignores this column regardless of value.
         allowedTagSlugs: null,
+        // Scanner mode toggle — null falls back to the bot's hardcoded
+        // default ("sports") in the loader. Defensive normalisation rejects
+        // bad strings here as well as in the bot, but the bot's
+        // validateConfig is the authoritative gate.
+        scannerMode:
+          body.scannerMode === "sports" || body.scannerMode === "all"
+            ? body.scannerMode
+            : null,
         skipMarketsStartingWithinHours: body.skipMarketsStartingWithinHours != null
           ? String(body.skipMarketsStartingWithinHours) : null,
         absentScanTolerance: body.absentScanTolerance != null

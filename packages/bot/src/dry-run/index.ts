@@ -132,7 +132,11 @@ async function main(): Promise<void> {
     clobAdapter: dryRunClob,
     gammaAdapter,
     minRatePerDay: config.rewardScanner.minRatePerDay,
-    allowedTagSlugs: config.rewardScanner.allowedTagSlugs,
+    // Mirror src/index.ts: mode "all" → empty slug list (one unfiltered call).
+    allowedTagSlugs:
+      config.rewardScanner.scannerMode === "all"
+        ? []
+        : config.rewardScanner.allowedTagSlugs,
     skipMarketsStartingWithinMs: config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,
     bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
     depthShieldMultiplier: config.lp.depthShieldMultiplier,

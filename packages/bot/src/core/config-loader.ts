@@ -55,6 +55,18 @@ function validateConfig(config: Config): void {
       `to 0 instead.`,
     );
   }
+  // Scanner mode is stored as plain text (no DB enum) so unknown strings can
+  // make it as far as runtime if a hand-edited row slips them in. Reject at
+  // boot rather than silently coerce — adapter-wiring downstream depends on
+  // this being one of the two allowed values.
+  const m = config.rewardScanner.scannerMode;
+  if (m !== "sports" && m !== "all") {
+    throw new Error(
+      `Invalid rewardScanner.scannerMode: ${String(m)} (must be "sports" or "all"). ` +
+      `"sports" applies the hardcoded allowedTagSlugs filter; "all" passes no slug ` +
+      `filter to the rewards API. Update the bot_config row or src/config.ts.`,
+    );
+  }
 }
 
 /**
@@ -147,6 +159,10 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
       hysteresisMarginPct:          row.hysteresisMarginPct !== null
                                       ? n(row.hysteresisMarginPct)
                                       : defaults.rewardScanner.hysteresisMarginPct,
+      // Scanner category gate: null in DB → use hardcoded default ("sports").
+      // Cast at the boundary; validateConfig below catches any non-{sports,all}
+      // value before it propagates further.
+      scannerMode:                  (row.scannerMode ?? defaults.rewardScanner.scannerMode) as "sports" | "all",
     },
 
     // Infrastructure fields are never stored in the DB — always use hardcoded values.
@@ -184,6 +200,7 @@ export function configToDbInsert(config: Config): BotConfigInsert {
     // allowedTagSlugs is hardcoded in config.ts — write null so the column
     // is empty for new rows (the loader never reads it anyway).
     allowedTagSlugs:               null,
+    scannerMode:                   config.rewardScanner.scannerMode,
     skipMarketsStartingWithinHours: s(config.rewardScanner.skipMarketsStartingWithinHours),
     absentScanTolerance:            config.rewardScanner.absentScanTolerance,
     hysteresisMarginPct:            s(config.rewardScanner.hysteresisMarginPct),

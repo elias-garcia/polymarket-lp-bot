@@ -38,6 +38,7 @@ function validRow(overrides: Partial<BotConfigRow> = {}): BotConfigRow {
     minRatePerDay: "13",
     maxActiveMarkets: 12,
     allowedTagSlugs: null,
+    scannerMode: "sports",
     skipMarketsStartingWithinHours: "336",
     absentScanTolerance: 3,
     hysteresisMarginPct: "50",
@@ -130,5 +131,57 @@ describe("mergeDbConfig validation: depthShieldTolerancePct", () => {
     // but still has to validate. A future commit that puts a bad default
     // into src/config.ts would otherwise silently ship.
     expect(() => mergeDbConfig(defaults, null)).not.toThrow();
+  });
+});
+
+describe("mergeDbConfig validation: scannerMode", () => {
+  it('accepts "sports" and resolves rewardScanner.scannerMode to it', () => {
+    const cfg = mergeDbConfig(defaults, validRow({ scannerMode: "sports" }));
+    expect(cfg.rewardScanner.scannerMode).toBe("sports");
+  });
+
+  it('accepts "all" and resolves rewardScanner.scannerMode to it', () => {
+    const cfg = mergeDbConfig(defaults, validRow({ scannerMode: "all" }));
+    expect(cfg.rewardScanner.scannerMode).toBe("all");
+  });
+
+  it("falls back to the hardcoded default when null", () => {
+    // Legacy rows that pre-date the column read as null. The loader must
+    // pick up the bot's hardcoded default rather than throwing or silently
+    // selecting some other mode.
+    const cfg = mergeDbConfig(defaults, validRow({ scannerMode: null }));
+    expect(cfg.rewardScanner.scannerMode).toBe(defaults.rewardScanner.scannerMode);
+  });
+
+  it("rejects unknown mode strings", () => {
+    // Plain text column with no DB CHECK constraint, so any string can land
+    // here via direct SQL. validateConfig is the authoritative gate.
+    expect(() => mergeDbConfig(defaults, validRow({ scannerMode: "politics" })))
+      .toThrow(/scannerMode/);
+    expect(() => mergeDbConfig(defaults, validRow({ scannerMode: "" })))
+      .toThrow(/scannerMode/);
+    expect(() => mergeDbConfig(defaults, validRow({ scannerMode: "All" }))) // case-sensitive
+      .toThrow(/scannerMode/);
+  });
+
+  it("error message mentions both the offending value and the allowed set", () => {
+    let captured: Error | undefined;
+    try {
+      mergeDbConfig(defaults, validRow({ scannerMode: "crypto" }));
+    } catch (err) {
+      captured = err as Error;
+    }
+    expect(captured).toBeDefined();
+    expect(captured!.message).toContain("crypto");
+    expect(captured!.message).toContain("sports");
+    expect(captured!.message).toContain("all");
+  });
+
+  it("hardcoded default is a valid mode (defends against bad commits)", () => {
+    // src/config.ts is supposed to ship "sports". A future commit that
+    // typos the default would otherwise silently ship — the no-row boot
+    // path runs validateConfig on defaults and would catch it.
+    const cfg = mergeDbConfig(defaults, null);
+    expect(["sports", "all"]).toContain(cfg.rewardScanner.scannerMode);
   });
 });

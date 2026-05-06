@@ -33,6 +33,10 @@ type ConfigRow = {
   minRatePerDay: string;
   maxActiveMarkets: number | null;
   // allowedTagSlugs is hardcoded in the bot's config.ts — not a runtime knob.
+  // scannerMode flips between using that hardcoded slug filter ("sports") and
+  // querying every reward market with no filter ("all"). Stored as plain
+  // string and round-tripped to the bot_config row's `scanner_mode` column.
+  scannerMode: "sports" | "all" | null;
   skipMarketsStartingWithinHours: string | null;
   absentScanTolerance: number | null;
   hysteresisMarginPct: string | null;
@@ -69,6 +73,7 @@ const EMPTY: ConfigRow = {
   fastScanIntervalMs: null,
   minRatePerDay: "",
   maxActiveMarkets: null,
+  scannerMode: null,
   skipMarketsStartingWithinHours: null,
   absentScanTolerance: null,
   hysteresisMarginPct: null,
@@ -301,6 +306,12 @@ export function SettingsView(): React.JSX.Element {
     pos("fastScanIntervalMs",          form.fastScanIntervalMs,          "Fast scan interval");
     pos("minRatePerDay",               form.minRatePerDay,               "Min rate per day");
     gte("maxActiveMarkets",            form.maxActiveMarkets,  1,        "Max active markets");
+    // scannerMode is a select with two valid values. Defends against the
+    // form ever holding a stale value from a different schema or a hand-
+    // crafted POST.
+    if (form.scannerMode !== null && form.scannerMode !== "sports" && form.scannerMode !== "all") {
+      errs["scannerMode"] = "Scanner mode must be 'sports' or 'all'";
+    }
     gte("skipMarketsStartingWithinHours", form.skipMarketsStartingWithinHours, 0, "Skip markets starting within");
     gte("absentScanTolerance",         form.absentScanTolerance, 1,      "Absent scan tolerance");
     range("hysteresisMarginPct",       form.hysteresisMarginPct, 0, 100, "Hysteresis margin");
@@ -529,6 +540,29 @@ export function SettingsView(): React.JSX.Element {
 
         {/* Reward Scanner */}
         <Section title="Reward scanner">
+          <Field
+            label="Scanner mode"
+            hint={
+              "Sports — restrict the candidate pool to the bot's hardcoded " +
+              "sports/esports tag list (one rewards-API call per slug). " +
+              "Default; matches the original strategy of LP'ing time-bounded " +
+              "events. All — drop the tag filter and consider every reward-" +
+              "eligible market on Polymarket. Downstream filters (no_event_" +
+              "schedule, deadline checks) still cull markets that lack a " +
+              "settlement time. Switch to All to widen the candidate pool " +
+              "when sports are quiet."
+            }
+            error={errors["scannerMode"]}
+          >
+            <select
+              className={inputCls}
+              value={form.scannerMode ?? "sports"}
+              onChange={(e) => setForm({ ...form, scannerMode: e.target.value as "sports" | "all" })}
+            >
+              <option value="sports">sports</option>
+              <option value="all">all</option>
+            </select>
+          </Field>
           <Field
             label="Poll interval (ms)"
             hint="How often the reward scanner checks Polymarket for new or updated reward markets."

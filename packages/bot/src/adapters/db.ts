@@ -135,6 +135,11 @@ export type BotConfigRow = {
   maxActiveMarkets: number;
   /** Raw JSON string (array of tag slugs) or null. */
   allowedTagSlugs: string | null;
+  /**
+   * Scanner category gate: "sports" or "all". Null → fall back to default.
+   * Validated at boot by config-loader (rejects unknown strings).
+   */
+  scannerMode: string | null;
   skipMarketsStartingWithinHours: string | null;
   absentScanTolerance: number | null;
   hysteresisMarginPct: string | null;
@@ -878,6 +883,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         minRatePerDay: r.minRatePerDay,
         maxActiveMarkets: r.maxActiveMarkets,
         allowedTagSlugs: r.allowedTagSlugs ?? null,
+        scannerMode: r.scannerMode ?? null,
         skipMarketsStartingWithinHours: r.skipMarketsStartingWithinHours ?? null,
         absentScanTolerance: r.absentScanTolerance ?? null,
         hysteresisMarginPct: r.hysteresisMarginPct ?? null,
@@ -905,6 +911,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           minRatePerDay: cfg.minRatePerDay,
           maxActiveMarkets: cfg.maxActiveMarkets,
           allowedTagSlugs: cfg.allowedTagSlugs ?? null,
+          scannerMode: cfg.scannerMode ?? null,
           skipMarketsStartingWithinHours: cfg.skipMarketsStartingWithinHours ?? null,
           absentScanTolerance: cfg.absentScanTolerance ?? null,
           hysteresisMarginPct: cfg.hysteresisMarginPct ?? null,

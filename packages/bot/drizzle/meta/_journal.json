@@ -15,6 +15,13 @@
       "when": 1778035070226,
       "tag": "0001_high_raza",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1778069577628,
+      "tag": "0002_red_gravity",
+      "breakpoints": true
     }
   ]
 }

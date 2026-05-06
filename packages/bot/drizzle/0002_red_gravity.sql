@@ -1,0 +1,1 @@
+ALTER TABLE "bot_config" ADD COLUMN "scanner_mode" text;

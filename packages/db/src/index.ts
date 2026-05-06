@@ -631,6 +631,14 @@ export const botConfig = pgTable("bot_config", {
   maxActiveMarkets: integer("max_active_markets").notNull(),
   /** JSON array of tag slug strings, e.g. ["sports","esports"]. Null = no filter. */
   allowedTagSlugs: text("allowed_tag_slugs"),
+  /**
+   * Scanner category gate: "sports" applies the hardcoded allowedTagSlugs
+   * filter, "all" skips the filter and queries every reward-eligible market.
+   * Null → fall back to the hardcoded default ("sports"). Stored as text
+   * (no enum) so adding a future mode doesn't require a migration; runtime
+   * validation in config-loader rejects unknown values at boot.
+   */
+  scannerMode: text("scanner_mode"),
   skipMarketsStartingWithinHours: numeric("skip_markets_starting_within_hours"),
   absentScanTolerance: integer("absent_scan_tolerance"),
   maxMakerFeeBps: integer("max_maker_fee_bps"),

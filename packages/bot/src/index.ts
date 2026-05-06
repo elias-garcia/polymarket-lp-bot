@@ -284,7 +284,14 @@ async function main(): Promise<void> {
     clobAdapter,
     gammaAdapter,
     minRatePerDay: config.rewardScanner.minRatePerDay,
-    allowedTagSlugs: config.rewardScanner.allowedTagSlugs,
+    // scannerMode === "sports" → use the hardcoded slug list (one rewards-API
+    // call per slug, dedup'd). scannerMode === "all" → pass empty array, which
+    // makes the adapter issue one unfiltered call returning every reward
+    // market regardless of category.
+    allowedTagSlugs:
+      config.rewardScanner.scannerMode === "all"
+        ? []
+        : config.rewardScanner.allowedTagSlugs,
     skipMarketsStartingWithinMs: config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,
     bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
     depthShieldMultiplier: config.lp.depthShieldMultiplier,

@@ -189,8 +189,37 @@ export type RewardScannerConfig = {
    *               "hockey", "esports", "politics", "crypto", "science".
    * Empty array = no tag filter (all reward-eligible markets).
    * Example: ["sports", "esports"] — only sports and esports markets.
+   *
+   * NOTE — these slugs are the *menu* of categories the bot is willing to
+   * quote when running in `scannerMode === "sports"`. The actual list passed
+   * to the rewards API at runtime is determined by `scannerMode`:
+   *   • "sports" → these slugs (a tag_slug query per slug, dedup'd)
+   *   • "all"    → empty array (one unfiltered call, every reward market)
+   * The slug list itself is hardcoded in src/config.ts and isn't dashboard-
+   * editable; operators flip categories on/off via the mode toggle.
    */
   allowedTagSlugs: string[];
+  /**
+   * Scanner category gate.
+   *
+   *   • "sports" — restrict the candidate pool to the categories listed in
+   *                `allowedTagSlugs` (one rewards-API call per slug, dedup'd).
+   *                Default. Matches the bot's original strategy of LP'ing
+   *                time-bounded sports/esports markets where every market
+   *                has a `game_start_time` and a clear unwind deadline.
+   *   • "all"    — query the rewards API once with no `tag_slug` filter,
+   *                returning every reward-eligible market regardless of
+   *                category. Politics/crypto/weather markets typically lack
+   *                `game_start_time` and are filtered downstream by
+   *                `no_event_schedule`, but markets with an `endDateIso`
+   *                (e.g. season-winner outright bets) survive and may be
+   *                LP'd. Use this when you want maximum candidate breadth.
+   *
+   * The toggle drives the slug-vs-no-slug decision at adapter wire-up time.
+   * The hardcoded slug list (`allowedTagSlugs` above) is consulted only when
+   * mode is "sports".
+   */
+  scannerMode: "sports" | "all";
   /**
    * Skip markets whose event starts within this many hours from now.
    * Prevents adding a market that will be removed on the next scanner cycle
