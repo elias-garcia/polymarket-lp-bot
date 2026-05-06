@@ -399,9 +399,6 @@ export function MarketsView() {
                             </span>
                           )}
                         </DetailTooltip>
-                        <span className="block text-sm text-muted-foreground/60 font-mono mt-0.5">
-                          {c.marketId.slice(0, 10)}…
-                        </span>
                       </td>
 
                       {/* Rate/day */}

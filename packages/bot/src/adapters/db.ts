@@ -296,6 +296,7 @@ export type DbAdapter = {
       outcome: string;
       outcomeDetail?: string | null;
       eventStartTime?: string | null;
+      eventSlug?: string | null;
       minOrderSize?: number | null;
       volume24h?: number;
       // Trade-derived metrics — null when the market was pre-filtered before
@@ -792,6 +793,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         outcome: string;
         outcomeDetail?: string | null;
         eventStartTime?: string | null;
+        eventSlug?: string | null;
         minOrderSize?: number | null;
         volume24h?: number;
         // Trade-derived metrics — null when the market was pre-filtered before
@@ -832,6 +834,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           outcome: c.outcome,
           outcomeDetail: c.outcomeDetail ?? null,
           eventStartTime: c.eventStartTime ?? null,
+          eventSlug: c.eventSlug ?? null,
           minOrderSize: c.minOrderSize ?? null,
           // volume24h stays NOT NULL in the schema — Phase 2 guarantees it.
           volume24h: String(c.volume24h ?? 0),

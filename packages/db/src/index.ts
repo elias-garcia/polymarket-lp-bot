@@ -478,6 +478,18 @@ export const scannerCandidates = pgTable(
     outcomeDetail: text("outcome_detail"),
     /** ISO 8601 event start time, if known (null for skipped markets or no-schedule markets). */
     eventStartTime: text("event_start_time"),
+    /**
+     * Polymarket event slug — the URL segment for the public market page:
+     *   https://polymarket.com/event/{eventSlug}
+     * Persisted on scanner_candidates (not just market_configs) so the
+     * dashboard can render a working hyperlink for SKIPPED rows too. Before
+     * this column existed, the dashboard LEFT-JOINed against market_configs
+     * for the slug, which silently dropped to NULL for everything that
+     * never made it into the active set — every skipped market lost its
+     * link. Nullable because pre-existing rows pre-date the column and
+     * because some markets genuinely have no slug.
+     */
+    eventSlug: text("event_slug"),
     /** Minimum order size in tokens required to earn rewards (from rewards_min_size). */
     minOrderSize: integer("min_order_size"),
     /** 24-hour USDC trading volume from rewards API (two-sided; diagnostic only). */

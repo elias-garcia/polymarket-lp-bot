@@ -559,8 +559,8 @@ export function SettingsView(): React.JSX.Element {
               value={form.scannerMode ?? "sports"}
               onChange={(e) => setForm({ ...form, scannerMode: e.target.value as "sports" | "all" })}
             >
-              <option value="sports">sports</option>
-              <option value="all">all</option>
+              <option value="sports">Sports</option>
+              <option value="all">All</option>
             </select>
           </Field>
           <Field

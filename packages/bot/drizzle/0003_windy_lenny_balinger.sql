@@ -1,0 +1,1 @@
+ALTER TABLE "scanner_candidates" ADD COLUMN "event_slug" text;

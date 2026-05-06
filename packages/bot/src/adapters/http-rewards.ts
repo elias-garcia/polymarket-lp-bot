@@ -500,6 +500,17 @@ export type SkippedMarket = {
   /** ISO 8601 event start time from the CLOB market, if available. */
   eventStartTime?: string | null;
   /**
+   * Polymarket event slug for the public market page
+   * (`https://polymarket.com/event/{eventSlug}`). Persisted on every skip
+   * so the dashboard can render a working hyperlink for non-active rows
+   * too — previously the dashboard pulled the slug only from
+   * `market_configs` (active rows only), so every skipped market lost
+   * its link. Populated from the rewards-API `event_slug` (or
+   * `market_slug` fallback) on the `clobBaseSkip` path; absent on early
+   * preFilter rejections that never resolved CLOB metadata.
+   */
+  eventSlug?: string | null;
+  /**
    * For clob_failed: the specific failure message from the CLOB fetch
    * (e.g. "HTTP 404", "HTTP 503", "schema: neg_risk — Invalid", network timeout).
    * Shown as outcomeDetail in the dashboard so the source of each failure is

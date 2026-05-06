@@ -130,6 +130,7 @@ export function createRewardScannerEngine({
       outcome: string;
       outcomeDetail: string | null;
       eventStartTime: string | null;
+      eventSlug: string | null;
       minOrderSize: number | null;
       volume24h: number;
       // Trade-derived metrics: null when the market was rejected by preFilter
@@ -183,6 +184,7 @@ export function createRewardScannerEngine({
         outcome,
         outcomeDetail: null,
         eventStartTime: cfg.eventStartTime ?? null,
+        eventSlug: cfg.eventSlug ?? null,
         minOrderSize: cfg.minOrderSize,
         volume24h: cfg.volume24h,
         bidVol24h: cfg.bidVol24h,
@@ -225,6 +227,7 @@ export function createRewardScannerEngine({
           outcome: "active_absent",
           outcomeDetail: `absent from rewards API (${absentCount.toString()}/${tolerance.toString()} scans)`,
           eventStartTime: cfg.eventStartTime ?? null,
+          eventSlug: cfg.eventSlug ?? null,
           minOrderSize: cfg.minOrderSize,
           volume24h: cfg.volume24h,
           bidVol24h: cfg.bidVol24h,
@@ -304,6 +307,7 @@ export function createRewardScannerEngine({
         outcome: `skipped_${sk.reason}`,
         outcomeDetail,
         eventStartTime: sk.eventStartTime ?? null,
+        eventSlug: sk.eventSlug ?? null,
         minOrderSize: sk.minOrderSize ?? null,
         volume24h: sk.volume24h ?? 0,
         // sk.bidVol24h is populated when the skip ran through evaluate() (shield,

@@ -68,13 +68,15 @@ export async function GET(): Promise<Response> {
         sc.outcome,
         sc.outcome_detail,
         sc.event_start_time,
-        -- Pull eventSlug from market_configs rather than duplicating the
-        -- column on scanner_candidates — the scanner upserts both tables
-        -- in the same cycle so the slug is always in sync for active rows.
-        -- LEFT JOIN so a scanner row that never landed in market_configs
-        -- (e.g. market failed upstream checks after candidate insert) still
-        -- renders; the UI falls back to plain text when slug is null.
-        mc.event_slug,
+        -- Read the slug directly from scanner_candidates. Earlier this was
+        -- pulled from market_configs via LEFT JOIN, but market_configs only
+        -- contains ACTIVE markets — every skipped candidate (most rows in
+        -- "all" mode) lost its hyperlink to the Polymarket page. The
+        -- scanner now persists event_slug on every candidate row so this
+        -- works uniformly. COALESCE with the join keeps historical rows
+        -- (that pre-date the column on scanner_candidates) populated for
+        -- active markets.
+        COALESCE(sc.event_slug, mc.event_slug) AS event_slug,
         sc.min_order_size,
         COALESCE(sc.volume_24h, 0) AS volume_24h,
         sc.bid_vol_24h,
