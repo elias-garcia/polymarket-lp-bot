@@ -632,7 +632,7 @@ export const botConfig = pgTable("bot_config", {
   /** JSON array of tag slug strings, e.g. ["sports","esports"]. Null = no filter. */
   allowedTagSlugs: text("allowed_tag_slugs"),
   /**
-   * Scanner category gate: "sports" applies the hardcoded allowedTagSlugs
+   * Scanner category gate: "sports" applies the hardcoded sportsTagSlugs
    * filter, "all" skips the filter and queries every reward-eligible market.
    * Null → fall back to the hardcoded default ("sports"). Stored as text
    * (no enum) so adding a future mode doesn't require a migration; runtime

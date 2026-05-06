@@ -91,6 +91,10 @@ const OUTCOME_STYLES: Record<string, OutcomeStyle> = {
   skipped_incomplete_volume_data:  { label: "Vol Data Incomplete", variant: "outline", className: "text-amber-600 border-amber-400" },
   skipped_below_shield_floor:      { label: "Below Shield Floor",  variant: "outline", className: "text-orange-600 border-orange-400" },
   skipped_multi_outcome:           { label: "Multi-outcome", variant: "outline", className: "text-slate-500 border-slate-400" },
+  // Distinct from clob_failed (metadata) and shield_unsatisfiable (real
+  // depth verdict). Red border to draw the eye — transient HTTP/network
+  // issues are actionable, unlike depth-based rejections.
+  skipped_book_fetch_failed:       { label: "Book Fetch Failed", variant: "outline", className: "text-rose-600 border-rose-400" },
 };
 
 function getOutcomeStyle(outcome: string): OutcomeStyle {

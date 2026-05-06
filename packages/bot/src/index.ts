@@ -254,7 +254,7 @@ async function main(): Promise<void> {
 
   // ── 1a. Load config from DB (overlays hardcoded defaults) ─────────
   // Must happen BEFORE rewardsAdapter is created so it receives the
-  // user-configured values (minRatePerDay, allowedTagSlugs, capital, etc.)
+  // user-configured values (minRatePerDay, sportsTagSlugs, capital, etc.)
   // rather than the hardcoded defaults.
   // Chain and API config are infrastructure-only and never stored in the DB,
   // so chainAdapter and clobAdapter above are unaffected by this merge.
@@ -291,7 +291,7 @@ async function main(): Promise<void> {
     allowedTagSlugs:
       config.rewardScanner.scannerMode === "all"
         ? []
-        : config.rewardScanner.allowedTagSlugs,
+        : config.rewardScanner.sportsTagSlugs,
     skipMarketsStartingWithinMs: config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,
     bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
     depthShieldMultiplier: config.lp.depthShieldMultiplier,

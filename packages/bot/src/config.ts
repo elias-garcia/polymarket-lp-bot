@@ -126,7 +126,7 @@ export const config: Config = {
     // time and are filtered by `no_event_schedule` downstream anyway,
     // so allowing operators to add them via dashboard would just add
     // noise. To change the locked set, edit this constant.
-    allowedTagSlugs: [
+    sportsTagSlugs: [
       "soccer", "tennis", "nba", "nfl", "nhl", "mlb",
       "golf", "cricket", "mma", "baseball", "basketball",
       "football", "esports",

@@ -136,7 +136,7 @@ async function main(): Promise<void> {
     allowedTagSlugs:
       config.rewardScanner.scannerMode === "all"
         ? []
-        : config.rewardScanner.allowedTagSlugs,
+        : config.rewardScanner.sportsTagSlugs,
     skipMarketsStartingWithinMs: config.rewardScanner.skipMarketsStartingWithinHours * 60 * 60 * 1_000,
     bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
     depthShieldMultiplier: config.lp.depthShieldMultiplier,

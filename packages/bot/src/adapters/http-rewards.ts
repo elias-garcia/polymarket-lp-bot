@@ -471,7 +471,26 @@ export type SkippedMarket = {
     | "midpoint_out_of_range"
     | "thin_dump_book"
     | "incomplete_volume_data"
-    | "multi_outcome";
+    | "multi_outcome"
+    /**
+     * Distinct from `clob_failed` (which covers metadata fetch failures
+     * via getMarket) and `shield_unsatisfiable` (which is a real depth
+     * verdict). `book_fetch_failed` means we got the metadata + token IDs,
+     * tried POST /books for the YES token, and the call threw or returned
+     * nothing. Without a book, the shield walk falls back to "false" with
+     * zero depth — which historically masqueraded as `shield_unsatisfiable`
+     * and made the failure invisible. Surfacing it explicitly lets the
+     * dashboard distinguish "we don't know if depth is sufficient" from
+     * "we measured depth and it's insufficient."
+     */
+    | "book_fetch_failed";
+  /**
+   * For `book_fetch_failed`: the error message captured from the failing
+   * getOrderbook call. Mirrors `clobError` for the metadata path. Surfaced
+   * as `outcomeDetail` in the dashboard so operators can see whether the
+   * cause is HTTP 429, 503, schema parse failure, network timeout, etc.
+   */
+  bookFetchError?: string;
   /** For capital_too_low: the minimum order size required. */
   minOrderSize?: number;
   /** For capital_too_low: the minimum capitalPerMarket needed to trade this market. */
@@ -737,6 +756,15 @@ export function createHttpRewardsAdapter({
     clobError: string | undefined;
     bookData: BookData | undefined;
     /**
+     * Failure message from POST /books when bookData is undefined despite
+     * yesTokenId being known. Used by evaluate() to route the market to a
+     * `book_fetch_failed` skip with the cause attached as outcomeDetail
+     * instead of letting it silently land in `shield_unsatisfiable`.
+     * Distinct from `clobError` (metadata fetch failure) — present only
+     * when the metadata succeeded but the book call failed.
+     */
+    bookFetchError: string | undefined;
+    /**
      * Result of the 24h trade fetch.
      *   • `undefined`       → first-page fetch failed (data unavailable).
      *   • `{ complete: false, ... }` → pagination truncated by API offset
@@ -875,7 +903,7 @@ export function createHttpRewardsAdapter({
     activeBuyOrders: ReadonlyMap<string, { price: number; remainingSize: number }>,
     mode: ShieldGateMode,
   ): BuildResult {
-    const { market, clobMarket, clobError, bookData, trades24h } = snapshot;
+    const { market, clobMarket, clobError, bookData, bookFetchError, trades24h } = snapshot;
     // volume24h is guaranteed defined here — Phase 2 filtered markets without it.
     const volume24h = market.volume24h!;
     // Use clobMarket tickSize when available; fall back to 0.01 (most common on Polymarket).
@@ -1393,6 +1421,25 @@ export function createHttpRewardsAdapter({
         "Skipping market — cannot resolve YES/NO token IDs",
       );
       return { ok: false, skip: { ...clobBaseSkip, reason: "token_ids" } };
+    }
+
+    // Book-fetch failure short-circuit. If we have token IDs but the POST
+    // /books call failed during enrichment (slow scan) or the fast-tick
+    // refresh fallback failed, downstream depth/queue/shield computations
+    // would all collapse to 0 and falsely report `shield_unsatisfiable`.
+    // Surface the actual error reason so the dashboard can distinguish
+    // "we couldn't fetch the book" from "we measured the book and it's
+    // too thin" — operators need that signal to diagnose rate-limit /
+    // schema / network issues without grepping logs.
+    //
+    // Live-WS-fed fast scans (incumbent path with WS book present) never
+    // set `bookFetchError`, so this branch is exclusive to genuine HTTP
+    // failures.
+    if (bookFetchError !== undefined) {
+      return {
+        ok: false,
+        skip: { ...clobBaseSkip, reason: "book_fetch_failed", bookFetchError },
+      };
     }
 
     const mid = market.midpointPrice;
@@ -2121,14 +2168,25 @@ export function createHttpRewardsAdapter({
           // ── Stage 2: order book.
           // POST /books returns the full MERGED order book (both YES and NO token
           // orders unified), so a single fetch is sufficient.
+          //
+          // Captures the failure cause when getOrderbook throws so downstream
+          // can route the market to a distinct `book_fetch_failed` skip
+          // instead of letting it silently land in `shield_unsatisfiable`.
+          // The old `.catch(() => undefined)` swallowed every failure mode
+          // (HTTP 429/503, schema parse, network timeout) and made the cause
+          // invisible — operators saw "Shield (both)" with $0 depth and
+          // had no way to tell whether the depth was genuinely insufficient
+          // or the bot never got a book at all. See `book_fetch_failed`
+          // doc on SkippedMarket.
           let bookData: BookData | undefined;
+          let bookFetchError: string | undefined;
           const yesTokenId = market.yesTokenId ?? clobMarket?.yesTokenId;
           if (yesTokenId) {
-            const yesBook = await clobAdapter.getOrderbook(yesTokenId).catch(() => undefined);
-            bookData = yesBook ? { yesBook } : undefined;
-            // Diagnostic: log the raw bid levels returned by the CLOB for this market
-            // so we can verify the snapshot is complete (not just top-level).
-            if (yesBook) {
+            try {
+              const yesBook = await clobAdapter.getOrderbook(yesTokenId);
+              bookData = { yesBook };
+              // Diagnostic: log the raw bid levels returned by the CLOB for this market
+              // so we can verify the snapshot is complete (not just top-level).
               const allBids = yesBook.bids.map((b) => `${(b.price * 100).toFixed(0)}¢×${b.size.toFixed(2)}`);
               log.debug(
                 {
@@ -2139,6 +2197,17 @@ export function createHttpRewardsAdapter({
                   bids: allBids,
                 },
                 "scanner: CLOB book snapshot",
+              );
+            } catch (err: unknown) {
+              bookFetchError = err instanceof Error ? err.message : String(err);
+              log.warn(
+                {
+                  conditionId: market.conditionId,
+                  title: market.question,
+                  yesTokenId,
+                  error: bookFetchError,
+                },
+                "scanner: getOrderbook failed — market will be skipped as book_fetch_failed",
               );
             }
           }
@@ -2155,6 +2224,7 @@ export function createHttpRewardsAdapter({
               clobMarket,
               clobError,
               bookData,
+              bookFetchError,
               trades24h: undefined,
               preSkip: gate.skip,
             };
@@ -2169,6 +2239,7 @@ export function createHttpRewardsAdapter({
             clobMarket,
             clobError,
             bookData,
+            bookFetchError,
             trades24h,
             preSkip: undefined as SkippedMarket | undefined,
           };
@@ -2306,6 +2377,7 @@ export function createHttpRewardsAdapter({
           // order-manager sees. Fall back to HTTP only when the WS book is
           // absent (feed not yet initialised for this market).
           let nextBook: BookData | undefined;
+          let nextBookFetchError: string | undefined;
           const wsBook = getBook?.(id);
           if (wsBook !== undefined && (wsBook.bids.size > 0 || wsBook.asks.size > 0)) {
             const bids: OrderbookLevel[] = [...wsBook.bids.entries()]
@@ -2316,14 +2388,39 @@ export function createHttpRewardsAdapter({
               .sort((a, b) => a.price - b.price); // ascending
             nextBook = { yesBook: { bids, asks } };
           } else {
-            // WS book unavailable — fall back to HTTP snapshot.
-            const yesBook = await clobAdapter.getOrderbook(yesTokenId).catch(() => undefined);
-            nextBook = yesBook ? { yesBook } : undefined;
+            // WS book unavailable — fall back to HTTP snapshot. Same error-
+            // surfacing pattern as the slow scan: capture the failure so
+            // evaluate() can route to a `book_fetch_failed` skip with the
+            // cause attached, instead of the old silent `.catch(() => undefined)`
+            // which made every transient HTTP/network failure look like a
+            // genuine `shield_unsatisfiable` verdict on $0 depth.
+            try {
+              const yesBook = await clobAdapter.getOrderbook(yesTokenId);
+              nextBook = { yesBook };
+            } catch (err: unknown) {
+              nextBookFetchError = err instanceof Error ? err.message : String(err);
+              log.warn(
+                {
+                  conditionId: snap.market.conditionId,
+                  title: snap.market.question,
+                  yesTokenId,
+                  error: nextBookFetchError,
+                },
+                "fast-scan: getOrderbook fallback failed — incumbent will be evaluated as book_fetch_failed",
+              );
+            }
           }
 
           // Splice fresh book into a new snapshot; other fields are reused
           // by reference — they're cache-owned, read-only from here on.
-          const freshSnap: MarketSnapshot = { ...snap, bookData: nextBook };
+          // Carry forward bookFetchError ONLY when a fresh attempt failed —
+          // a successful refresh clears any earlier error stored on the
+          // cached snapshot.
+          const freshSnap: MarketSnapshot = {
+            ...snap,
+            bookData: nextBook,
+            bookFetchError: nextBook !== undefined ? undefined : nextBookFetchError,
+          };
           // Write back so the next fast tick sees the latest book too.
           snapshotCache.set(id, freshSnap);
           return { id, snap: freshSnap };

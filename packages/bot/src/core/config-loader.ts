@@ -63,7 +63,7 @@ function validateConfig(config: Config): void {
   if (m !== "sports" && m !== "all") {
     throw new Error(
       `Invalid rewardScanner.scannerMode: ${String(m)} (must be "sports" or "all"). ` +
-      `"sports" applies the hardcoded allowedTagSlugs filter; "all" passes no slug ` +
+      `"sports" applies the hardcoded sportsTagSlugs filter; "all" passes no slug ` +
       `filter to the rewards API. Update the bot_config row or src/config.ts.`,
     );
   }
@@ -92,11 +92,11 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
 
   const n = (s: string) => Number(s);
 
-  // `allowedTagSlugs` is INTENTIONALLY hardcoded to the constant in
+  // `sportsTagSlugs` is INTENTIONALLY hardcoded to the constant in
   // `config.ts` — we always use the default and ignore the DB column
-  // even if it's populated from a previous deployment. The DB column
-  // is preserved for migration backwards-compat but no longer drives
-  // bot behavior. See the comment on `defaults.rewardScanner.allowedTagSlugs`.
+  // (`bot_config.allowed_tag_slugs`, kept for migration back-compat) even
+  // if it's populated from a previous deployment. See the comment on
+  // `defaults.rewardScanner.sportsTagSlugs`.
 
   const merged: Config = {
     tickIntervalMs: row.tickIntervalMs,
@@ -151,7 +151,7 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
       minRatePerDay:                n(row.minRatePerDay),
       maxActiveMarkets:             row.maxActiveMarkets,
       // Hardcoded (see comment above on the deleted DB-read block).
-      allowedTagSlugs:              defaults.rewardScanner.allowedTagSlugs,
+      sportsTagSlugs:               defaults.rewardScanner.sportsTagSlugs,
       skipMarketsStartingWithinHours: row.skipMarketsStartingWithinHours !== null
                                       ? n(row.skipMarketsStartingWithinHours)
                                       : defaults.rewardScanner.skipMarketsStartingWithinHours,
@@ -197,8 +197,10 @@ export function configToDbInsert(config: Config): BotConfigInsert {
     fastScanIntervalMs:       config.rewardScanner.fastScanIntervalMs,
     minRatePerDay:            s(config.rewardScanner.minRatePerDay),
     maxActiveMarkets:         config.rewardScanner.maxActiveMarkets,
-    // allowedTagSlugs is hardcoded in config.ts — write null so the column
-    // is empty for new rows (the loader never reads it anyway).
+    // The DB column `allowed_tag_slugs` is preserved only for migration
+    // back-compat — the runtime list (`sportsTagSlugs` in defaults) is
+    // hardcoded in config.ts and the loader never reads this column.
+    // Always write null so new rows don't carry stale data.
     allowedTagSlugs:               null,
     scannerMode:                   config.rewardScanner.scannerMode,
     skipMarketsStartingWithinHours: s(config.rewardScanner.skipMarketsStartingWithinHours),

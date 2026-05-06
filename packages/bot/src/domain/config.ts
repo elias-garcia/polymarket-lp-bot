@@ -183,27 +183,31 @@ export type RewardScannerConfig = {
   /** Max number of markets to run simultaneously. */
   maxActiveMarkets: number;
   /**
-   * Tag slug whitelist for category filtering.
-   * Values are passed as repeatable `tag_slug` query params to the rewards API.
-   * Common slugs: "sports", "soccer", "basketball", "nfl", "nba", "baseball",
-   *               "hockey", "esports", "politics", "crypto", "science".
-   * Empty array = no tag filter (all reward-eligible markets).
-   * Example: ["sports", "esports"] — only sports and esports markets.
+   * The set of sports/esports category slugs the bot is willing to quote
+   * when running in `scannerMode === "sports"`. Values are passed as
+   * repeatable `tag_slug` query params to the rewards API (one HTTP call
+   * per slug, results dedup'd by conditionId).
    *
-   * NOTE — these slugs are the *menu* of categories the bot is willing to
-   * quote when running in `scannerMode === "sports"`. The actual list passed
-   * to the rewards API at runtime is determined by `scannerMode`:
-   *   • "sports" → these slugs (a tag_slug query per slug, dedup'd)
+   * Common slugs: "soccer", "tennis", "nba", "nfl", "nhl", "mlb", "esports",
+   *               "ufc", "rugby", "formula1", etc.
+   *
+   * The actual list passed to the adapter at runtime is determined by
+   * `scannerMode`:
+   *   • "sports" → these slugs
    *   • "all"    → empty array (one unfiltered call, every reward market)
-   * The slug list itself is hardcoded in src/config.ts and isn't dashboard-
-   * editable; operators flip categories on/off via the mode toggle.
+   *
+   * Hardcoded in src/config.ts and not dashboard-editable; operators flip
+   * categories on/off via the mode toggle. Renamed from `allowedTagSlugs`
+   * for clarity once the "all" mode made the old name misleading — the
+   * list is no longer the "allowed" set in every mode, only the sports-mode
+   * one.
    */
-  allowedTagSlugs: string[];
+  sportsTagSlugs: string[];
   /**
    * Scanner category gate.
    *
    *   • "sports" — restrict the candidate pool to the categories listed in
-   *                `allowedTagSlugs` (one rewards-API call per slug, dedup'd).
+   *                `sportsTagSlugs` (one rewards-API call per slug, dedup'd).
    *                Default. Matches the bot's original strategy of LP'ing
    *                time-bounded sports/esports markets where every market
    *                has a `game_start_time` and a clear unwind deadline.
@@ -216,7 +220,7 @@ export type RewardScannerConfig = {
    *                LP'd. Use this when you want maximum candidate breadth.
    *
    * The toggle drives the slug-vs-no-slug decision at adapter wire-up time.
-   * The hardcoded slug list (`allowedTagSlugs` above) is consulted only when
+   * The hardcoded slug list (`sportsTagSlugs` above) is consulted only when
    * mode is "sports".
    */
   scannerMode: "sports" | "all";

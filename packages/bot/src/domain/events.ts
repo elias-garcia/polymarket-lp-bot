@@ -264,7 +264,16 @@ export type MarketRemovedReason =
   | "starts_too_soon"
   | "no_event_schedule"
   | "token_ids"
-  | "multi_outcome";
+  | "multi_outcome"
+  /**
+   * POST /books for the YES token threw or returned nothing while the
+   * market's metadata fetch succeeded. Distinct from `clob_failed` (which
+   * covers the metadata path) and `shield_unsatisfiable` (which is a real
+   * depth verdict). Surfaced separately so transient HTTP/network failures
+   * don't masquerade as genuine shield rejections — the failure cause is
+   * attached to the skip record's `bookFetchError` field.
+   */
+  | "book_fetch_failed";
 
 export type MarketRemovedEvent = Readonly<{
   marketId: MarketId;

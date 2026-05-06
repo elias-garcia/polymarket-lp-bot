@@ -285,6 +285,14 @@ export function createRewardScannerEngine({
         }
       } else if (sk.reason === "incomplete_volume_data") {
         outcomeDetail = "24h trade history truncated — cannot size shield safely";
+      } else if (sk.reason === "book_fetch_failed") {
+        // Surface the underlying error message so operators can tell HTTP
+        // 429 from a network timeout from a schema parse failure without
+        // grepping logs. Falls back to a generic message when the cause
+        // wasn't captured (older skip records pre-dating the field).
+        outcomeDetail = sk.bookFetchError !== undefined
+          ? `book fetch failed: ${sk.bookFetchError}`
+          : "book fetch failed (cause unrecorded)";
       }
       rows.push({
         marketId: sk.conditionId,
