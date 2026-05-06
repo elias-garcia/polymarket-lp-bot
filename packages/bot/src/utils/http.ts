@@ -4,12 +4,23 @@ import type { LogAdapter } from "../domain/log";
 export type HttpMethod = "GET" | "POST" | "DELETE";
 
 // Transient status codes that warrant a retry with backoff.
-// 425 (matching engine restarting) is intentionally excluded: the engine can
-// be down for ~90s and the 15-second tick cadence already provides natural
-// retries. Blocking here would delay ticks without improving the outcome.
-// 429 = rate limited (brief, worth waiting out)
-// 5xx = momentary server errors
-const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
+//
+// 425 = "matching engine not ready" (Polymarket — see
+//       https://docs.polymarket.com/trading/matching-engine). Earlier this
+//       was excluded because matching-engine restarts can run ~90s and we
+//       didn't want to block ticks. In practice every code path that hits
+//       /orders during a 425 has its own outer retry loop:
+//         • boot reconciler: 5s sleep + retry until clean
+//         • orphan sweep: 60s setInterval
+//         • order-manager periodic-repost: 30s tick
+//       so the right behaviour is a short internal retry envelope here, then
+//       propagate. Without 425 in the set, every restart generated noisy
+//       error-level logs on the first cancel attempt before the outer loop
+//       eventually succeeded — surfacing it as transient suppresses that
+//       and gives us a chance to ride out brief blips inside one call.
+// 429 = rate limited (brief, worth waiting out).
+// 5xx = momentary server errors.
+const RETRYABLE_STATUSES = new Set([425, 429, 500, 502, 503, 504]);
 const MAX_RETRIES = 3;
 const RETRY_BASE_MS = 1_000; // 1s → 2s → 4s
 
@@ -17,8 +28,10 @@ const RETRY_BASE_MS = 1_000; // 1s → 2s → 4s
  * JSON-over-HTTP request helper with zod response validation.
  *
  * - Serializes `body` as JSON when provided.
- * - Automatically retries on transient errors (425, 429, 5xx) with
- *   exponential backoff (1s, 2s, 4s). Gives up after 3 retries.
+ * - Automatically retries on transient errors (425 matching-engine-not-ready,
+ *   429 rate-limited, 5xx) with exponential backoff (1s, 2s, 4s). Gives up
+ *   after 3 retries; callers with their own outer retry cadence (boot
+ *   reconciler, orphan sweep, order-manager tick) will pick it up there.
  * - Throws on non-2xx responses with status code and response text.
  * - Parses the response body through the given zod schema — no `as` casts.
  */

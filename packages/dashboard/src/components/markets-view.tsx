@@ -211,7 +211,7 @@ function Th({ col, label, align = "right", sortKey, sortDir, onSort, title }: {
       onClick={() => onSort(col)}
       title={title}
       className={cn(
-        "px-4 py-3 text-sm font-medium cursor-pointer select-none whitespace-nowrap",
+        "px-4 py-2 text-sm font-medium cursor-pointer select-none whitespace-nowrap",
         "text-muted-foreground hover:text-foreground",
         isActive && "text-foreground",
       )}
@@ -325,7 +325,7 @@ export function MarketsView() {
               <thead className="sticky top-0 z-10">
                 <tr className="border-b bg-muted/30 backdrop-blur-sm">
                   <Th col="rank"            label="#"        align="left"  sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
-                  <th className="px-4 py-3 text-left text-sm font-medium text-muted-foreground">Market</th>
+                  <th className="px-4 py-2 text-left text-sm font-medium text-muted-foreground">Market</th>
                   <Th col="ratePerDay"       label="Rate/Day"    sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="competitiveness"  label="Poly Comp"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
                   <Th col="compositeScore"   label="Score $/d"   sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
@@ -337,8 +337,8 @@ export function MarketsView() {
                       title="In-zone depth per leg, YES · NO. Each leg measured in its own USDC space (YES bids in YES USDC, NO bids in NO USDC). Sorts by YES." />
                   <Th col="queueAheadUsdc"   label="Queue"       sortKey={sortKey} sortDir={sortDir} onSort={handleSort}
                       title="USDC queued ahead of our BUY at the shielded placement tick, YES · NO. The FIFO protection on each leg. Sorts by YES." />
-                  <th className="px-4 py-3 text-right text-sm font-medium text-muted-foreground w-28 whitespace-nowrap">Starts In</th>
-                  <th className="px-4 py-3 text-left text-sm font-medium text-muted-foreground w-36 pl-6">Outcome</th>
+                  <th className="px-4 py-2 text-right text-sm font-medium text-muted-foreground w-28 whitespace-nowrap">Starts In</th>
+                  <th className="px-4 py-2 text-left text-sm font-medium text-muted-foreground w-36 pl-6">Outcome</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border/50">
@@ -357,7 +357,7 @@ export function MarketsView() {
                       )}
                     >
                       {/* Rank */}
-                      <td className="px-4 py-3 tabular-nums text-muted-foreground text-sm font-mono">
+                      <td className="px-4 py-2 tabular-nums text-muted-foreground text-sm font-mono">
                         {c.rank}
                       </td>
 
@@ -372,7 +372,7 @@ export function MarketsView() {
                           DetailTooltip surfaces the full title on hover
                           (desktop). The native `title` attribute on the
                           inner element handles long-press on touch devices. */}
-                      <td className="px-4 py-3 max-w-md">
+                      <td className="px-4 py-2 max-w-md">
                         <DetailTooltip detail={c.title}>
                           {c.eventSlug !== null && c.eventSlug !== "" ? (
                             <a
@@ -380,7 +380,7 @@ export function MarketsView() {
                               target="_blank"
                               rel="noopener noreferrer"
                               className={cn(
-                                "text-base leading-tight line-clamp-2 hover:underline decoration-dotted underline-offset-2",
+                                "text-sm leading-tight line-clamp-2 hover:underline decoration-dotted underline-offset-2",
                                 isActive ? "font-medium text-foreground" : "text-muted-foreground",
                               )}
                               title={`${c.title} — open on Polymarket`}
@@ -390,7 +390,7 @@ export function MarketsView() {
                           ) : (
                             <span
                               className={cn(
-                                "text-base leading-tight line-clamp-2",
+                                "text-sm leading-tight line-clamp-2",
                                 isActive ? "font-medium text-foreground" : "text-muted-foreground",
                               )}
                               title={c.title}
@@ -402,7 +402,7 @@ export function MarketsView() {
                       </td>
 
                       {/* Rate/day */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
+                      <td className="px-4 py-2 text-right tabular-nums font-mono text-sm">
                         {fmtRate(c.ratePerDay)}
                       </td>
 
@@ -417,7 +417,7 @@ export function MarketsView() {
                           "Share · Reward $/d"). */}
                       <td
                         className={cn(
-                          "px-4 py-3 text-right tabular-nums font-mono text-sm",
+                          "px-4 py-2 text-right tabular-nums font-mono text-sm",
                           c.competitiveness > 1.00 ? "text-rose-500" :
                           c.competitiveness > 0.50 ? "text-amber-500" :
                           "text-emerald-600 dark:text-emerald-400",
@@ -434,7 +434,7 @@ export function MarketsView() {
                           this formula folded both inputs into a single
                           number; dropped those for table clarity. */}
                       <td className={cn(
-                        "px-4 py-3 text-right tabular-nums font-mono text-sm font-semibold",
+                        "px-4 py-2 text-right tabular-nums font-mono text-sm font-semibold",
                         c.compositeScore === null && "text-muted-foreground/40",
                       )}>
                         {fmtReward(c.compositeScore)}
@@ -443,7 +443,7 @@ export function MarketsView() {
                       {/* My Share · Reward $/day — combined cell.
                           Share = our estimated fraction of the reward pool.
                           Reward $/d = scanner-computed expected daily USDC earnings. */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm whitespace-nowrap">
+                      <td className="px-4 py-2 text-right tabular-nums font-mono text-sm whitespace-nowrap">
                         <span className={cn(
                           c.marketShareFactor === null ? "text-muted-foreground/40" :
                           c.marketShareFactor === 0    ? "text-muted-foreground/40" :
@@ -467,7 +467,7 @@ export function MarketsView() {
                           NO (BUY NO threat). Each leg sizes its own shield;
                           we display them side-by-side so operators can spot
                           asymmetric markets at a glance. */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
+                      <td className="px-4 py-2 text-right tabular-nums font-mono text-sm">
                         <LegTag leg="Y" />
                         <span className={cn(
                           c.bidVol24h === null ? "text-muted-foreground/40" :
@@ -494,7 +494,7 @@ export function MarketsView() {
                       {/* In-zone depth, split YES (USDC ahead of YES BUY) ·
                           NO (USDC ahead of NO BUY). Shows whether either
                           leg has thin protection. */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
+                      <td className="px-4 py-2 text-right tabular-nums font-mono text-sm">
                         <LegTag leg="Y" />
                         <span className={cn(
                           c.depthBidUsdc === null ? "text-muted-foreground/40" :
@@ -520,7 +520,7 @@ export function MarketsView() {
                           NO (USDC ahead of NO BUY). The FIFO protection
                           on each leg and the denominator of each leg's
                           fill-risk component. */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm">
+                      <td className="px-4 py-2 text-right tabular-nums font-mono text-sm">
                         <LegTag leg="Y" />
                         <span className={cn(
                           c.queueAheadUsdc === null ? "text-muted-foreground/40" :
@@ -548,7 +548,7 @@ export function MarketsView() {
                           whitespace-nowrap keeps "4d 2h" / "12h 6m" on one line; the
                           column header (line 343) uses w-28 (7rem) which is enough to
                           fit the longest countdown the formatter produces without wrap. */}
-                      <td className="px-4 py-3 text-right tabular-nums font-mono text-sm whitespace-nowrap">
+                      <td className="px-4 py-2 text-right tabular-nums font-mono text-sm whitespace-nowrap">
                         {c.eventStartTime
                           ? (() => {
                               const started = new Date(c.eventStartTime).getTime() <= Date.now();
@@ -564,7 +564,7 @@ export function MarketsView() {
                           If the event has already started we swap in a dedicated
                           "Started" badge so the row reads naturally (the actual scanner
                           outcome is no longer meaningful once entry has closed). */}
-                      <td className="px-4 py-3 pl-6">
+                      <td className="px-4 py-2 pl-6">
                         {(() => {
                           const started = c.eventStartTime !== null && new Date(c.eventStartTime).getTime() <= Date.now();
                           if (started) {
