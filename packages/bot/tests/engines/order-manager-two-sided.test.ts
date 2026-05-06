@@ -157,6 +157,9 @@ function buildHarness(opts: {
     lp: {
       depthShieldMultiplier: 0.001,
       depthShieldMinUsdc: 100,
+      // Strict gate — keeps these two-sided routing tests stable against
+      // exact placement prices regardless of the production tolerance default.
+      depthShieldTolerancePct: 0,
       askSideCapitalRatio: opts.askSideCapitalRatio,
       periodicRepost: { intervalMs: 0 },
     },

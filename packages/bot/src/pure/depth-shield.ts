@@ -125,6 +125,90 @@ export function computeShieldThreshold(
   return Math.max(volume24h * multiplier, minUsdc);
 }
 
+/**
+ * Apply tolerance to the strict shield to produce the *gate* / *placement*
+ * threshold actually used by the scanner's admit check and the order
+ * manager's placement walk.
+ *
+ *   effective = shield × (1 − tolerancePct)
+ *
+ * `tolerancePct` is clamped to `[0, 1)`. Pass 0 to preserve the strict
+ * threshold (no relaxation). Typical production value: 0.20.
+ *
+ * Why a tolerance exists at all:
+ *
+ * The scanner samples the book once per pass; the order-manager re-checks
+ * the same gate on its own tick. Between those two reads, in-zone depth
+ * commonly wobbles by a few percent (other LPs cancel + repost, takers
+ * skim a level). Without tolerance, a market that passes scan with depth
+ * = 1.01 × shield gets admitted, then fails the order-manager check at
+ * 0.99 × shield and never gets a quote placed; the next fast tick evicts
+ * it for `shield_unsatisfiable`. Net result: zombie market that consumed
+ * a slot and produced zero rewards.
+ *
+ * Applying the same `effective` shield consistently at every gate /
+ * placement site keeps the scanner's admit decision aligned with the
+ * order-manager's placement decision and absorbs that book-wobble noise.
+ *
+ * NOTE — strict shield is still used for the *metric* paths
+ * (queueAheadUsdc display, persisted shieldUsdc in scanner_candidates,
+ * dashboard tooltip). Operators want to see "how much depth do we really
+ * want here" in those columns, not the relaxed value.
+ */
+export function applyShieldTolerance(
+  shieldUsdc: number,
+  tolerancePct: number,
+): number {
+  if (shieldUsdc <= 0) return shieldUsdc;
+  // Clamp to [0, 1). A tolerance of 1.0 would zero the shield entirely,
+  // which would silently disable every gate — explicitly disallowed; the
+  // operator should set the multiplier to 0 instead.
+  const clamped = Math.max(0, Math.min(0.999, tolerancePct));
+  return shieldUsdc * (1 - clamped);
+}
+
+/**
+ * Mode for the scanner's shield gate. Drives the asymmetric admit-vs-stay
+ * behavior:
+ *
+ *   • "admit"     — used when deciding whether to ADD a new market to the
+ *                   active set. Picky: requires depth ≥ strict shield.
+ *   • "incumbent" — used when re-evaluating an already-active market.
+ *                   Forgiving: requires depth ≥ tolerance-relaxed shield.
+ *                   Matches the order-manager's placement gate so a market
+ *                   that survives this check is one we'll actually quote on.
+ *
+ * The asymmetry is deliberate: harder to enter than to stay. Reduces the
+ * "admit then immediately evict" churn (zombie active-slot bug) while
+ * keeping the new-market filter strict.
+ */
+export type ShieldGateMode = "admit" | "incumbent";
+
+/**
+ * Pick the shield threshold for a given gate mode.
+ *
+ * This is the single point where the asymmetric admit/incumbent decision
+ * is made. Centralising it (rather than inlining the ternary at each call
+ * site) gives a named, documented contract that's trivially testable —
+ * and means a future change to the asymmetry policy lands in exactly one
+ * place.
+ *
+ *   • mode === "admit"     → returns `shieldUsdc` unchanged (strict).
+ *   • mode === "incumbent" → returns `applyShieldTolerance(shieldUsdc, t)`.
+ *
+ * When `tolerancePct` is 0, both modes return the same value: the
+ * asymmetry is disabled (clean rollback path).
+ */
+export function selectShieldGate(
+  shieldUsdc: number,
+  tolerancePct: number,
+  mode: ShieldGateMode,
+): number {
+  return mode === "admit"
+    ? shieldUsdc
+    : applyShieldTolerance(shieldUsdc, tolerancePct);
+}
+
 // ─── Generic Book Walker ─────────────────────────────────────────────
 
 /**

@@ -78,6 +78,27 @@ export type LpConfig = {
    */
   depthShieldMinUsdc: number;
   /**
+   * Tolerance applied to the strict shield at every *gate* / *placement* site
+   * (scanner admit check + order-manager placement walk). A value of 0.20 means
+   * markets are admitted and quotes placed when in-zone depth is ≥ 80% of the
+   * strict shield. Strict shield is still used for the persisted shield metric
+   * and dashboard tooltip — this knob only relaxes the runtime gates.
+   *
+   * Why: between the scanner sampling depth and the order-manager re-checking
+   * it on its own tick, in-zone depth wobbles a few percent. Without tolerance,
+   * a market that passes scan at 1.01× shield can fail the order-manager at
+   * 0.99× and produce a zombie active slot with no quote. 20% absorbs that
+   * noise without materially weakening the shield's purpose (a 20% reduction
+   * still requires the bulk of the shield depth to be present).
+   *
+   * Domain: [0, 1). 0 disables the tolerance (strict gate). Values ≥ 1 are
+   * clamped — operators wanting to disable the shield entirely should set
+   * `depthShieldMultiplier = 0` and `depthShieldMinUsdc = 0` instead.
+   *
+   * Suggested: 0.20.
+   */
+  depthShieldTolerancePct: number;
+  /**
    * Periodic cancel-and-repost interval in milliseconds. Every `intervalMs` the
    * order manager cancels all resting LP orders for a market and lets the next
    * reconcile tick place fresh ones. This bounds how long our order can be

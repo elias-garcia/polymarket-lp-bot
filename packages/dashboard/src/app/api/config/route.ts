@@ -98,6 +98,13 @@ export async function POST(request: Request): Promise<Response> {
         createdAt: new Date(),
         depthShieldMultiplier: String(body.depthShieldMultiplier),
         depthShieldMinUsdc: String(body.depthShieldMinUsdc),
+        // Nullable: null/empty → hardcoded default; 0 → strict gate;
+        // (0, 0.5] → admit at (1 − tolerance) × shield. Bounds enforced
+        // client-side; the column has no DB constraint so a bad value
+        // would still persist — relying on settings-view validation.
+        depthShieldTolerancePct:
+          body.depthShieldTolerancePct != null && body.depthShieldTolerancePct !== ""
+            ? String(body.depthShieldTolerancePct) : null,
         stopLossThreshold: String(body.stopLossThreshold),
         totalCapital: String(body.totalCapital),
         bypassMinOrderSizeCheck: Boolean(body.bypassMinOrderSizeCheck),

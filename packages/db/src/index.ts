@@ -597,6 +597,13 @@ export const botConfig = pgTable("bot_config", {
   // ── LP Strategy ──────────────────────────────────────────────────
   depthShieldMultiplier: numeric("depth_shield_multiplier").notNull(),
   depthShieldMinUsdc: numeric("depth_shield_min_usdc").notNull(),
+  /**
+   * Tolerance applied to the strict shield at gate/placement sites only.
+   * Domain [0, 1). Null → fall back to the hardcoded default (0.20 in
+   * src/config.ts). 0 disables the relaxation; 0.20 admits markets at 80%
+   * of strict shield.
+   */
+  depthShieldTolerancePct: numeric("depth_shield_tolerance_pct"),
   // DB column preserved as `max_dump_slippage` to avoid a migration; the JS
   // field is renamed to `stopLossThreshold` because the value gates a stop-loss
   // escalation (bestBid < fillPrice × (1 − threshold) forces FAK), not the

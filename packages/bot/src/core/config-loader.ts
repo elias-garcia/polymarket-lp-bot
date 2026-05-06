@@ -17,14 +17,66 @@ import type { Config } from "../domain/config";
 import type { BotConfigRow, BotConfigInsert } from "../adapters/db";
 
 /**
+ * Validate a fully-merged Config and throw if any tunable knob is out of
+ * its allowed domain. Called from `mergeDbConfig` after the merge so a
+ * misconfigured DB row fails fast at startup with a clear error rather than
+ * silently degrading runtime behaviour later.
+ *
+ * Currently checks:
+ *   • lp.depthShieldTolerancePct ∈ [0, MAX_DEPTH_SHIELD_TOLERANCE]
+ *
+ * Add new knobs here as their domains are pinned down. Keep checks narrow
+ * to the values the bot relies on for safety; over-validating cosmetic
+ * fields just adds friction without buying anything.
+ *
+ * Why bother given dashboard-side validation? The column is plain `numeric`
+ * with no DB CHECK constraint, so a manual `INSERT INTO bot_config(...
+ * depth_shield_tolerance_pct) VALUES (..., 0.9)` (or NaN, or a negative
+ * literal) would silently persist. Without this guard the bot would boot,
+ * `applyShieldTolerance` would clamp at runtime, and operators would
+ * scratch their heads about why the gate seems wrong. Failing the boot is
+ * the cheaper failure mode.
+ *
+ * The runtime cap intentionally matches the dashboard's input cap (0.5) so
+ * runtime and UI agree on the allowed range. A tolerance above 0.5 would
+ * leave the gate at < 50% of the strict shield — too loose to be doing
+ * meaningful work as a shield. Operators wanting to disable the gate
+ * should set the multiplier and floor to 0 instead.
+ */
+const MAX_DEPTH_SHIELD_TOLERANCE = 0.5;
+
+function validateConfig(config: Config): void {
+  const t = config.lp.depthShieldTolerancePct;
+  if (!Number.isFinite(t) || t < 0 || t > MAX_DEPTH_SHIELD_TOLERANCE) {
+    throw new Error(
+      `Invalid lp.depthShieldTolerancePct: ${String(t)} (must be a finite number ` +
+      `in [0, ${MAX_DEPTH_SHIELD_TOLERANCE.toString()}]). If you intended to disable ` +
+      `the shield entirely, set lp.depthShieldMultiplier and lp.depthShieldMinUsdc ` +
+      `to 0 instead.`,
+    );
+  }
+}
+
+/**
  * Build a full Config by overlaying a DB row on top of the hardcoded defaults.
  *
  * @param defaults - The hardcoded config from src/config.ts (never mutated).
  * @param row      - The latest bot_config row from the DB, or null.
  * @returns        - A merged Config ready for use.
+ *
+ * Throws when the merged config fails `validateConfig` — typically because
+ * a DB row was hand-edited or written by a code path that bypassed the
+ * dashboard's validation. Boot fails fast with a descriptive message.
  */
 export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Config {
-  if (row === null) return defaults;
+  if (row === null) {
+    validateConfig(defaults);
+    return defaults;
+  }
+
+  // Hoisted: build the merged result, validate, then return. Earlier shape
+  // had the object literal flow directly to `return`; splitting it lets us
+  // run `validateConfig` on the *merged* values, not just the defaults.
 
   const n = (s: string) => Number(s);
 
@@ -34,12 +86,18 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
   // is preserved for migration backwards-compat but no longer drives
   // bot behavior. See the comment on `defaults.rewardScanner.allowedTagSlugs`.
 
-  return {
+  const merged: Config = {
     tickIntervalMs: row.tickIntervalMs,
 
     lp: {
       depthShieldMultiplier: n(row.depthShieldMultiplier),
       depthShieldMinUsdc: n(row.depthShieldMinUsdc),
+      // Nullable in the DB: null → use hardcoded default (preserves the
+      // pre-tolerance strict behaviour for older rows where the column
+      // didn't exist); a saved value (including 0) overrides.
+      depthShieldTolerancePct: row.depthShieldTolerancePct !== null
+                                  ? n(row.depthShieldTolerancePct)
+                                  : defaults.lp.depthShieldTolerancePct,
       // Nullable in the DB: null → use hardcoded default; 0 → feature disabled;
       // >0 → interval in ms between scheduled reposts per market.
       periodicRepost: {
@@ -95,6 +153,9 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
     api: defaults.api,
     chain: defaults.chain,
   };
+
+  validateConfig(merged);
+  return merged;
 }
 
 /**
@@ -111,6 +172,7 @@ export function configToDbInsert(config: Config): BotConfigInsert {
   return {
     depthShieldMultiplier:    s(config.lp.depthShieldMultiplier),
     depthShieldMinUsdc:       s(config.lp.depthShieldMinUsdc),
+    depthShieldTolerancePct:  s(config.lp.depthShieldTolerancePct),
     stopLossThreshold:          s(config.unwind.stopLossThreshold),
     totalCapital:             s(config.orderSizing.totalCapital),
     bypassMinOrderSizeCheck:  config.orderSizing.bypassMinOrderSizeCheck,

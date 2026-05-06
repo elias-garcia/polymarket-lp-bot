@@ -1,0 +1,1 @@
+ALTER TABLE "bot_config" ADD COLUMN "depth_shield_tolerance_pct" numeric;

@@ -142,6 +142,7 @@ function buildConfig(intervalMs: number): Config {
     lp: {
       depthShieldMultiplier: 0.001,
       depthShieldMinUsdc: 100,
+      depthShieldTolerancePct: 0,
       periodicRepost: { intervalMs },
     },
     orderSizing: {

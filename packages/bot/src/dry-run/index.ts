@@ -137,6 +137,7 @@ async function main(): Promise<void> {
     bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
     depthShieldMultiplier: config.lp.depthShieldMultiplier,
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
+    depthShieldTolerancePct: config.lp.depthShieldTolerancePct,
     stopLossThreshold: config.unwind.stopLossThreshold,
     askSideCapitalRatio: config.lp.askSideCapitalRatio,
     log: log.child("rewards"),

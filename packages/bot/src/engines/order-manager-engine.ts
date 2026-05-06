@@ -17,6 +17,7 @@ import type { BookSide } from "./data-feed-engine";
 import {
   snapPrice,
   computeShieldThreshold,
+  applyShieldTolerance,
   lookupFromMap,
   shieldedBidPrice,
   mirrorBookMap,
@@ -189,6 +190,14 @@ export function createOrderManagerEngine({
     // the scanner's per-leg shield computation in http-rewards.
     const shieldYes = computeShieldThreshold(bidVol24h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
     const shieldNo = computeShieldThreshold(askVol24h, config.lp.depthShieldMultiplier, config.lp.depthShieldMinUsdc);
+    // Effective gate: relax the strict shield by `depthShieldTolerancePct`
+    // so the order-manager admits placements when in-zone depth is at least
+    // (1 − tolerance) × shield. Has to match the scanner's gate exactly —
+    // otherwise a market the scanner admitted at 0.81×shield would still be
+    // rejected here and produce a zombie active slot. See pure/depth-shield's
+    // applyShieldTolerance docstring for the full rationale.
+    const shieldYesGate = applyShieldTolerance(shieldYes, config.lp.depthShieldTolerancePct);
+    const shieldNoGate = applyShieldTolerance(shieldNo, config.lp.depthShieldTolerancePct);
 
     // ── Two-sided quoting ─────────────────────────────────────────────
     //
@@ -245,7 +254,7 @@ export function createOrderManagerEngine({
       return Math.max(0, raw - ours);
     };
     const yesBidPrice = shieldedBidPrice(
-      spread.bidPrice, liveBestBid, liveBestAsk, tickSize, rewardsMaxSpread, shieldYes, yesBidLookup,
+      spread.bidPrice, liveBestBid, liveBestAsk, tickSize, rewardsMaxSpread, shieldYesGate, yesBidLookup,
     );
 
     // ── NO BUY (mirrored book, same bid-side logic) ─────────────────────
@@ -287,7 +296,7 @@ export function createOrderManagerEngine({
         return Math.max(0, raw - ours);
       };
       noBidPrice = shieldedBidPrice(
-        noBidTarget, noBestBid, noBestAsk, tickSize, rewardsMaxSpread, shieldNo, noBidLookup,
+        noBidTarget, noBestBid, noBestAsk, tickSize, rewardsMaxSpread, shieldNoGate, noBidLookup,
       );
     }
 

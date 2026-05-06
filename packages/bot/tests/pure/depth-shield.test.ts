@@ -3,6 +3,8 @@ import {
   snapPrice,
   rewardsBoundaryTicks,
   computeShieldThreshold,
+  applyShieldTolerance,
+  selectShieldGate,
   lookupFromMap,
   lookupFromArray,
   walkBidsForShield,
@@ -98,6 +100,313 @@ describe("computeShieldThreshold", () => {
 
   it("returns 0 when both multiplier and min are 0 (disabled)", () => {
     expect(computeShieldThreshold(5000, 0, 0)).toBe(0);
+  });
+});
+
+// ─── applyShieldTolerance ─────────────────────────────────────────────
+
+describe("applyShieldTolerance", () => {
+  it("returns the strict shield when tolerance is 0 (gate identity)", () => {
+    // Critical regression guard: tolerance=0 must preserve every existing
+    // unit test that compares depth against the strict shield.
+    expect(applyShieldTolerance(1000, 0)).toBe(1000);
+    expect(applyShieldTolerance(6000, 0)).toBe(6000);
+  });
+
+  it("relaxes by the requested fraction (production default 0.20)", () => {
+    expect(applyShieldTolerance(1000, 0.2)).toBe(800);
+    expect(applyShieldTolerance(6000, 0.2)).toBe(4800);
+  });
+
+  it("clamps negative tolerance to 0 (no inflation of the gate)", () => {
+    expect(applyShieldTolerance(1000, -0.1)).toBe(1000);
+  });
+
+  it("clamps tolerance ≥ 1 to 0.999 to prevent silently zeroing the gate", () => {
+    // Operators wanting to disable the shield should set the multiplier to
+    // 0, not the tolerance to 1 — but we still defend against the bad value.
+    // Tolerated upper bound here is "small but positive": clamp keeps the
+    // gate non-zero so admit logic still runs against actual depth.
+    // ~$1 of effective shield on $1000 strict (clamp at 0.999 + float drift).
+    const r = applyShieldTolerance(1000, 1.0);
+    expect(r).toBeGreaterThan(0);
+    expect(r).toBeLessThan(2);
+  });
+
+  it("passes through zero shields unchanged (disabled-shield path)", () => {
+    expect(applyShieldTolerance(0, 0.2)).toBe(0);
+    expect(applyShieldTolerance(0, 0)).toBe(0);
+  });
+});
+
+// ─── selectShieldGate ────────────────────────────────────────────────
+//
+// The single point where the asymmetric admit-vs-stay shield policy is
+// expressed. The scanner's `evaluate()` calls this twice per market (once
+// for YES leg, once for NO leg) and the two call sites in the adapter pick
+// the mode based on whether the market is already in the active set.
+//
+// Direct unit tests on this helper are how we lock down the asymmetric
+// behaviour without spinning up a full http-rewards integration harness.
+// If a future change accidentally inverts the mapping (admit→tolerant,
+// incumbent→strict) or drops one branch, these tests fail loud.
+
+describe("selectShieldGate (asymmetric admit/incumbent policy)", () => {
+  it('mode "admit" returns the strict shield unchanged', () => {
+    // Slow-scan entry path. We're picky about new markets — relaxing here
+    // would defeat the whole point of the asymmetry.
+    expect(selectShieldGate(1000, 0.2, "admit")).toBe(1000);
+    expect(selectShieldGate(5000, 0.2, "admit")).toBe(5000);
+  });
+
+  it('mode "incumbent" returns the tolerance-relaxed shield', () => {
+    // Fast-scan re-eval and slow-scan re-eval of already-active markets.
+    // Forgiving — match the order-manager's placement gate so a market
+    // we keep is a market we'll quote on.
+    expect(selectShieldGate(1000, 0.2, "incumbent")).toBe(800);
+    expect(selectShieldGate(5000, 0.2, "incumbent")).toBe(4000);
+  });
+
+  it("modes diverge in the asymmetric band (the whole point of the helper)", () => {
+    // Critical regression guard: the gap between admit and incumbent IS
+    // the asymmetric behaviour. If this gap ever collapsed, we'd be back
+    // to either the strict-everywhere zombie-slot bug or to admitting
+    // everything that incumbents would accept.
+    const admitGate = selectShieldGate(1000, 0.2, "admit");
+    const incumbentGate = selectShieldGate(1000, 0.2, "incumbent");
+    expect(admitGate).toBeGreaterThan(incumbentGate);
+    expect(admitGate - incumbentGate).toBe(200); // 1000 × 0.2
+  });
+
+  it("tolerancePct=0 collapses the asymmetry (rollback path)", () => {
+    // Operator can fully disable the asymmetric behavior by setting
+    // tolerance to 0. Both modes must then return the strict value
+    // unchanged — this is the "pre-tolerance behavior" rollback.
+    expect(selectShieldGate(1000, 0, "admit")).toBe(1000);
+    expect(selectShieldGate(1000, 0, "incumbent")).toBe(1000);
+  });
+
+  it("propagates zero shield through both modes (disabled-shield path)", () => {
+    // When the shield itself is 0 (multiplier=0, minUsdc=0), neither mode
+    // should magically reintroduce a non-zero gate.
+    expect(selectShieldGate(0, 0.2, "admit")).toBe(0);
+    expect(selectShieldGate(0, 0.2, "incumbent")).toBe(0);
+  });
+
+  it("scanner ↔ order-manager consistency: incumbent gate matches placement", () => {
+    // The order-manager always places using applyShieldTolerance(strict, t).
+    // selectShieldGate(strict, t, "incumbent") must return the SAME value,
+    // otherwise we'd resurface the zombie-slot bug (scanner admits at one
+    // threshold, order-manager rejects at another).
+    const t = 0.2;
+    for (const strict of [500, 1000, 4250, 12_000]) {
+      expect(selectShieldGate(strict, t, "incumbent"))
+        .toBe(applyShieldTolerance(strict, t));
+    }
+  });
+});
+
+// ─── Shield-tolerance ↔ scanner / order-manager consistency ───────────
+//
+// These tests pin down the failure mode the tolerance was added to fix:
+// the "zombie active slot" where the scanner admits a market but the
+// order-manager refuses to place a quote, so the slot is consumed for
+// zero rewards until the next fast-tick eviction.
+//
+// The invariant being tested: at any tolerance, canSatisfyBidShield (the
+// scanner's gate) and shieldedBidPrice (the order-manager's placement
+// walk) must both succeed or both fail when fed the *same* effective
+// shield. Tolerance is applied at the call site (via applyShieldTolerance)
+// before either function is invoked.
+
+describe("scanner ↔ order-manager shield consistency under tolerance", () => {
+  // Helper builds a book where the depth queued ahead of bestBid sums to
+  // exactly `targetUsdc`. tickSize 0.01, bestBid at 0.70.
+  const tickSize = 0.01;
+  const bestBid = 0.70;
+  const bestAsk = 0.71; // 1-tick spread → maximum room in the rewards zone
+  const rewardsMaxSpread = 0.025; // 2.5% zone
+
+  function buildBookWithDepthAt70(usdcAtBestBid: number): ReadonlyMap<number, number> {
+    // Place all depth at bestBid: tokens × 0.70 = usdcAtBestBid
+    const tokens = usdcAtBestBid / bestBid;
+    return new Map([[0.70, tokens]]);
+  }
+
+  it("(t=0) strict gate: depth = 1.00× shield admits AND places", () => {
+    const strictShield = 1000;
+    const book = buildBookWithDepthAt70(1000);
+    const lookup = lookupFromMap(book, tickSize);
+
+    const effective = applyShieldTolerance(strictShield, 0);
+    const admit = canSatisfyBidShield(bestBid, bestAsk, tickSize, rewardsMaxSpread, effective, lookup);
+    const place = shieldedBidPrice(bestBid, bestBid, bestAsk, tickSize, rewardsMaxSpread, effective, lookup);
+
+    expect(admit).toBe(true);
+    expect(place).not.toBeNull();
+  });
+
+  it("(t=0) strict gate: depth = 0.99× shield REJECTS both", () => {
+    // The exact zombie failure mode under strict gate: book wobbles 1%
+    // below the threshold and the scanner+order-manager both bail.
+    const strictShield = 1000;
+    const book = buildBookWithDepthAt70(990);
+    const lookup = lookupFromMap(book, tickSize);
+
+    const effective = applyShieldTolerance(strictShield, 0);
+    const admit = canSatisfyBidShield(bestBid, bestAsk, tickSize, rewardsMaxSpread, effective, lookup);
+    const place = shieldedBidPrice(bestBid, bestBid, bestAsk, tickSize, rewardsMaxSpread, effective, lookup);
+
+    expect(admit).toBe(false);
+    expect(place).toBeNull();
+  });
+
+  it("(t=0.2) relaxed gate: depth = 0.81× shield admits AND places", () => {
+    // The actual fix: with tolerance=0.20 the gate becomes 0.80×shield, so
+    // a book at 0.81×shield passes both checks and the order-manager
+    // produces a valid placement instead of a zombie slot.
+    const strictShield = 1000;
+    const book = buildBookWithDepthAt70(810);
+    const lookup = lookupFromMap(book, tickSize);
+
+    const effective = applyShieldTolerance(strictShield, 0.2);
+    const admit = canSatisfyBidShield(bestBid, bestAsk, tickSize, rewardsMaxSpread, effective, lookup);
+    const place = shieldedBidPrice(bestBid, bestBid, bestAsk, tickSize, rewardsMaxSpread, effective, lookup);
+
+    expect(admit).toBe(true);
+    expect(place).not.toBeNull();
+  });
+
+  it("(t=0.2) relaxed gate: depth = 0.50× shield STILL REJECTS both", () => {
+    // Tolerance is tolerance, not shield removal — markets with depth
+    // genuinely far below the threshold must still be rejected.
+    const strictShield = 1000;
+    const book = buildBookWithDepthAt70(500);
+    const lookup = lookupFromMap(book, tickSize);
+
+    const effective = applyShieldTolerance(strictShield, 0.2);
+    const admit = canSatisfyBidShield(bestBid, bestAsk, tickSize, rewardsMaxSpread, effective, lookup);
+    const place = shieldedBidPrice(bestBid, bestBid, bestAsk, tickSize, rewardsMaxSpread, effective, lookup);
+
+    expect(admit).toBe(false);
+    expect(place).toBeNull();
+  });
+
+  it("(t=0.2) consistency invariant across full depth sweep", () => {
+    // Sweep the depth from 0 to 1.5× strict shield in 5% increments and
+    // confirm that admit and place always agree under the relaxed gate —
+    // this is the property that prevents zombie active slots.
+    const strictShield = 1000;
+    const effective = applyShieldTolerance(strictShield, 0.2);
+
+    for (let pct = 0; pct <= 150; pct += 5) {
+      const usdc = (strictShield * pct) / 100;
+      const book = buildBookWithDepthAt70(usdc);
+      const lookup = lookupFromMap(book, tickSize);
+
+      const admit = canSatisfyBidShield(bestBid, bestAsk, tickSize, rewardsMaxSpread, effective, lookup);
+      const place = shieldedBidPrice(bestBid, bestBid, bestAsk, tickSize, rewardsMaxSpread, effective, lookup);
+
+      // place=null IFF admit=false. Any divergence here is the bug class
+      // we're guarding against.
+      expect(admit, `pct=${String(pct)} usdc=${String(usdc)} admit=${String(admit)} place=${String(place)}`).toBe(place !== null);
+    }
+  });
+
+  // ── Asymmetric admit-vs-incumbent gate ───────────────────────────────
+  //
+  // The scanner runs the same shield check in two modes:
+  //   • "admit"     — strict shield. New markets only enter when in-zone
+  //                   depth is ≥ 1.0 × shield.
+  //   • "incumbent" — tolerance-relaxed shield. Active markets only get
+  //                   evicted when in-zone depth falls below
+  //                   (1 − tolerance) × shield.
+  //
+  // The intended behaviour: a market at 0.85× of strict shield should NOT
+  // be admittable from outside, but should NOT be evicted if it's already
+  // active. This asymmetry is the actual mechanism that prevents the bot
+  // from churning markets in/out as in-zone depth wobbles by a few percent.
+  describe("admit (strict) vs incumbent (tolerant) shield asymmetry", () => {
+    it("0.85× depth: admit REJECTS, incumbent ADMITS (the asymmetry)", () => {
+      const strictShield = 1000;
+      // Pick a depth strictly between the tolerant threshold (0.80×) and
+      // the strict threshold (1.00×). This is the exact band where mode
+      // matters — outside this band both modes agree.
+      const book = buildBookWithDepthAt70(850);
+      const lookup = lookupFromMap(book, tickSize);
+
+      // "admit" mode → use strict shield directly.
+      const admitGate = strictShield;
+      const admitOk = canSatisfyBidShield(bestBid, bestAsk, tickSize, rewardsMaxSpread, admitGate, lookup);
+
+      // "incumbent" mode → relax by tolerance before checking.
+      const incumbentGate = applyShieldTolerance(strictShield, 0.2);
+      const incumbentOk = canSatisfyBidShield(bestBid, bestAsk, tickSize, rewardsMaxSpread, incumbentGate, lookup);
+
+      expect(admitOk).toBe(false);     // strict — picky on entry
+      expect(incumbentOk).toBe(true);  // forgiving — keep the active market
+    });
+
+    it("1.05× depth: BOTH modes admit (above strict threshold, no asymmetry)", () => {
+      const strictShield = 1000;
+      const book = buildBookWithDepthAt70(1050);
+      const lookup = lookupFromMap(book, tickSize);
+
+      const admitOk = canSatisfyBidShield(bestBid, bestAsk, tickSize, rewardsMaxSpread, strictShield, lookup);
+      const incumbentOk = canSatisfyBidShield(
+        bestBid, bestAsk, tickSize, rewardsMaxSpread,
+        applyShieldTolerance(strictShield, 0.2),
+        lookup,
+      );
+
+      expect(admitOk).toBe(true);
+      expect(incumbentOk).toBe(true);
+    });
+
+    it("0.50× depth: BOTH modes reject (below tolerance threshold, no asymmetry)", () => {
+      const strictShield = 1000;
+      const book = buildBookWithDepthAt70(500);
+      const lookup = lookupFromMap(book, tickSize);
+
+      const admitOk = canSatisfyBidShield(bestBid, bestAsk, tickSize, rewardsMaxSpread, strictShield, lookup);
+      const incumbentOk = canSatisfyBidShield(
+        bestBid, bestAsk, tickSize, rewardsMaxSpread,
+        applyShieldTolerance(strictShield, 0.2),
+        lookup,
+      );
+
+      expect(admitOk).toBe(false);
+      expect(incumbentOk).toBe(false);
+    });
+
+    it("incumbent matches order-manager placement (no zombie state)", () => {
+      // Critical regression guard: when the incumbent gate admits a
+      // market, the order-manager (which uses the SAME tolerance) must be
+      // able to place a quote. Otherwise the slow-scan keeps the market
+      // active, but the order-manager refuses to quote — zombie.
+      const strictShield = 1000;
+      const incumbentGate = applyShieldTolerance(strictShield, 0.2);
+
+      // Sweep depth from 0.80× (tolerance edge) up to 0.99× (just below
+      // strict) — the band where incumbent admits but admit mode rejects.
+      // The order-manager's shieldedBidPrice (using incumbentGate) must
+      // produce a non-null placement at every point.
+      for (let pct = 80; pct < 100; pct += 1) {
+        const usdc = (strictShield * pct) / 100;
+        const book = buildBookWithDepthAt70(usdc);
+        const lookup = lookupFromMap(book, tickSize);
+
+        const incumbentOk = canSatisfyBidShield(
+          bestBid, bestAsk, tickSize, rewardsMaxSpread, incumbentGate, lookup,
+        );
+        const place = shieldedBidPrice(
+          bestBid, bestBid, bestAsk, tickSize, rewardsMaxSpread, incumbentGate, lookup,
+        );
+
+        expect(incumbentOk, `pct=${String(pct)} incumbentOk should be true`).toBe(true);
+        expect(place, `pct=${String(pct)} place should be non-null when incumbentOk=true`).not.toBeNull();
+      }
+    });
   });
 });
 

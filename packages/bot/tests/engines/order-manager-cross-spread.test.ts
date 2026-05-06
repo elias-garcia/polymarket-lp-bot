@@ -75,6 +75,10 @@ const CONFIG: Config = {
   lp: {
     depthShieldMultiplier: 0.1,
     depthShieldMinUsdc: 100,
+    // Strict gate (no relaxation) — these tests assert exact placement
+    // prices against the strict shield. Tolerance is exercised separately
+    // in tests/pure/depth-shield.test.ts.
+    depthShieldTolerancePct: 0,
     dumpMinFillRatio: 0.5,
     dumpFakTimeout: 5000,
     minAcceptablePrice: 0.05,

@@ -15,6 +15,14 @@ export const config: Config = {
     // Floor for quiet markets with near-zero volume.
     depthShieldMinUsdc: 1000,
 
+    // Tolerance applied at gate/placement sites only — markets are admitted
+    // and quotes placed when in-zone depth is ≥ (1 − tolerance) × shield.
+    // Absorbs the in-zone depth wobble between the scanner's read and the
+    // order-manager's re-check that used to leave markets in a zombie
+    // "admitted but never quoted" state. 0.2 = relaxed by 20%. Persisted
+    // shieldUsdc metric and dashboard tooltip remain strict.
+    depthShieldTolerancePct: 0.2,
+
     // Periodic cancel-and-repost. Every 30s per market, offset by a deterministic
     // per-market random number of seconds in [1, 29], so the fleet isn't synced
     // and no market fires at the :00 reward-snapshot second. Bounds FIFO queue

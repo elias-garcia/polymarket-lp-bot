@@ -8,6 +8,8 @@ import { z } from "zod";
 import type { BookSide } from "../pure/depth-shield";
 import {
   computeShieldThreshold,
+  applyShieldTolerance,
+  selectShieldGate,
   lookupFromArray,
   canSatisfyShield as canSatisfyShieldPure,
   computeZoneBidDepthUsdc,
@@ -17,6 +19,7 @@ import {
   mirrorBook,
   snapPrice,
 } from "../pure/depth-shield";
+import type { ShieldGateMode } from "../pure/depth-shield";
 import { hasSufficientDumpLiquidity, stripBotBuyOrder } from "../pure/dump";
 import { computeQueueAheadOnSide } from "../pure/queue-ahead";
 import { isMidpointSafeToQuote } from "../pure/lp-spread";
@@ -546,6 +549,14 @@ export type HttpRewardsAdapterDeps = {
    */
   depthShieldMinUsdc?: number | undefined;
   /**
+   * Tolerance applied to the strict shield at *gate* sites only — the
+   * canSatisfyShield admit check and the share-factor's simulated placement.
+   * Mirrors `config.lp.depthShieldTolerancePct`. Must match the order-manager's
+   * value or the scanner will admit markets the order-manager refuses to quote
+   * (zombie active state). 0 disables the tolerance. Default: 0.
+   */
+  depthShieldTolerancePct?: number | undefined;
+  /**
    * Maximum acceptable slippage for a dump FAK SELL, as a fraction of the fill price.
    * Used at scan time to pre-filter markets where the bid book is too thin to
    * safely dump a position: if the best bid level is the ONLY meaningful level
@@ -663,6 +674,7 @@ export function createHttpRewardsAdapter({
   bypassMinOrderSizeCheck,
   depthShieldMultiplier = 0,
   depthShieldMinUsdc = 0,
+  depthShieldTolerancePct = 0,
   stopLossThreshold = 0,
   askSideCapitalRatio,
   log,
@@ -833,6 +845,22 @@ export function createHttpRewardsAdapter({
    * assemble the snapshot from freshly-fetched data (full refresh) or by
    * mutating `bookData` on a cached snapshot (fast tick); the evaluator
    * itself is agnostic about where each field came from.
+   *
+   * `mode` controls the depth-shield gate threshold:
+   *   • "admit"     — strict shield (no tolerance). Used when deciding whether
+   *                   to ADD a new market to the active set. We're picky on
+   *                   entry: only let in markets with genuine in-zone depth.
+   *   • "incumbent" — tolerance-relaxed shield. Used when re-evaluating an
+   *                   ALREADY-ACTIVE market against the latest book (fast
+   *                   scan). We're forgiving on stay: a small wobble in
+   *                   in-zone depth shouldn't kick a market out and reset
+   *                   the FIFO clock. Matches the order-manager's placement
+   *                   gate so a market we re-affirm here is one we'll quote
+   *                   on.
+   *
+   * The asymmetry is intentional: harder to enter than to stay reduces the
+   * "admit then immediately evict" churn (the zombie active-slot bug) while
+   * keeping the new-market filter strict.
    */
   function evaluate(
     snapshot: MarketSnapshot,
@@ -845,6 +873,7 @@ export function createHttpRewardsAdapter({
      * as available dump liquidity.
      */
     activeBuyOrders: ReadonlyMap<string, { price: number; remainingSize: number }>,
+    mode: ShieldGateMode,
   ): BuildResult {
     const { market, clobMarket, clobError, bookData, trades24h } = snapshot;
     // volume24h is guaranteed defined here — Phase 2 filtered markets without it.
@@ -934,9 +963,18 @@ export function createHttpRewardsAdapter({
       );
       const shieldUsdcEstimate = shieldUsdcEstimateYes;
 
+      // Tolerant counterparts used for hypothetical-placement walks in the
+      // queueAhead metric below. Same rationale as the full-data path: the
+      // displayed queue position must reflect where the order-manager would
+      // actually place if this market were admitted, not the strict shield's
+      // hypothetical placement. (The persisted shieldUsdc field above stays
+      // strict — that represents "what we'd really want," a separate concept.)
+      const shieldGateEstimateYes = applyShieldTolerance(shieldUsdcEstimateYes, depthShieldTolerancePct);
+      const shieldGateEstimateNo = applyShieldTolerance(shieldUsdcEstimateNo, depthShieldTolerancePct);
+
       // Compute queueAheadUsdc using the estimated shield so the scanner shows
       // a realistic queue position rather than the old depthShieldMinUsdc fallback.
-      // Mirror the same walk on the NO side with shieldUsdcEstimateNo so the
+      // Mirror the same walk on the NO side with shieldGateEstimateNo so the
       // dashboard can display both legs' queue protection symmetrically.
       let estimatedQueueAheadUsdc: number | undefined;
       let estimatedNoQueueAheadUsdc: number | undefined;
@@ -951,12 +989,13 @@ export function createHttpRewardsAdapter({
             liveBestAsk,
             tickSizeForDepth,
             market.rewardsMaxSpread / 100,
-            shieldUsdcEstimateYes,
+            shieldGateEstimateYes,
             undefined,
           );
         }
 
-        // NO leg — mirror the YES book and walk NO bids with shieldUsdcEstimateNo.
+        // NO leg — mirror the YES book and walk NO bids with the tolerant
+        // estimate shield (matches order-manager placement; see YES-leg note).
         const noMirroredEst = mirrorBook(
           { bids: bookData.yesBook.bids, asks: bookData.yesBook.asks },
           tickSizeForDepth,
@@ -970,7 +1009,7 @@ export function createHttpRewardsAdapter({
             noBestAskEst,
             tickSizeForDepth,
             market.rewardsMaxSpread / 100,
-            shieldUsdcEstimateNo,
+            shieldGateEstimateNo,
             undefined,
           );
         }
@@ -1086,6 +1125,31 @@ export function createHttpRewardsAdapter({
     // backwards compatibility with existing dashboard/diagnostics. The NO
     // shield is derived live from `askVol24h` at every quoting tick.
     const shieldUsdc = shieldUsdcYes;
+    // Effective gate threshold for shield admit/reject decisions.
+    //
+    // `selectShieldGate` encodes the asymmetric admit-vs-stay policy:
+    //   • admit     → strict shield. Slow-scan entry should be picky.
+    //   • incumbent → tolerance-relaxed shield. Fast-scan re-eval should be
+    //                 forgiving so a wobbly book doesn't churn the active
+    //                 set, and it should match the order-manager's placement
+    //                 gate (which also uses the relaxed value) so a market
+    //                 we keep here is a market we'll actually quote on.
+    //
+    // Metrics (queueAheadUsdc, persisted shieldUsdc, dashboard tooltip) stay
+    // on the strict value regardless of mode — those represent "what we'd
+    // really want here," not the runtime gate.
+    const shieldGateYes = selectShieldGate(shieldUsdcYes, depthShieldTolerancePct, mode);
+    const shieldGateNo = selectShieldGate(shieldUsdcNo, depthShieldTolerancePct, mode);
+
+    // Share-factor placement walk: ALWAYS uses the tolerant value regardless
+    // of mode. The order-manager places at the tolerant price every tick
+    // (it doesn't care whether we're in admit vs incumbent flow), so our
+    // simulated placement here must match that to give an accurate Q.
+    // Using the strict shield in admit mode would compute Q at a worse-
+    // priced placement than the order-manager actually produces, biasing
+    // share factor downward on tolerance-sensitive markets.
+    const sharePlacementShieldYes = applyShieldTolerance(shieldUsdcYes, depthShieldTolerancePct);
+    const sharePlacementShieldNo = applyShieldTolerance(shieldUsdcNo, depthShieldTolerancePct);
 
     // ── Queue ahead of our order (FIFO-correct protection metric) ─────
     // Sum USDC in the live bid book at prices ≥ our actual resting BUY price.
@@ -1120,7 +1184,17 @@ export function createHttpRewardsAdapter({
     let queueAheadUsdc = 0;
     let noQueueAheadUsdc = 0;
     if (bookData?.yesBook && liveBestBid !== undefined && liveBestAsk !== undefined) {
-      // YES leg — walk YES bids with the YES-side shield.
+      // Pass the TOLERANT (`sharePlacement*`) shields, NOT the strict ones.
+      // For active orders, computeQueueAheadOnSide ignores the shield value
+      // and walks from the bot's actual price — strict vs tolerant is a
+      // no-op here. For NON-active markets (admit candidates, skipped markets,
+      // and the dashboard's scanner-candidates view), the function simulates
+      // a hypothetical placement via shieldedBidPrice using the shield we
+      // pass. The order-manager will quote at the tolerant price if this
+      // market is admitted, so the scanner's predicted queueAhead must use
+      // the same shield. Using strict here would display a queueAhead
+      // computed against a deeper-than-reality placement — not what the
+      // operator would actually see once the market goes live.
       const activeYesBuy = activeBuyOrders.get(market.yesTokenId ?? clobMarket?.yesTokenId ?? "");
       queueAheadUsdc = computeQueueAheadOnSide(
         bookData.yesBook.bids,
@@ -1128,7 +1202,7 @@ export function createHttpRewardsAdapter({
         liveBestAsk,
         tickSizeForDepth,
         market.rewardsMaxSpread / 100,
-        shieldUsdcYes,
+        sharePlacementShieldYes,
         activeYesBuy,
       );
 
@@ -1147,7 +1221,7 @@ export function createHttpRewardsAdapter({
             noBestAsk,
             tickSizeForDepth,
             market.rewardsMaxSpread / 100,
-            shieldUsdcNo,
+            sharePlacementShieldNo,
             activeNoBuy,
           );
         }
@@ -1202,8 +1276,15 @@ export function createHttpRewardsAdapter({
             liveBestAsk,
             tickSizeForDepth,
             market.rewardsMaxSpread / 100, // convert % → price units
-            shieldUsdcYes,
-            shieldUsdcNo,
+            // Always pass the tolerance-relaxed shields here, regardless of
+            // admit vs incumbent mode. The order-manager places at the
+            // tolerant price every tick, so the simulated placement walk
+            // inside computeMarketShareFactor must match that to give an
+            // accurate Q. Using strict shield in admit mode would compute Q
+            // at a worse-priced placement than the runtime produces,
+            // understating share factor on tolerance-sensitive markets.
+            sharePlacementShieldYes,
+            sharePlacementShieldNo,
             yesCapital,
             noCapital,
             orderAlreadyInBook,
@@ -1450,8 +1531,16 @@ export function createHttpRewardsAdapter({
     // market, so a market that fails either side is unsafe end-to-end.
     const botYesBuy = activeBuyOrders.get(yesTokenId);
     const botNoBuy = activeBuyOrders.get(noTokenId);
-    const bidOk = canSatisfyShield("bid", bookData, market.rewardsMaxSpread / 100, clobMarket.tickSize, shieldUsdcYes, botYesBuy);
-    const askOk = canSatisfyShield("ask", bookData, market.rewardsMaxSpread / 100, clobMarket.tickSize, shieldUsdcNo, botNoBuy);
+    // Asymmetric admit-vs-stay shield gate (see `mode` doc on evaluate):
+    //   • admit (slow scan): shieldGate{Yes,No} === strict shield. Picky
+    //     entry — only admit markets with genuine in-zone depth.
+    //   • incumbent (fast scan): shieldGate{Yes,No} === tolerance-relaxed
+    //     shield. Forgiving stay — a small wobble in in-zone depth shouldn't
+    //     evict an active market, and the relaxed value matches the
+    //     order-manager's placement gate so a market we keep here is one
+    //     we'll actually quote on (avoids the zombie active-slot bug).
+    const bidOk = canSatisfyShield("bid", bookData, market.rewardsMaxSpread / 100, clobMarket.tickSize, shieldGateYes, botYesBuy);
+    const askOk = canSatisfyShield("ask", bookData, market.rewardsMaxSpread / 100, clobMarket.tickSize, shieldGateNo, botNoBuy);
     if (!bidOk || !askOk) {
       // Surface which leg(s) failed so the dashboard can display "YES BUY
       // unshieldable" vs "NO BUY unshieldable" vs "both" without each
@@ -2091,7 +2180,16 @@ export function createHttpRewardsAdapter({
         if (preSkip !== undefined) {
           skipped.push(preSkip);
         } else {
-          const result = evaluate(snapshot, capitalPerMarket, activeMarketIds, activeBuyOrders);
+          // Slow scan handles BOTH new admits and re-evaluating markets that
+          // are already in the active set (via activeMarketIds). The shield
+          // gate must be picky for genuine new entrants, but we don't want
+          // to evict an incumbent that wobbled below the strict threshold
+          // since the last scan — that's exactly the churn we're trying
+          // to suppress. Pick mode per-market based on whether this id is
+          // already active.
+          const isIncumbent = activeMarketIds?.has(snapshot.market.conditionId) ?? false;
+          const mode: ShieldGateMode = isIncumbent ? "incumbent" : "admit";
+          const result = evaluate(snapshot, capitalPerMarket, activeMarketIds, activeBuyOrders, mode);
           if (result.ok) {
             configs.push(result.config);
           } else {
@@ -2233,7 +2331,11 @@ export function createHttpRewardsAdapter({
       );
 
       for (const { snap } of refreshed) {
-        const result = evaluate(snap, capitalPerMarket, activeMarketIds, activeBuyOrders);
+        // Fast scan only ever evaluates active markets (incumbents) — it
+        // never adds. Always run in incumbent mode so a temporary depth
+        // wobble doesn't churn a market off the active set between slow
+        // ticks. Matches the order-manager's tolerant placement gate.
+        const result = evaluate(snap, capitalPerMarket, activeMarketIds, activeBuyOrders, "incumbent");
         if (result.ok) {
           configs.push(result.config);
         } else {

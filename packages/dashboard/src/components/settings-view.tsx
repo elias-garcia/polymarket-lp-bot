@@ -23,6 +23,7 @@ type BotStatus = "running" | "paused" | "restarting" | "crashed" | "stopped";
 type ConfigRow = {
   depthShieldMultiplier: string;
   depthShieldMinUsdc: string;
+  depthShieldTolerancePct: string | null;
   stopLossThreshold: string;
   totalCapital: string;
   bypassMinOrderSizeCheck: boolean;
@@ -59,6 +60,7 @@ type ApiResponse = {
 const EMPTY: ConfigRow = {
   depthShieldMultiplier: "",
   depthShieldMinUsdc: "",
+  depthShieldTolerancePct: null,
   stopLossThreshold: "",
   totalCapital: "",
   bypassMinOrderSizeCheck: false,
@@ -283,6 +285,16 @@ export function SettingsView(): React.JSX.Element {
 
     pos("depthShieldMultiplier",       form.depthShieldMultiplier,       "Depth shield multiplier");
     pos("depthShieldMinUsdc",          form.depthShieldMinUsdc,          "Depth shield min");
+    // Tolerance is optional in the DB; null/empty = fall back to default.
+    // When set, must lie in [0, 0.5] — a tolerance ≥ 50% would silently
+    // hollow out the shield gate and the operator should set the multiplier
+    // to 0 instead if they want the gate disabled.
+    if (form.depthShieldTolerancePct !== null && form.depthShieldTolerancePct !== "") {
+      const v = Number(form.depthShieldTolerancePct);
+      if (Number.isNaN(v) || v < 0 || v > 0.5) {
+        errs["depthShieldTolerancePct"] = "Tolerance must be between 0 and 0.5";
+      }
+    }
     range("stopLossThreshold",           form.stopLossThreshold,  0.001, 1,  "Stop-loss threshold");
     pos("totalCapital",                form.totalCapital,                "Total capital");
     pos("pollIntervalMs",              form.pollIntervalMs,              "Poll interval");
@@ -474,6 +486,14 @@ export function SettingsView(): React.JSX.Element {
           >
             <input className={inputCls} type="number" step="1" min="1" required
               value={form.depthShieldMinUsdc} onChange={str("depthShieldMinUsdc")} placeholder="500" />
+          </Field>
+          <Field
+            label="Depth shield tolerance"
+            hint="Fraction by which the strict shield is relaxed at gate / placement sites only — markets are admitted and quotes placed when in-zone depth is at least (1 − tolerance) × shield. Absorbs the wobble between the scanner's depth read and the order-manager's re-check that used to leave markets in a zombie 'admitted but never quoted' state. Persisted shield metric and tooltip stay strict. Empty = use default (0.20). 0 = strict gate. Must be ≤ 0.5."
+            error={errors["depthShieldTolerancePct"]}
+          >
+            <input className={inputCls} type="number" step="0.01" min="0" max="0.5"
+              value={form.depthShieldTolerancePct ?? ""} onChange={str("depthShieldTolerancePct")} placeholder="0.2" />
           </Field>
         </Section>
 

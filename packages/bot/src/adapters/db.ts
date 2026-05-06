@@ -119,6 +119,12 @@ export type BotConfigRow = {
   createdAt: Date;
   depthShieldMultiplier: string;
   depthShieldMinUsdc: string;
+  /**
+   * Tolerance applied to the strict shield at gate sites.
+   * null → fall back to the hardcoded default; 0 → disable relaxation;
+   * (0, 1) → admit at (1 − tolerance) × shield.
+   */
+  depthShieldTolerancePct: string | null;
   stopLossThreshold: string;
   totalCapital: string;
   bypassMinOrderSizeCheck: boolean;
@@ -862,6 +868,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         createdAt: r.createdAt,
         depthShieldMultiplier: r.depthShieldMultiplier,
         depthShieldMinUsdc: r.depthShieldMinUsdc,
+        depthShieldTolerancePct: r.depthShieldTolerancePct ?? null,
         stopLossThreshold: r.stopLossThreshold,
         totalCapital: r.totalCapital,
         bypassMinOrderSizeCheck: r.bypassMinOrderSizeCheck,
@@ -888,6 +895,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           createdAt: new Date(),
           depthShieldMultiplier: cfg.depthShieldMultiplier,
           depthShieldMinUsdc: cfg.depthShieldMinUsdc,
+          depthShieldTolerancePct: cfg.depthShieldTolerancePct ?? null,
           stopLossThreshold: cfg.stopLossThreshold,
           totalCapital: cfg.totalCapital,
           bypassMinOrderSizeCheck: cfg.bypassMinOrderSizeCheck,

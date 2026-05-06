@@ -1,0 +1,134 @@
+/**
+ * Tests for `mergeDbConfig`'s startup validator.
+ *
+ * Production hardens runtime-relevant config knobs at boot — a misconfigured
+ * DB row should fail fast with a descriptive error rather than silently
+ * degrading runtime behaviour later. The dashboard already validates input
+ * (e.g. caps `depthShieldTolerancePct` at 0.5), but the column is plain
+ * `numeric` with no DB CHECK constraint, so a hand-edited row or a
+ * code-path that bypasses the dashboard could persist a bad value.
+ *
+ * Currently covered:
+ *   • lp.depthShieldTolerancePct ∈ [0, 1)
+ *
+ * Add new cases here as `validateConfig` grows.
+ */
+
+import { describe, it, expect } from "vitest";
+import { mergeDbConfig } from "../../src/core/config-loader";
+import { config as defaults } from "../../src/config";
+import type { BotConfigRow } from "../../src/adapters/db";
+
+// Mirrors the shape of a real bot_config row — every column populated with
+// values that pass the rest of the loader so the only thing under test is
+// the depth-shield tolerance.
+function validRow(overrides: Partial<BotConfigRow> = {}): BotConfigRow {
+  return {
+    id: 1,
+    createdAt: new Date(),
+    depthShieldMultiplier: "0.4",
+    depthShieldMinUsdc: "1000",
+    depthShieldTolerancePct: "0.2",
+    stopLossThreshold: "0.075",
+    totalCapital: "25000",
+    bypassMinOrderSizeCheck: false,
+    orderSizingTolerancePct: "0.10",
+    pollIntervalMs: 600_000,
+    fastScanIntervalMs: 150_000,
+    minRatePerDay: "13",
+    maxActiveMarkets: 12,
+    allowedTagSlugs: null,
+    skipMarketsStartingWithinHours: "336",
+    absentScanTolerance: 3,
+    hysteresisMarginPct: "50",
+    tickIntervalMs: 1_000,
+    unwindIntervalMs: 5_000,
+    periodicRepostIntervalMs: 30_000,
+    preEventFakThresholdHours: "2",
+    ...overrides,
+  };
+}
+
+describe("mergeDbConfig validation: depthShieldTolerancePct", () => {
+  it("accepts the production default (0.20)", () => {
+    expect(() => mergeDbConfig(defaults, validRow({ depthShieldTolerancePct: "0.2" }))).not.toThrow();
+  });
+
+  it("accepts 0 (strict gate, tolerance disabled)", () => {
+    expect(() => mergeDbConfig(defaults, validRow({ depthShieldTolerancePct: "0" }))).not.toThrow();
+  });
+
+  it("accepts the upper edge (0.5 — same cap as the dashboard)", () => {
+    // Runtime cap intentionally matches dashboard cap so a value the
+    // dashboard accepted will boot successfully and a value the dashboard
+    // rejected gets caught at startup if it slipped in via direct DB write.
+    expect(() => mergeDbConfig(defaults, validRow({ depthShieldTolerancePct: "0.5" }))).not.toThrow();
+  });
+
+  it("rejects values above the dashboard cap (e.g. 0.6)", () => {
+    // Catches rows that bypass the dashboard validation (manual SQL,
+    // migration scripts, etc.). A tolerance above 0.5 would push the gate
+    // below 50% of the strict shield — too loose to be doing meaningful
+    // work, and outside the operating envelope the dashboard documents.
+    expect(() => mergeDbConfig(defaults, validRow({ depthShieldTolerancePct: "0.6" })))
+      .toThrow(/depthShieldTolerancePct/);
+    expect(() => mergeDbConfig(defaults, validRow({ depthShieldTolerancePct: "0.9" })))
+      .toThrow(/depthShieldTolerancePct/);
+  });
+
+  it("accepts null in DB (falls back to hardcoded default)", () => {
+    // Fallback path: row exists but column is null (e.g. legacy row from
+    // before the column was added). Loader uses defaults.lp.depthShieldTolerancePct.
+    expect(() => mergeDbConfig(defaults, validRow({ depthShieldTolerancePct: null }))).not.toThrow();
+  });
+
+  it("rejects negative tolerance", () => {
+    expect(() => mergeDbConfig(defaults, validRow({ depthShieldTolerancePct: "-0.1" })))
+      .toThrow(/depthShieldTolerancePct/);
+  });
+
+  it("rejects tolerance ≥ 1 (would zero the gate silently)", () => {
+    expect(() => mergeDbConfig(defaults, validRow({ depthShieldTolerancePct: "1" })))
+      .toThrow(/depthShieldTolerancePct/);
+    expect(() => mergeDbConfig(defaults, validRow({ depthShieldTolerancePct: "1.5" })))
+      .toThrow(/depthShieldTolerancePct/);
+  });
+
+  it("error message references the [0, 0.5] range", () => {
+    let captured: Error | undefined;
+    try {
+      mergeDbConfig(defaults, validRow({ depthShieldTolerancePct: "0.7" }));
+    } catch (err) {
+      captured = err as Error;
+    }
+    expect(captured).toBeDefined();
+    expect(captured!.message).toContain("0.5");
+  });
+
+  it("rejects non-numeric strings (NaN after Number())", () => {
+    // A misformatted DB row (someone hand-edited "twenty percent" or similar)
+    // would parse to NaN and silently break the gate. Catch it at boot.
+    expect(() => mergeDbConfig(defaults, validRow({ depthShieldTolerancePct: "twenty percent" })))
+      .toThrow(/depthShieldTolerancePct/);
+  });
+
+  it("error message mentions the offending value", () => {
+    // Operators reading the boot log shouldn't have to consult the source
+    // to figure out what went wrong.
+    let captured: Error | undefined;
+    try {
+      mergeDbConfig(defaults, validRow({ depthShieldTolerancePct: "5" }));
+    } catch (err) {
+      captured = err as Error;
+    }
+    expect(captured).toBeDefined();
+    expect(captured!.message).toContain("5");
+  });
+
+  it("validates the hardcoded defaults too (defends against bad commits)", () => {
+    // Boot path when the DB has no rows yet (first run) skips the row merge
+    // but still has to validate. A future commit that puts a bad default
+    // into src/config.ts would otherwise silently ship.
+    expect(() => mergeDbConfig(defaults, null)).not.toThrow();
+  });
+});

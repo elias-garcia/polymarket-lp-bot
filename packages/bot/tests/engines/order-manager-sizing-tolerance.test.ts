@@ -163,6 +163,9 @@ function buildHarness(tolerancePct: number, allocatedCapital: number, restingSiz
     lp: {
       depthShieldMultiplier: 0.001, // tiny multiplier so bidVol24h=0 doesn't block
       depthShieldMinUsdc: 100,
+      // Strict gate — orderSizing tolerance tests don't exercise the
+      // shield-tolerance path; pinning to 0 keeps existing assertions stable.
+      depthShieldTolerancePct: 0,
       // Disable NO-side for this test suite — these tests exercise
       // single-order tolerance matching and only mount a YES-side resting
       // order in the state fixture. With askSideCapitalRatio > 0 the

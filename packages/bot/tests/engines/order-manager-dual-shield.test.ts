@@ -131,6 +131,13 @@ function buildHarness(opts: {
   allocatedCapital: number;
   depthShieldMultiplier?: number;
   depthShieldMinUsdc?: number;
+  /**
+   * Tolerance applied to the strict shield at the order-manager's placement
+   * gate. Defaults to 0 (strict) so existing tests assert exact placement
+   * against the strict shield walk. Set to e.g. 0.2 to exercise the
+   * tolerant-gate path the production bot runs in.
+   */
+  depthShieldTolerancePct?: number;
 }): Harness {
   const bus = new EventEmitter<BotEvents>();
   let botState: BotState = {
@@ -163,6 +170,11 @@ function buildHarness(opts: {
     lp: {
       depthShieldMultiplier: opts.depthShieldMultiplier ?? 0.4,
       depthShieldMinUsdc: opts.depthShieldMinUsdc ?? 100,
+      // Default to strict (0) — the legacy tests in this file assert exact
+      // placement prices against the strict shield walk. Pass
+      // `depthShieldTolerancePct: 0.2` from a test to exercise the tolerant-
+      // gate path that the production bot uses.
+      depthShieldTolerancePct: opts.depthShieldTolerancePct ?? 0,
       askSideCapitalRatio: 0.5,
       periodicRepost: { intervalMs: 0 },
     },
@@ -376,7 +388,7 @@ describe("order-manager-engine: per-leg shields (askVol24h drives NO shield)", (
     } as unknown as Parameters<typeof createOrderManagerEngine>[0]["log"];
     const config: Config = {
       tickIntervalMs: 1000,
-      lp: { depthShieldMultiplier: 0.4, depthShieldMinUsdc: 100, askSideCapitalRatio: 0.5, periodicRepost: { intervalMs: 0 } },
+      lp: { depthShieldMultiplier: 0.4, depthShieldMinUsdc: 100, depthShieldTolerancePct: 0, askSideCapitalRatio: 0.5, periodicRepost: { intervalMs: 0 } },
       orderSizing: { totalCapital: 1_000, bypassMinOrderSizeCheck: false, orderSizingTolerancePct: 0.10 },
       unwind: { intervalMs: 5_000, maxDumpSlippage: 0.05, passiveUnwindTimeoutMs: 90 * 60_000 },
       rewardScanner: { pollIntervalMs: 60_000, minRatePerDay: 10, maxActiveMarkets: 10 },
@@ -415,6 +427,120 @@ describe("order-manager-engine: per-leg shields (askVol24h drives NO shield)", (
         expect(yesOrder.price).toBeCloseTo(0.50, 5);
       }
     }
+
+    await engine.stop();
+  });
+});
+
+// ─── Tolerance-relaxed gate ──────────────────────────────────────────
+//
+// End-to-end check that the order-manager's placement gate honours
+// `depthShieldTolerancePct` and consequently produces a quote in the band
+// where strict-shield placement would have walked back (or failed entirely).
+//
+// This is the production-mode path — without this test we'd only have the
+// pure helper tests in tests/pure/depth-shield.test.ts; here we verify the
+// wire-up from `config.lp.depthShieldTolerancePct` → `applyShieldTolerance`
+// → `shieldedBidPrice` actually changes the placement price the engine
+// emits.
+
+describe("order-manager-engine: tolerance-relaxed shield (production path)", () => {
+  it("places at best bid under tolerance where strict would walk back one tick", async () => {
+    // Setup chosen so the YES leg's strict shield STRADDLES the depth at
+    // best bid:
+    //
+    //   bidVol24h = 12_000, multiplier = 0.4 → strict shieldYes = $4,800
+    //   YES bid 0.85 has 5,000 tokens → $4,250 ahead of us at best bid.
+    //
+    // Strict path: $4,250 < $4,800 → walk to 0.84. cumulative becomes
+    //              $4,250 + $2,520 = $6,770 ≥ $4,800 → place at 0.84.
+    // Tolerant path (t=0.2 → gate $3,840): $4,250 ≥ $3,840 at 0.85 →
+    //              place at 0.85 (no walkback).
+    //
+    // Asserting the placement price equals 0.85 confirms the tolerance was
+    // actually applied at the gate. If we'd accidentally left the gate at
+    // strict, this test would observe 0.84 and fail.
+    const { bus, engine, postOrders } = buildHarness({
+      bidVol24h: 12_000,
+      askVol24h: 100,           // tiny — keeps NO leg out of the way
+      allocatedCapital: 1_000,
+      depthShieldTolerancePct: 0.2,
+    });
+
+    await engine.start();
+    bus.emit("lp:spread-calculated", spreadEvent());
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(postOrders).toHaveBeenCalledOnce();
+    const batch = postOrders.mock.calls[0]![0] as Array<{ tokenId: string; price: number }>;
+    const yesOrder = batch.find((o) => o.tokenId === YES_TOKEN);
+    expect(yesOrder, "YES BUY should be present (tolerant gate satisfied at best bid)").toBeDefined();
+    expect(yesOrder!.price).toBeCloseTo(0.85, 5);
+
+    await engine.stop();
+  });
+
+  it("strict-baseline regression: same setup with t=0 walks back to 0.84", async () => {
+    // Cross-check the previous test by running the SAME book + vols with
+    // tolerance disabled. Without this, the tolerance test alone could pass
+    // by coincidence (e.g. if the strict path also happened to place at
+    // 0.85 for a different reason). Here we confirm strict really does walk
+    // back, so the difference observed above is genuinely attributable to
+    // tolerance.
+    const { bus, engine, postOrders } = buildHarness({
+      bidVol24h: 12_000,
+      askVol24h: 100,
+      allocatedCapital: 1_000,
+      depthShieldTolerancePct: 0,
+    });
+
+    await engine.start();
+    bus.emit("lp:spread-calculated", spreadEvent());
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(postOrders).toHaveBeenCalledOnce();
+    const batch = postOrders.mock.calls[0]![0] as Array<{ tokenId: string; price: number }>;
+    const yesOrder = batch.find((o) => o.tokenId === YES_TOKEN);
+    expect(yesOrder).toBeDefined();
+    // 0.84 — strict walk one tick back so cumulative ($6,770) clears $4,800.
+    expect(yesOrder!.price).toBeCloseTo(0.84, 5);
+
+    await engine.stop();
+  });
+
+  it("places at best bid under tolerance where strict would suppress entirely", async () => {
+    // More aggressive setup: strict shield exceeds the entire in-zone bid
+    // depth, so strict mode would suppress the YES BUY (return null).
+    // Tolerance brings the gate below the cumulative depth, recovering the
+    // quote. This is the real production failure mode the asymmetric
+    // design fixes — without tolerance the slot was a zombie.
+    //
+    //   bidVol24h = 30_000 → strict shieldYes = $12,000
+    //   In-zone cumulative on the test book (rewardsMaxSpread=0.10, so the
+    //   walk reaches 0.85 → 0.84 → 0.83): $4,250 + $2,520 + $4,150 = $10,920.
+    //   Strict: $10,920 < $12,000 → walkBidsForShield returns
+    //           {satisfied: false} → shieldedBidPrice → null → no order.
+    //   Tolerant (t=0.2): gate = $9,600. At 0.83 cumulative $10,920 ≥
+    //                     $9,600 → satisfied → place at 0.83 (deepest in-
+    //                     zone level meeting the tolerant gate).
+    const { bus, engine, postOrders, signOrder } = buildHarness({
+      bidVol24h: 30_000,
+      askVol24h: 100,
+      allocatedCapital: 1_000,
+      depthShieldTolerancePct: 0.2,
+    });
+
+    await engine.start();
+    bus.emit("lp:spread-calculated", spreadEvent());
+    await new Promise((r) => setTimeout(r, 20));
+
+    const signedTokens = signOrder.mock.calls.map((c) => (c[0] as { tokenId: string }).tokenId);
+    expect(signedTokens, "YES BUY should be signed under tolerance").toContain(YES_TOKEN);
+
+    const batch = postOrders.mock.calls[0]![0] as Array<{ tokenId: string; price: number }>;
+    const yesOrder = batch.find((o) => o.tokenId === YES_TOKEN);
+    expect(yesOrder).toBeDefined();
+    expect(yesOrder!.price).toBeCloseTo(0.83, 5);
 
     await engine.stop();
   });

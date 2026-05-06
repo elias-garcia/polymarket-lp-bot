@@ -289,6 +289,9 @@ async function main(): Promise<void> {
     bypassMinOrderSizeCheck: config.orderSizing.bypassMinOrderSizeCheck,
     depthShieldMultiplier: config.lp.depthShieldMultiplier,
     depthShieldMinUsdc: config.lp.depthShieldMinUsdc,
+    // Must match the order-manager's tolerance — the two compute the same
+    // gate threshold and a mismatch produces zombie active markets.
+    depthShieldTolerancePct: config.lp.depthShieldTolerancePct,
     stopLossThreshold: config.unwind.stopLossThreshold,
     // Must match the order-manager's split so the scanner's share-factor
     // prediction stays consistent with actual placement.
