@@ -375,6 +375,7 @@ export function createDryRunClobAdapter({
     cancelMarketOrders,
     cancelAll,
     getOrderbook: (tokenId) => real.getOrderbook(tokenId),
+    getOrderbooks: (tokenIds) => real.getOrderbooks(tokenIds),
     getMidpoint: (tokenId) => real.getMidpoint(tokenId),
     getOpenOrders,
     getRecentTrades: () => Promise.resolve([]),

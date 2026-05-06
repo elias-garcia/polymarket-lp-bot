@@ -137,6 +137,17 @@ export type HttpClobAdapter = {
   /** Get current orderbook snapshot. */
   getOrderbook(tokenId: TokenId): Promise<Orderbook>;
 
+  /**
+   * Batched orderbook fetch via POST /books. Returns a Map keyed by
+   * token_id; tokens the server omits from the response are absent from
+   * the map. Internally chunks long inputs (50 token_ids per HTTP call)
+   * to keep response sizes manageable. Use this from the scanner to fetch
+   * many books per slow tick instead of fanning out one HTTP request per
+   * market — the per-token shape would otherwise burn through the CLOB's
+   * 50/10s rate limit on /books in "all" mode.
+   */
+  getOrderbooks(tokenIds: ReadonlyArray<TokenId>): Promise<Map<TokenId, Orderbook>>;
+
   /** Get current midpoint price. */
   getMidpoint(tokenId: TokenId): Promise<number>;
 
@@ -1026,173 +1037,19 @@ export async function createHttpClobAdapter({
 
   // ── read ──────────────────────────────────────────────────────
 
-  // Polymarket's CLOB has a published rate limit of 50 requests per 10s on
-  // POST /books (per their docs/error response: "rate limit set at 50
-  // requests every 10 seconds"). The scanner's "all" mode pushes the
-  // candidate set to 200+ markets per slow tick, which would burn through
-  // the 50-token budget in the first 10s of every scan and trip 429s for
-  // the rest. We pace below the cap with a sliding-window limiter and
-  // back off + retry on the inevitable transient breaches.
-  //
-  // Window: 10s, budget 30 (60% of the published 50-cap to leave headroom
-  // for /trades, /price, and any other concurrent endpoint that shares
-  // this bucket). A token is "spent" the moment a request fires, and ages
-  // out 10s later; new requests await the oldest token's expiry when the
-  // budget is exhausted.
-  const BOOKS_RATE_WINDOW_MS = 10_000;
-  const BOOKS_RATE_BUDGET = 30;
-  const recentBookRequestsAtMs: number[] = [];
-
-  async function awaitBooksRateBudget(): Promise<void> {
-    // Loop because by the time we wake up, another concurrent caller may
-    // have spent the freed token before us. Re-check on each iteration.
-    while (true) {
-      const now = Date.now();
-      // Drop tokens older than the window.
-      while (
-        recentBookRequestsAtMs.length > 0
-        && recentBookRequestsAtMs[0]! <= now - BOOKS_RATE_WINDOW_MS
-      ) {
-        recentBookRequestsAtMs.shift();
-      }
-      if (recentBookRequestsAtMs.length < BOOKS_RATE_BUDGET) {
-        recentBookRequestsAtMs.push(now);
-        return;
-      }
-      // Budget exhausted — sleep until the oldest token is about to expire,
-      // then re-check (another caller might have grabbed the slot first).
-      const oldestAge = now - recentBookRequestsAtMs[0]!;
-      const waitMs = Math.max(50, BOOKS_RATE_WINDOW_MS - oldestAge);
-      await new Promise((resolve) => setTimeout(resolve, waitMs));
-    }
-  }
-
   /**
-   * Sleep for `ms` milliseconds. Inline helper — pulled out so the retry
-   * loop reads cleanly.
+   * Sort the raw {price, size} levels into the orientation downstream code
+   * expects: bids descending (best first), asks ascending (best first).
+   * The CLOB returns bids ascending and asks descending, so we always need
+   * to reorder; isolating the work here keeps both single-token and batch
+   * accessors algebraically identical.
    */
-  async function sleep(ms: number): Promise<void> {
-    await new Promise((resolve) => setTimeout(resolve, ms));
-  }
-
-  /**
-   * Compute the back-off delay for the Nth failed POST /books attempt.
-   * Honours `Retry-After` when the server provides it (parsed as seconds);
-   * otherwise truncated-exponential with full jitter — same shape used in
-   * the historical /trades retry that handled Cloudflare's 200/10s cap.
-   * Full jitter is critical for parallel callers: narrow ±20% jitter
-   * keeps retries synchronised and fails to drain the rate-limit window.
-   */
-  function getOrderbookBackoffMs(attempt: number, retryAfterSec: number | null): number {
-    if (retryAfterSec !== null && Number.isFinite(retryAfterSec) && retryAfterSec > 0) {
-      // Server-provided wait is authoritative; add a small random padding
-      // so a synchronised burst doesn't all wake up at the same instant.
-      return retryAfterSec * 1000 + Math.floor(Math.random() * 200);
-    }
-    // Truncated-exponential with full jitter, capped at 8s.
-    const cap = Math.min(8000, 500 * 2 ** attempt);
-    return Math.floor(Math.random() * cap);
-  }
-
-  async function getOrderbook(tokenId: TokenId): Promise<Orderbook> {
-    // Use POST /books instead of GET /book.
-    // The GET endpoint is aggressively CDN-cached and frequently returns stale
-    // or incomplete (raw single-token) data. The POST endpoint bypasses CDN
-    // caching entirely and always returns the full MERGED order book — the same
-    // data the Polymarket website uses.
-    const path = `/books`;
-    const url = `${apiUrl}${path}`;
-    const body = JSON.stringify([{ token_id: tokenId }]);
-
-    // Up to 4 attempts (1 + 3 retries). Empirically the 50/10s cap is
-    // recoverable within ~10-20s of waiting; 4 attempts × max 8s per
-    // back-off ≈ 30s is enough to ride out a saturated window without
-    // holding the scan open forever.
-    const MAX_ATTEMPTS = 4;
-    let lastError: unknown;
-
-    for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-      // Enforce the local rate budget BEFORE firing — prevents predictable
-      // 429s from happening at all, leaving the retry loop for genuinely
-      // unexpected ones (server-side bursts, CDN issues, etc.).
-      await awaitBooksRateBudget();
-
-      log.debug({ method: "POST", path, body, attempt }, "HTTP → request");
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body,
-      });
-
-      if (res.status === 429) {
-        // Rate limit. Read body and Retry-After (server may give us an
-        // exact wait); back off and retry. On final attempt, fall through
-        // to the !res.ok branch and throw with the captured body so the
-        // caller's logger can surface it (this is what made the diagnosis
-        // possible after we removed the silent .catch in http-rewards).
-        const text = await res.text();
-        const retryAfterRaw = res.headers.get("Retry-After");
-        const retryAfterSec = retryAfterRaw !== null ? Number(retryAfterRaw) : null;
-        if (attempt < MAX_ATTEMPTS - 1) {
-          const waitMs = getOrderbookBackoffMs(attempt, retryAfterSec);
-          log.warn(
-            { method: "POST", path, attempt, waitMs, retryAfterSec, responseBody: text.slice(0, 200) },
-            "HTTP ← 429 — backing off",
-          );
-          await sleep(waitMs);
-          continue;
-        }
-        // Out of retries — throw with the body for diagnostics.
-        log.warn({ method: "POST", path, status: 429, responseBody: text }, "HTTP ← 429 — exhausted retries");
-        throw new Error(`POST ${path} failed (429): ${text}`);
-      }
-
-      if (!res.ok) {
-        const text = await res.text();
-        log.warn({ method: "POST", path, status: res.status, responseBody: text }, "HTTP ← error response");
-        // Other 5xx responses are transient too — retry the same way as 429,
-        // minus the Retry-After path (most non-rate-limit errors don't carry
-        // it). 4xx (excluding 429) are caller-side and not worth retrying.
-        if (res.status >= 500 && attempt < MAX_ATTEMPTS - 1) {
-          const waitMs = getOrderbookBackoffMs(attempt, null);
-          log.warn(
-            { method: "POST", path, status: res.status, attempt, waitMs },
-            "HTTP ← 5xx — backing off",
-          );
-          await sleep(waitMs);
-          continue;
-        }
-        throw new Error(`POST ${path} failed (${res.status.toString()}): ${text}`);
-      }
-
-      // Success path. Parse + return.
-      const json: unknown = await res.json();
-      log.debug({ method: "POST", path, status: res.status, body: json }, "HTTP ← response");
-      const books = orderbookBatchSchema.parse(json);
-
-      if (books.length === 0) {
-        throw new Error(`POST ${path} returned empty array for token ${tokenId}`);
-      }
-      return finalizeOrderbookResponse(books, tokenId);
-    }
-
-    // Unreachable — every loop iteration either returns or throws — but the
-    // type system can't prove it. Re-throw the last captured error if any.
-    throw lastError ?? new Error(`POST ${path}: exhausted retries with no captured error`);
-  }
-
   function finalizeOrderbookResponse(
-    books: ReadonlyArray<{ asset_id: string; bids: ReadonlyArray<{ price: number; size: number }>; asks: ReadonlyArray<{ price: number; size: number }> }>,
+    book: { asset_id: string; bids: ReadonlyArray<{ price: number; size: number }>; asks: ReadonlyArray<{ price: number; size: number }> },
     tokenId: TokenId,
   ): Orderbook {
-    const book = books[0]!;
-
-    // The CLOB API returns bids in ASCENDING order (worst→best) and asks in
-    // DESCENDING order (worst→best). Downstream code expects bids[0] = best
-    // bid (highest) and asks[0] = best ask (lowest), so sort them here.
     const sortedBids = [...book.bids].sort((a, b) => b.price - a.price);
     const sortedAsks = [...book.asks].sort((a, b) => a.price - b.price);
-
     return {
       marketId: book.asset_id,
       tokenId,
@@ -1200,6 +1057,86 @@ export async function createHttpClobAdapter({
       asks: sortedAsks,
       timestamp: new Date(),
     };
+  }
+
+  async function getOrderbook(tokenId: TokenId): Promise<Orderbook> {
+    // Single-token path: thin wrapper over `getOrderbooks` so the batched
+    // endpoint is the single source of truth for response handling. Used by
+    // unwind/runtime callers that only need one book at a time.
+    const map = await getOrderbooks([tokenId]);
+    const book = map.get(tokenId);
+    if (book === undefined) {
+      throw new Error(`POST /books returned no entry for token ${tokenId}`);
+    }
+    return book;
+  }
+
+  /**
+   * Batched orderbook fetch — POST /books accepts an array of token_ids and
+   * returns one entry per token. Calling it once per token (the previous
+   * shape) burnt N HTTP requests for N markets and consistently tripped the
+   * published 50/10s rate limit on `/books` once we widened the scanner to
+   * "all" mode (200+ markets/scan). Batching collapses that to ~ceil(N/50)
+   * calls per scan, which is well under the limit and an order of magnitude
+   * faster end-to-end (no per-request handshake, gzip amortisation, etc.).
+   *
+   * Internal chunk size of 50 is a defensive cap on response size — each
+   * book carries ~10–50 KB of levels, and a single 200-token call would
+   * return multi-MB JSON that's painful to parse and easy to truncate at
+   * intermediaries. 50 markets ≈ 0.5–2 MB per response.
+   *
+   * Returned Map is keyed by the token_id you passed in (string equality).
+   * Tokens that the server omits from the response are absent from the map
+   * — the caller decides whether to treat that as an error or a soft skip.
+   */
+  async function getOrderbooks(
+    tokenIds: ReadonlyArray<TokenId>,
+  ): Promise<Map<TokenId, Orderbook>> {
+    const result = new Map<TokenId, Orderbook>();
+    if (tokenIds.length === 0) return result;
+
+    const path = `/books`;
+    const url = `${apiUrl}${path}`;
+    const CHUNK = 50;
+
+    for (let i = 0; i < tokenIds.length; i += CHUNK) {
+      const chunk = tokenIds.slice(i, i + CHUNK);
+      const body = JSON.stringify(chunk.map((token_id) => ({ token_id })));
+
+      log.debug(
+        { method: "POST", path, count: chunk.length, totalCount: tokenIds.length, chunkStart: i },
+        "HTTP → request (batched)",
+      );
+
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+      });
+
+      if (!res.ok) {
+        const text = await res.text();
+        log.warn(
+          { method: "POST", path, status: res.status, count: chunk.length, responseBody: text },
+          "HTTP ← error response (batched)",
+        );
+        throw new Error(`POST ${path} failed (${res.status.toString()}) for ${chunk.length.toString()} tokens: ${text}`);
+      }
+
+      const json: unknown = await res.json();
+      const books = orderbookBatchSchema.parse(json);
+
+      // Server is documented to return one entry per requested token, but we
+      // map by `asset_id` rather than positional index — robust against any
+      // future re-ordering or de-duplication on the server side.
+      for (const book of books) {
+        // asset_id is the token_id in string form; the request used the same
+        // form, so map lookups by tokenId line up directly.
+        result.set(book.asset_id as TokenId, finalizeOrderbookResponse(book, book.asset_id as TokenId));
+      }
+    }
+
+    return result;
   }
 
   async function getMidpoint(tokenId: TokenId): Promise<number> {
@@ -1315,6 +1252,7 @@ export async function createHttpClobAdapter({
     cancelMarketOrders,
     cancelAll,
     getOrderbook,
+    getOrderbooks,
     getMidpoint,
     getOpenOrders,
     getRecentTrades,

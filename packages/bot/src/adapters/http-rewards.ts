@@ -2155,6 +2155,64 @@ export function createHttpRewardsAdapter({
       return clobAdapter.getMarket(conditionId);
     }
 
+    // ── Batched book fetch (replaces per-market POST /books) ──────────
+    // POST /books accepts an array of token_ids and returns one entry per
+    // token in a single response. Calling it once per market — the previous
+    // shape — burnt N requests for N candidates and consistently tripped
+    // the published 50/10s rate limit on /books in "all" mode. Batching
+    // collapses that to ~ceil(N/50) calls per scan (≤4 for ~200 markets),
+    // well under the cap and an order of magnitude faster end-to-end.
+    //
+    // Token-ID resolution prefers `market.yesTokenId` (from the rewards API
+    // response, which usually carries it) and falls back to Gamma's batched
+    // enrichment. Markets where neither source has a token ID will land on
+    // the per-market `clobAdapter.getMarket` fallback inside the loop below
+    // and may still produce a single-market book fetch if their fallback
+    // metadata succeeds. That's the rare path; in production the rewards
+    // API populates tokens for >99% of LP-reward markets.
+    const tokenIdsForBatch: string[] = [];
+    const tokenIdByConditionId = new Map<string, string>();
+    for (const m of cheapFiltered) {
+      const tokenId =
+        m.yesTokenId
+        ?? gammaEnrichments.get(m.conditionId)?.yesTokenId;
+      if (tokenId !== undefined) {
+        tokenIdsForBatch.push(tokenId);
+        tokenIdByConditionId.set(m.conditionId, tokenId);
+      }
+    }
+
+    let preFetchedBooks = new Map<string, BookData>();
+    let preFetchedBooksError: string | undefined;
+    if (tokenIdsForBatch.length > 0) {
+      try {
+        const orderbooks = await clobAdapter.getOrderbooks(tokenIdsForBatch);
+        for (const [tokenId, book] of orderbooks) {
+          preFetchedBooks.set(tokenId, { yesBook: book });
+        }
+        log.debug(
+          {
+            requested: tokenIdsForBatch.length,
+            returned: orderbooks.size,
+            chunks: Math.ceil(tokenIdsForBatch.length / 50),
+          },
+          "Phase 3 batched book fetch complete",
+        );
+      } catch (err: unknown) {
+        // Single-call failure cascades to every market in the batch — they
+        // all land in `book_fetch_failed` with this error attached. The
+        // single error is captured here and threaded into each market's
+        // snapshot via `bookFetchError` so the dashboard surfaces the
+        // shared cause (e.g. "POST /books failed (429): rate limit ...")
+        // instead of dozens of individually-failed-looking rows.
+        preFetchedBooksError = err instanceof Error ? err.message : String(err);
+        log.warn(
+          { error: preFetchedBooksError, requested: tokenIdsForBatch.length },
+          "scanner: batched getOrderbooks failed — every candidate will be skipped as book_fetch_failed",
+        );
+      }
+    }
+
     for (let i = 0; i < cheapFiltered.length; i += CLOB_BATCH_SIZE) {
       const batch = cheapFiltered.slice(i, i + CLOB_BATCH_SIZE);
 
@@ -2165,28 +2223,73 @@ export function createHttpRewardsAdapter({
           const clobMarket = clobResult.ok ? clobResult.market : undefined;
           const clobError = !clobResult.ok ? clobResult.error : undefined;
 
-          // ── Stage 2: order book.
-          // POST /books returns the full MERGED order book (both YES and NO token
-          // orders unified), so a single fetch is sufficient.
+          // ── Stage 2: order book — read from the pre-fetched batch map.
           //
-          // Captures the failure cause when getOrderbook throws so downstream
-          // can route the market to a distinct `book_fetch_failed` skip
-          // instead of letting it silently land in `shield_unsatisfiable`.
-          // The old `.catch(() => undefined)` swallowed every failure mode
-          // (HTTP 429/503, schema parse, network timeout) and made the cause
-          // invisible — operators saw "Shield (both)" with $0 depth and
-          // had no way to tell whether the depth was genuinely insufficient
-          // or the bot never got a book at all. See `book_fetch_failed`
-          // doc on SkippedMarket.
+          // Resolution path:
+          //   1. Prefer the token ID we resolved during pre-fetch (from
+          //      market.yesTokenId or Gamma's batched enrichment).
+          //   2. Fall back to clobMarket.yesTokenId if Stage 1's per-market
+          //      CLOB getMarket() filled it in late (only fires when neither
+          //      rewards API nor Gamma had a token ID up front).
+          //
+          // Failure attribution mirrors the previous shape:
+          //   • Pre-fetch succeeded and our token's book is in the map → use it.
+          //   • Pre-fetch succeeded but our token is missing → server omitted
+          //     the entry (rare; legacy or invalid token).
+          //   • Pre-fetch failed wholesale → every market in this scan
+          //     inherits the same `bookFetchError` and lands in
+          //     `book_fetch_failed`. The dashboard then shows the shared
+          //     cause (e.g. 429 body) on every row, which is the right
+          //     signal — one failure dragged the whole scan down.
+          //   • Late-resolved tokenId (Gamma didn't have it but CLOB
+          //     getMarket did) → fall through to a single-market HTTP fetch
+          //     here, since the pre-fetch couldn't have included it. This
+          //     path is rare in production and stays bounded.
           let bookData: BookData | undefined;
           let bookFetchError: string | undefined;
           const yesTokenId = market.yesTokenId ?? clobMarket?.yesTokenId;
-          if (yesTokenId) {
-            try {
-              const yesBook = await clobAdapter.getOrderbook(yesTokenId);
-              bookData = { yesBook };
-              // Diagnostic: log the raw bid levels returned by the CLOB for this market
-              // so we can verify the snapshot is complete (not just top-level).
+          if (yesTokenId !== undefined) {
+            const preFetched = preFetchedBooks.get(yesTokenId);
+            if (preFetched !== undefined) {
+              bookData = preFetched;
+            } else if (preFetchedBooksError !== undefined) {
+              // Whole-batch failure — surface the shared cause.
+              bookFetchError = preFetchedBooksError;
+            } else if (tokenIdByConditionId.has(market.conditionId)) {
+              // The pre-fetch ran with this tokenId but the server omitted
+              // it from the response. Treat as a per-market book failure.
+              bookFetchError = `POST /books returned no entry for token ${yesTokenId}`;
+              log.warn(
+                {
+                  conditionId: market.conditionId,
+                  title: market.question,
+                  yesTokenId,
+                },
+                "scanner: token missing from batched /books response",
+              );
+            } else {
+              // Late-resolved token (Gamma + rewards API both lacked it,
+              // CLOB getMarket() filled it in). Fall back to a single-market
+              // fetch — this path is rare and bounded.
+              try {
+                const yesBook = await clobAdapter.getOrderbook(yesTokenId);
+                bookData = { yesBook };
+              } catch (err: unknown) {
+                bookFetchError = err instanceof Error ? err.message : String(err);
+                log.warn(
+                  {
+                    conditionId: market.conditionId,
+                    title: market.question,
+                    yesTokenId,
+                    error: bookFetchError,
+                  },
+                  "scanner: late-resolved getOrderbook fallback failed",
+                );
+              }
+            }
+
+            if (bookData?.yesBook !== undefined) {
+              const yesBook = bookData.yesBook;
               const allBids = yesBook.bids.map((b) => `${(b.price * 100).toFixed(0)}¢×${b.size.toFixed(2)}`);
               log.debug(
                 {
@@ -2197,17 +2300,6 @@ export function createHttpRewardsAdapter({
                   bids: allBids,
                 },
                 "scanner: CLOB book snapshot",
-              );
-            } catch (err: unknown) {
-              bookFetchError = err instanceof Error ? err.message : String(err);
-              log.warn(
-                {
-                  conditionId: market.conditionId,
-                  title: market.question,
-                  yesTokenId,
-                  error: bookFetchError,
-                },
-                "scanner: getOrderbook failed — market will be skipped as book_fetch_failed",
               );
             }
           }
