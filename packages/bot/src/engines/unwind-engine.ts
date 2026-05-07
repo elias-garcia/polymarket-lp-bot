@@ -251,6 +251,11 @@ export function createUnwindEngine({
   function recordPhase1Success(tokenId: TokenId): void {
     phase1FailureCount.delete(tokenId);
     phase1AlertSent.delete(tokenId);
+    // A successful place implies the book is now above floor (the
+    // floor guard would have refused otherwise), so the parking
+    // streak is over — clear the dedup so a future re-park sends a
+    // fresh telegram.
+    phase1ParkedNotified.delete(tokenId);
   }
 
   /**
@@ -338,6 +343,16 @@ export function createUnwindEngine({
   // so the completion message can report realized P&L without re-querying
   // the DB. Populated on position:opened + position:dumped bus events.
   const phase1StartNotified = new Set<TokenId>();
+
+  // Phase-1 floor-refuse alert dedup. The MicroStrategy crash showed that
+  // Phase-1 can silently park (refuse to place because bestAsk−tick fell
+  // below the safety floor) with no operator-visible telegram —
+  // `computePanicTrigger` returns false on an empty bid book, so the
+  // FAK-triggered alert never fires either. This set carries a "we have
+  // already alerted that this token is parked" flag so the warning is
+  // sent exactly once per parking streak. Cleared when Phase-1 places
+  // successfully again or the position fully resolves.
+  const phase1ParkedNotified = new Set<TokenId>();
   type Ledger = {
     marketId: MarketId;
     avgFillPrice: number;
@@ -466,6 +481,7 @@ export function createUnwindEngine({
       }
       phase1FailureCount.delete(tokenId);
       phase1AlertSent.delete(tokenId);
+      phase1ParkedNotified.delete(tokenId);
       orderbookFetchFailureCount.delete(tokenId);
       orderbookFetchAlertSent.delete(tokenId);
       phase2Streak.delete(tokenId);
@@ -713,6 +729,23 @@ export function createUnwindEngine({
       return;
     }
 
+    // ── Defensive: corrupted position state ─────────────────────────
+    // The safety-floor guard below is `avgFillPrice * (1 − sl − ms)`.
+    // If avgFillPrice is 0 or non-finite (corrupted state, division
+    // bug, etc.) the floor would degrade to 0 / NaN and `desiredPrice
+    // < safetyFloor` would silently be `false`, re-opening the
+    // catastrophic-dump hole the floor exists to close. Bail out
+    // explicitly so the failure mode surfaces in logs and the next
+    // tick re-evaluates.
+    if (!(avgFillPrice > 0) || !Number.isFinite(avgFillPrice)) {
+      log.error(
+        { tokenId, marketId, avgFillPrice },
+        "Unwind Phase 1: invalid avgFillPrice — refusing to place (defensive guard)",
+      );
+      await cancelTrackedPassiveAsk(tokenId);
+      return;
+    }
+
     // Target price delegated to `computePassivePrice` (pure helper):
     //   price = max(bestAsk − tick, bestBid + tick, tickSize), ceil to grid.
     //
@@ -759,24 +792,71 @@ export function createUnwindEngine({
     // (matching engine refuses bids below limit), so this guard
     // doesn't change Phase-2 behaviour — it just removes the silent
     // Phase-1 dump path.
+    //
+    // Comparison uses the RAW floor (not ceil-to-tick'd). The
+    // operator-displayed value is the snapped floor for readability —
+    // when desiredPrice is e.g. $0.42 and rawFloor is $0.4288, the
+    // log shows "floor $0.43 (snapped)" which matches what Phase-2
+    // FAK would sign at, so both phases are visibly aligned on the
+    // same tick-grid floor.
     const safetyFloor = avgFillPrice * (1 - stopLossThreshold - maxDumpSlippage);
-    if (desiredPrice < safetyFloor) {
-      log.info(
-        {
-          tokenId,
-          marketId,
-          desiredPrice: desiredPrice.toFixed(4),
-          safetyFloor: safetyFloor.toFixed(4),
-          bestAsk: bestAsk.toFixed(4),
-          bestBid: bids[0]?.price?.toFixed(4) ?? "—",
-          avgFillPrice: avgFillPrice.toFixed(4),
-        },
-        "Unwind Phase 1: bestAsk−tick below safety floor — skipping placement",
+    if (!Number.isFinite(safetyFloor)) {
+      log.error(
+        { tokenId, marketId, avgFillPrice, stopLossThreshold, maxDumpSlippage, safetyFloor },
+        "Unwind Phase 1: non-finite safety floor — refusing to place (defensive guard)",
       );
-      // Cancel any stale passive ASK still resting from a previous tick
-      // when the book was friendlier. Leaving it on a now-hostile book
-      // would re-create the dump-through-the-crash failure mode.
       await cancelTrackedPassiveAsk(tokenId);
+      return;
+    }
+    if (desiredPrice < safetyFloor) {
+      // Take the in-flight slot BEFORE awaiting the cancel, so a
+      // concurrent tick can't enter the same refuse path and double-
+      // cancel the same orderId. We hold it across the cancel call
+      // and release before returning. Mirrors the placement-path
+      // pattern below (line ~792).
+      inFlightPassive.add(tokenId);
+      try {
+        const snappedFloor = ceilToTick(safetyFloor, tickSize);
+        log.info(
+          {
+            tokenId,
+            marketId,
+            desiredPrice: desiredPrice.toFixed(4),
+            safetyFloor: safetyFloor.toFixed(4),
+            snappedFloor: snappedFloor.toFixed(4),
+            bestAsk: bestAsk.toFixed(4),
+            bestBid: bids[0]?.price?.toFixed(4) ?? "—",
+            avgFillPrice: avgFillPrice.toFixed(4),
+          },
+          "Unwind Phase 1: bestAsk−tick below safety floor — skipping placement",
+        );
+        // Operator alert: panic check returned false (typically because
+        // the bid book is empty), so the FAK-triggered telegram never
+        // fired; without this notification the operator has no signal
+        // that the position is parked. One-shot per parking streak —
+        // recordPhase1Success below clears the flag when Phase-1 places
+        // again, and the position-resolved cleanup clears it on full
+        // unwind.
+        if (!phase1ParkedNotified.has(tokenId)) {
+          phase1ParkedNotified.add(tokenId);
+          const mc = store.getState().marketConfigs[marketId as MarketId];
+          const sideLabel = sideOf(mc, tokenId);
+          const titleParked = marketLink(mc?.title ?? shortMarketId(marketId), mc?.eventSlug);
+          void notifier.notify(
+            `⏸️ <b>Phase-1 parked</b> — book below safety floor\n` +
+              `${titleParked}\n` +
+              `${sideLabel} ${dumpSize.toFixed(2)} · entry $${avgFillPrice.toFixed(2)} ` +
+              `· bestAsk $${bestAsk.toFixed(2)} · floor $${snappedFloor.toFixed(2)}\n` +
+              `Resumes when bestAsk recovers above floor or panic fires (bid book refills).`,
+          );
+        }
+        // Cancel any stale passive ASK still resting from a previous tick
+        // when the book was friendlier. Leaving it on a now-hostile book
+        // would re-create the dump-through-the-crash failure mode.
+        await cancelTrackedPassiveAsk(tokenId);
+      } finally {
+        inFlightPassive.delete(tokenId);
+      }
       return;
     }
 
@@ -1326,6 +1406,7 @@ export function createUnwindEngine({
       phase1FailureCount.clear();
       phase1AlertSent.clear();
       phase1StartNotified.clear();
+      phase1ParkedNotified.clear();
       orderbookFetchFailureCount.clear();
       orderbookFetchAlertSent.clear();
       phase2Streak.clear();
