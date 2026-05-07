@@ -28,8 +28,13 @@ const DEFAULT_STOP_LOSS_THRESHOLD = 0.03;
 // treated as flat and don't warrant a card.
 const POSITION_DUST = 0.01;
 
-// How many recent dump rows to attach to each unwinding card.
-const RECENT_DUMPS_PER_MARKET = 5;
+// Recent-dump rows attached to each unwinding card are intentionally
+// uncapped — long-running unwinds (e.g. a stop-loss tripped on a thin
+// negRisk market with 30+ partial fills) need the full ledger so the
+// operator can audit each fill against on-chain receipts. The query
+// below is already constrained to FILL_TRIPPED markets via the JOIN,
+// so the row count scales with active unwinds, not with the total
+// lifetime dump-event volume.
 
 /**
  * Defensive timestamp coercion used by every JSON serialisation site in
@@ -792,8 +797,13 @@ export async function GET(): Promise<Response> {
         FROM position_dumped_events
         GROUP BY token_id
       `),
-      // Recent dump events per market, windowed so we only return the
-      // last RECENT_DUMPS_PER_MARKET rows for each marketId.
+      // All dump events per market, newest-first. Previously windowed
+      // to the last 5 per market — that hid the bulk of the fill ledger
+      // for stop-loss unwinds where 10+ partial fills are routine, and
+      // there's no operational reason to truncate (the rendered tile is
+      // bounded by FILL_TRIPPED markets in the cockpit, not by the
+      // dump-event log size). Removed the ROW_NUMBER window in favour
+      // of a flat ORDER BY.
       db.execute<{
         market_id: string;
         dump_price: string;
@@ -808,12 +818,7 @@ export async function GET(): Promise<Response> {
         timestamp: Date | string;
       }>(sql`
         SELECT market_id, dump_price, size, spread_cost, transaction_hashes, timestamp
-        FROM (
-          SELECT market_id, dump_price, size, spread_cost, transaction_hashes, timestamp,
-                 ROW_NUMBER() OVER (PARTITION BY market_id ORDER BY timestamp DESC) AS rn
-          FROM lp_dump_completed_events
-        ) t
-        WHERE rn <= ${RECENT_DUMPS_PER_MARKET}
+        FROM lp_dump_completed_events
         ORDER BY market_id, timestamp DESC
       `),
       // postedAt timestamp for each resting order id — displayed as a
