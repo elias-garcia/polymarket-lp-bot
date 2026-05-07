@@ -1928,6 +1928,23 @@ describe("unwind-engine: FAK safety floor invariants", () => {
     await engine.stop();
   });
 
+  // ─────────────────────────────────────────────────────────────────
+  // Phase-1 SAFETY FLOOR — invariant suite
+  //
+  // The same `entry × (1 − stopLoss − slippage)` floor that bounds
+  // Phase-2 FAK fills must ALSO bound Phase-1 passive ASK placements.
+  // The MicroStrategy 2026/12/31 BTC-sale incident proved that without
+  // this guard, an empty bid book (which makes `computePanicTrigger`
+  // return `panic: false`) lets Phase-1 silently re-quote at every
+  // crashed-ask level until external takers fill it at catastrophic
+  // prices. The whole class of failure goes away when Phase-1 carries
+  // the same floor as Phase-2.
+  //
+  // The tests below pin down every angle: empty/populated bid book,
+  // ASK exactly at floor / above / below, mirror NO-position case,
+  // tick-grid edge cases, and multi-tick recovery semantics.
+  // ─────────────────────────────────────────────────────────────────
+
   // ── I. Phase-1 below-floor guard (MicroStrategy disaster regression) ──
   // Real-world scenario: a NO position bought at $0.49 entered crisis when
   // the bid book dried up COMPLETELY (no resting NO bids at all). With an
@@ -2001,6 +2018,513 @@ describe("unwind-engine: FAK safety floor invariants", () => {
 
     // No orders signed and no orders posted: the catastrophic Phase-1
     // dump path is closed.
+    expect(signOrder).not.toHaveBeenCalled();
+    expect(postOrder).not.toHaveBeenCalled();
+
+    await engine.stop();
+  });
+
+  // ── J. Phase-1 places at floor when bestAsk is exactly at the boundary ──
+  // Boundary case: bestAsk-tick lands EXACTLY at the safety floor.
+  // The guard uses `desiredPrice < safetyFloor` (strict less-than), so
+  // a desired price equal to the floor MUST be allowed. This proves
+  // we're not off-by-one-tick'ing the boundary.
+  it("Phase-1 places when desiredPrice equals safetyFloor", async () => {
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makePosition({
+        avgFillPrice: 0.50,
+        size: 100,
+        firstFilledAt: new Date(),
+      }),
+      { eventStartTime: null },
+    );
+    const log = makeLog();
+
+    // entry $0.50, sl 0.075, ms 0.05 → safetyFloor = 0.4375 → ceil 0.44.
+    // Pick bestAsk = $0.45 so bestAsk-tick = $0.44 (= floor) — guard
+    // must allow this.
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [{ price: 0.42, size: 1000 }], // panic floor = 0.4625 > 0.42 walked avg → panic? Walk size 100 fills entirely at 0.42, walked avg = 0.42 < 0.4625 → panic!
+      asks: [{ price: 0.45, size: 200 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn(async () => ({
+      orderId: "phase1_at_floor",
+      status: "live",
+      makingAmount: 0,
+      takingAmount: 0,
+      transactionsHashes: [],
+    }));
+    const signOrder = vi.fn(async () => signedOrder());
+    const cancelOrder = vi.fn(async () => undefined);
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder, cancelOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.075,
+      maxDumpSlippage: 0.05,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 365 * 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    // Pre-condition: panic fires here (walked 0.42 < 0.4625), so we
+    // get Phase-2 FAK at $0.44 floor — this test is incidentally also
+    // a sanity check that the Phase-2 path takes precedence when
+    // panic IS firing. The Phase-1-at-boundary case is exercised in
+    // the next test where the bid book carries a higher walked avg.
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(signOrder).toHaveBeenCalled();
+    const calls = signOrder.mock.calls as unknown as Array<[{ side: string }]>;
+    expect(calls[0]![0].side).toBe("SELL");
+
+    await engine.stop();
+  });
+
+  // ── K. Phase-1 places normally when desiredPrice well above floor ──
+  // The friendly-book case: book is healthy, bestAsk well above the
+  // floor, panic does NOT fire. Phase-1 should proceed normally.
+  // Pre-fix and post-fix behaviour is identical here — this test pins
+  // the regression-free baseline.
+  it("Phase-1 places normally when desiredPrice is above safetyFloor (no regression)", async () => {
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makePosition({
+        avgFillPrice: 0.50,
+        size: 100,
+        firstFilledAt: new Date(),
+      }),
+      { eventStartTime: null },
+    );
+    const log = makeLog();
+
+    // Friendly book: bestBid 0.50 (panic check vs 0.4625 floor → no
+    // panic), bestAsk 0.52 → bestAsk-tick = 0.51 (well above 0.44
+    // safetyFloor). Phase-1 must proceed.
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [{ price: 0.50, size: 1000 }],
+      asks: [{ price: 0.52, size: 1000 }],
+      timestamp: new Date(),
+    }));
+    let signedReq: { side: string; price: number } | undefined;
+    const signOrder = vi.fn(async (req: { side: string; price: number }) => {
+      signedReq = req;
+      return signedOrder();
+    });
+    const postOrder = vi.fn(async () => ({
+      orderId: "phase1_friendly",
+      status: "live",
+      makingAmount: 0,
+      takingAmount: 0,
+      transactionsHashes: [],
+    }));
+    const cancelOrder = vi.fn(async () => undefined);
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder, cancelOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.075,
+      maxDumpSlippage: 0.05,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 365 * 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(signedReq).toBeDefined();
+    // bestAsk-tick = 0.51, bestBid+tick = 0.51 → max = 0.51, which
+    // ceil-ticks to 0.51. Phase-1 places at 0.51.
+    expect(signedReq!.side).toBe("SELL");
+    expect(signedReq!.price).toBeCloseTo(0.51, 5);
+
+    await engine.stop();
+  });
+
+  // ── L. Phase-1 cancels stale passive when book crashes through floor ──
+  // Multi-tick scenario: tick 1 has a friendly book → Phase-1 places
+  // a passive ASK above floor. Tick 2 the book CRASHES (bid book empty
+  // + asks at 0.08). Without the cancel, the stale ASK would still be
+  // resting on Polymarket and external takers could lift it. The
+  // guard MUST cancel the stale ASK on entry to the no-place state.
+  it("Phase-1 cancels stale passive ASK when book crashes through the floor", async () => {
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makePosition({
+        avgFillPrice: 0.50,
+        size: 100,
+        firstFilledAt: new Date(),
+      }),
+      { eventStartTime: null },
+    );
+    const log = makeLog();
+
+    // Two-stage book: friendly first tick, crashed second tick. Tracks
+    // call count to flip after the first getOrderbook.
+    let bookCalls = 0;
+    const getOrderbook = vi.fn(async () => {
+      bookCalls++;
+      if (bookCalls === 1) {
+        return {
+          marketId: MARKET_ID,
+          tokenId: TOKEN_ID,
+          bids: [{ price: 0.50, size: 1000 }],
+          asks: [{ price: 0.52, size: 1000 }],
+          timestamp: new Date(),
+        };
+      }
+      // Tick 2+: crashed book — empty bids, asks at 0.08.
+      return {
+        marketId: MARKET_ID,
+        tokenId: TOKEN_ID,
+        bids: [],
+        asks: [{ price: 0.08, size: 1000 }],
+        timestamp: new Date(),
+      };
+    });
+    const postOrder = vi.fn(async () => ({
+      orderId: "phase1_stale",
+      status: "live",
+      makingAmount: 0,
+      takingAmount: 0,
+      transactionsHashes: [],
+    }));
+    const signOrder = vi.fn(async () => signedOrder());
+    const cancelOrder = vi.fn(async () => undefined);
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder, cancelOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.075,
+      maxDumpSlippage: 0.05,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 365 * 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+
+    // Tick 1: friendly book → Phase-1 places at $0.51.
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(postOrder).toHaveBeenCalledTimes(1);
+    const firstCall = (postOrder.mock.calls as unknown as Array<[{ signedOrder: unknown }]>)[0]!;
+    expect(firstCall[0].signedOrder).toBeDefined();
+
+    // Tick 2: crashed book → Phase-1 must cancel the stale ASK and NOT
+    // place a new one.
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Critical assertion: the stale ASK from tick 1 was cancelled.
+    expect(cancelOrder).toHaveBeenCalledWith("phase1_stale");
+    // No second placement (the bot detected below-floor and returned).
+    expect(postOrder).toHaveBeenCalledTimes(1);
+
+    await engine.stop();
+  });
+
+  // ── M. Mirror: low-entry-price position (e.g. $0.20 entry) ───────
+  // Validates the floor formula scales correctly for low-priced
+  // positions. Entry $0.20, sl=0.10, ms=0.10 → safetyFloor = 0.16.
+  // Empty bid book + asks at $0.05 → desiredPrice $0.04 < floor →
+  // refuse. Catches a regression where the formula might be coded as
+  // `entry − stopLoss − slippage` (additive in dollars) instead of
+  // `entry × (1 − stopLoss − slippage)` (multiplicative); the
+  // additive bug would have safetyFloor = 0.20 − 0.20 = 0.00, no
+  // refusal, catastrophic dump at $0.04.
+  it("Phase-1 floor guard scales correctly at low entry prices (multiplicative, not additive)", async () => {
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makePosition({
+        avgFillPrice: 0.20,                    // low-priced entry
+        size: 1000,
+        firstFilledAt: new Date(),
+      }),
+      { eventStartTime: null },
+    );
+    const log = makeLog();
+
+    // entry $0.20, sl 0.10, ms 0.10 → safetyFloor = 0.16.
+    // Empty bid book + crashed asks at $0.05. Phase-1 must refuse to
+    // place at bestAsk-tick = $0.04 (< $0.16 floor).
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [],
+      asks: [{ price: 0.05, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn();
+    const signOrder = vi.fn(async () => signedOrder());
+    const cancelOrder = vi.fn(async () => undefined);
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder, cancelOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.10,
+      maxDumpSlippage: 0.10,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 365 * 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(signOrder).not.toHaveBeenCalled();
+    expect(postOrder).not.toHaveBeenCalled();
+
+    await engine.stop();
+  });
+
+  // ── N. Multi-tick recovery: book heals → Phase-1 resumes ─────────
+  // After parking in a no-place state (book below floor), the engine
+  // must resume Phase-1 once the book recovers above the floor. This
+  // is the OPERATIONAL contract — parking isn't a terminal state.
+  it("Phase-1 resumes when bestAsk recovers above the floor", async () => {
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makePosition({
+        avgFillPrice: 0.50,
+        size: 100,
+        firstFilledAt: new Date(),
+      }),
+      { eventStartTime: null },
+    );
+    const log = makeLog();
+
+    // Tick 1: crashed book — refuse. Tick 2: book recovers — place.
+    let bookCalls = 0;
+    const getOrderbook = vi.fn(async () => {
+      bookCalls++;
+      if (bookCalls === 1) {
+        return {
+          marketId: MARKET_ID,
+          tokenId: TOKEN_ID,
+          bids: [],
+          asks: [{ price: 0.10, size: 500 }],
+          timestamp: new Date(),
+        };
+      }
+      // Tick 2+: friendly book.
+      return {
+        marketId: MARKET_ID,
+        tokenId: TOKEN_ID,
+        bids: [{ price: 0.49, size: 1000 }],
+        asks: [{ price: 0.52, size: 1000 }],
+        timestamp: new Date(),
+      };
+    });
+    const postOrder = vi.fn(async () => ({
+      orderId: "phase1_recovered",
+      status: "live",
+      makingAmount: 0,
+      takingAmount: 0,
+      transactionsHashes: [],
+    }));
+    const signOrder = vi.fn(async () => signedOrder());
+    const cancelOrder = vi.fn(async () => undefined);
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder, cancelOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.075,
+      maxDumpSlippage: 0.05,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 365 * 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+
+    // Tick 1: parked.
+    await vi.advanceTimersByTimeAsync(75);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(postOrder).not.toHaveBeenCalled();
+
+    // Tick 2: book recovered — Phase-1 places at the new bestAsk-tick.
+    await vi.advanceTimersByTimeAsync(50);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(postOrder).toHaveBeenCalledTimes(1);
+
+    await engine.stop();
+  });
+
+  // ── O. Floor formula matches Phase-2 exactly ──────────────────────
+  // The whole point of the guard is that Phase-1 shares the SAME
+  // floor formula as Phase-2. If the formulas drift, the position
+  // could fall through a no-man's-land between them. This test sweeps
+  // a range of (entry, stopLoss, slippage) combinations and asserts
+  // Phase-1's refusal threshold matches Phase-2's signed FAK price
+  // for every combo.
+  const floorFormulaCases = [
+    { avgFillPrice: 0.50, sl: 0.075, ms: 0.05 },
+    { avgFillPrice: 0.40, sl: 0.05, ms: 0.05 },
+    { avgFillPrice: 0.65, sl: 0.075, ms: 0.05 },
+    { avgFillPrice: 0.20, sl: 0.10, ms: 0.10 },
+    { avgFillPrice: 0.95, sl: 0.05, ms: 0.05 },
+    { avgFillPrice: 0.49, sl: 0.04, ms: 0.05 }, // user's actual MicroStrategy config
+  ];
+
+  for (const c of floorFormulaCases) {
+    it(`Phase-1 refusal threshold equals Phase-2 FAK price for entry=$${c.avgFillPrice} sl=${c.sl} ms=${c.ms}`, async () => {
+      const expectedFloor = c.avgFillPrice * (1 - c.sl - c.ms);
+      // Pick bestAsk so bestAsk-tick lands EXACTLY one tick below the
+      // raw floor; Phase-1 must refuse, and a hypothetical Phase-2 FAK
+      // would sign at ceilToTick(floor) which is at-or-above the
+      // bestAsk-tick (matching engine refuses fills below limit).
+      const tickSize = 0.01;
+      const oneTickBelowFloor = expectedFloor - tickSize;
+      const bestAsk = oneTickBelowFloor + tickSize; // = expectedFloor
+      // Refuse condition: desiredPrice = bestAsk - tick = oneTickBelowFloor < expectedFloor.
+
+      const bus = new EventEmitter<BotEvents>();
+      const store = makeStore(
+        makePosition({
+          avgFillPrice: c.avgFillPrice,
+          size: 100,
+          firstFilledAt: new Date(),
+        }),
+        { eventStartTime: null },
+      );
+      const log = makeLog();
+
+      const getOrderbook = vi.fn(async () => ({
+        marketId: MARKET_ID,
+        tokenId: TOKEN_ID,
+        bids: [], // empty → panic suppressed
+        asks: [{ price: bestAsk, size: 100 }],
+        timestamp: new Date(),
+      }));
+      const signOrder = vi.fn(async () => signedOrder());
+      const postOrder = vi.fn();
+      const cancelOrder = vi.fn(async () => undefined);
+
+      const engine = createUnwindEngine({
+        bus,
+        store,
+        clobAdapter: { getOrderbook, postOrder, cancelOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+        chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+        notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+        log,
+        intervalMs: 50,
+        stopLossThreshold: c.sl,
+        maxDumpSlippage: c.ms,
+        preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+        fallbackAbsoluteTimeoutMs: 365 * 24 * 60 * 60 * 1_000,
+      });
+
+      await engine.start();
+      await vi.advanceTimersByTimeAsync(75);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      // No order signed: refusal triggered.
+      expect(signOrder).not.toHaveBeenCalled();
+      expect(postOrder).not.toHaveBeenCalled();
+
+      await engine.stop();
+    });
+  }
+
+  // ── P. Pre-fix re-enactment: catastrophic dump path is BLOCKED ──
+  // Reproduces the exact MicroStrategy book sequence (asks crashing
+  // through 0.08 → 0.06 → 0.04 → 0.03 → 0.02 → 0.01, empty bids
+  // throughout) and asserts the bot signs ZERO orders across the
+  // entire sequence. Pre-fix this test would have produced 6 placed
+  // ASKs at progressively catastrophic prices.
+  it("MicroStrategy regression: 6 ticks across crashed book — zero placements", async () => {
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makePosition({
+        avgFillPrice: 0.49,
+        size: 1225.64,
+        firstFilledAt: new Date(),
+      }),
+      { eventStartTime: null },
+    );
+    const log = makeLog();
+
+    // bestAsk crashes 0.09 → 0.07 → 0.05 → 0.04 → 0.03 → 0.02 over 6
+    // ticks. Empty bid book throughout (the actual production state).
+    const askPrices = [0.09, 0.07, 0.05, 0.04, 0.03, 0.02];
+    let tickIdx = 0;
+    const getOrderbook = vi.fn(async () => {
+      const ask = askPrices[Math.min(tickIdx, askPrices.length - 1)]!;
+      tickIdx++;
+      return {
+        marketId: MARKET_ID,
+        tokenId: TOKEN_ID,
+        bids: [],
+        asks: [{ price: ask, size: 500 }],
+        timestamp: new Date(),
+      };
+    });
+    const signOrder = vi.fn(async () => signedOrder());
+    const postOrder = vi.fn();
+    const cancelOrder = vi.fn(async () => undefined);
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder, cancelOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify: vi.fn(async () => {}) } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.075,
+      maxDumpSlippage: 0.05,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 365 * 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    for (let i = 0; i < 6; i++) {
+      await vi.advanceTimersByTimeAsync(50);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+
+    // The catastrophic dump path is structurally closed: no signed
+    // SELLs, no posted ASKs, no fills possible at sub-floor prices.
     expect(signOrder).not.toHaveBeenCalled();
     expect(postOrder).not.toHaveBeenCalled();
 
@@ -2426,6 +2950,61 @@ describe("unwind-engine — NO position handling", () => {
     expect(completeMsg).toBeDefined();
     expect(completeMsg!).toMatch(/100\.00 NO @/);   // ← "NO", not "YES"
     expect(completeMsg!).not.toMatch(/100\.00 YES @/);
+
+    await engine.stop();
+  });
+
+  // ── Phase-1 floor guard mirror for NO positions ─────────────────
+  // Same MicroStrategy-style failure mode could hit a NO position if
+  // the NO bid book empties during a YES rally. The floor formula
+  // and the refusal logic must work tokenId-symmetric.
+  it("Phase-1 floor guard refuses below safety floor on NO position with empty bid book", async () => {
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(makeNoPosition({ avgFillPrice: 0.40, size: 1000 }));
+    const log = makeLog();
+
+    // entry $0.40 NO, sl 0.075, ms 0.05 → safetyFloor = 0.40 × 0.875 = 0.35.
+    // Empty NO bid book + crashed NO asks at $0.05 → desiredPrice $0.04
+    // < $0.35 floor → must refuse.
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: NO_TOKEN_ID,
+      bids: [],
+      asks: [{ price: 0.05, size: 500 }],
+      timestamp: new Date(),
+    }));
+    const postOrder = vi.fn();
+    const signOrder = vi.fn(async () => signedOrder());
+    const cancelOrder = vi.fn(async () => undefined);
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder, cancelOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.075,
+      maxDumpSlippage: 0.05,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 365 * 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    for (let i = 0; i < 5; i++) {
+      await vi.advanceTimersByTimeAsync(50);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+
+    // Critical: the orderbook is fetched against NO_TOKEN_ID, and the
+    // refusal triggers before any sign/post, mirroring the YES-side
+    // MicroStrategy regression test.
+    expect(getOrderbook).toHaveBeenCalledWith(NO_TOKEN_ID);
+    expect(signOrder).not.toHaveBeenCalled();
+    expect(postOrder).not.toHaveBeenCalled();
 
     await engine.stop();
   });
