@@ -304,6 +304,67 @@ describe("fill-handler — MINED-only, placedOrders-based identification", () =>
     await fillHandler.stop();
   });
 
+  // ── Regression: complementary-fill (negRisk binary) FAK SELL ─────
+  // Production payload from the Marine Tondelier 2027 election market
+  // (negRisk binary). Bot SELL NO @ floor 0.57 matched against three
+  // YES SELLers via the negRiskCtfExchange split. All three makers
+  // have outcome "Yes" and YES-space prices 0.39 / 0.39 / 0.40 — pre-
+  // fix, the fill-handler averaged them blindly and recorded
+  // dump_price ≈ 0.395 (the inverse of the real 0.605 NO-space avg).
+  // The cockpit "Recent dumps" entry then displayed −$50.70 of
+  // realized loss when the actual loss was −$1.20. Capital was always
+  // safe (matching engine enforced our 0.57 limit), but the displayed
+  // numbers were wrong. `vwAvgInTakerSpace` flips the maker price to
+  // taker space when outcomes differ.
+  it("case 2 negRisk: SELL NO via complementary YES makers — dump price reported in NO-space", async () => {
+    const { bus, ws, fillHandler, placeOrder } = setupEngine();
+    await fillHandler.start();
+    placeOrder("0xour_fak_no", "SELL", NO_TOKEN_ID);
+
+    bus.emit("position:opened", {
+      marketId: MARKET_ID as MarketId, tokenId: NO_TOKEN_ID as TokenId,
+      negRisk: true, makerFeeRate: 0, tickSize: 0.01, minOrderSize: 5,
+      size: 30, price: 0.65, timestamp: new Date(),
+    });
+
+    const completed = vi.fn();
+    bus.on("lp:dump-completed", completed);
+
+    ws.deliver({
+      event_type: "trade", type: "TRADE", id: "t-comp-1", status: "MINED",
+      market: MARKET_ID, asset_id: NO_TOKEN_ID,
+      outcome: "No",                                  // taker outcome
+      side: "SELL", size: 29.69, price: 0.6,           // top-level: in NO-space
+      owner: OUR_UUID, trade_owner: OUR_UUID,         // we initiated — taker is us
+      taker_order_id: "0xour_fak_no",
+      transaction_hash: "0xneg_comp", timestamp: String(Date.now()),
+      maker_orders: [
+        // outcome="Yes" + asset_id of the YES token + YES-space prices
+        { order_id: "0xy1", asset_id: YES_TOKEN_ID, matched_amount: 6.36, outcome: "Yes", owner: SOMEONE_ELSE, price: 0.39 },
+        { order_id: "0xy2", asset_id: YES_TOKEN_ID, matched_amount: 8.33, outcome: "Yes", owner: SOMEONE_ELSE, price: 0.39 },
+        { order_id: "0xy3", asset_id: YES_TOKEN_ID, matched_amount: 15.00, outcome: "Yes", owner: SOMEONE_ELSE, price: 0.40 },
+      ],
+    });
+
+    expect(completed).toHaveBeenCalledOnce();
+    const c = completed.mock.calls[0]![0] as BotEvents["lp:dump-completed"][0];
+    expect(c.size).toBeCloseTo(29.69, 5);
+    // After the fix: each YES-space maker price flips to (1 − price).
+    // (6.36×0.61 + 8.33×0.61 + 15×0.60) / 29.69 ≈ 0.6049.
+    // Pre-fix: blind avg → 0.395 (the catastrophic-looking display).
+    expect(c.dumpPrice).toBeCloseTo(0.6049, 3);
+    // Above the 0.57 safety floor — proving this fill honored the
+    // bot's signed limit, which it always did (the matching engine
+    // enforces it via EIP-712); the bug was the display, not the trade.
+    expect(c.dumpPrice).toBeGreaterThan(0.57);
+    // entry 0.65, dump ≈ 0.605 → spread cost ≈ 0.045 × 29.69 ≈ 1.34.
+    // Pre-fix this was reported as (0.65 − 0.395) × 29.69 ≈ 7.57 — a
+    // 5.6× overstatement of the real realized loss.
+    expect(c.spreadCost).toBeCloseTo(1.34, 1);
+
+    await fillHandler.stop();
+  });
+
   it("case 3 — external taker (manual UI sell): caches ourUuid from prior maker fill, then routes external", async () => {
     const { bus, ws, fillHandler, placeOrder } = setupEngine();
     await fillHandler.start();
@@ -926,6 +987,11 @@ describe("fill-handler — production payload regressions (Ostrava: Raul Brancac
   // is the taker's — SELL on our YES token at $0.40 — and we ARE the
   // taker (`trade_owner` is OUR UUID). taker_order_id is the UI's order
   // (not posted by the bot), so it's not in placedOrders → case 3.
+  // Same-outcome fill: msg.outcome matches each maker's outcome
+  // ("Raul Brancaccio" = YES on this market), so vwAvgInTakerSpace
+  // passes maker prices through without conversion. Pre-fix this field
+  // was missing from the fixture and complementary-fill detection in
+  // `vwAvgInTakerSpace` would mis-flip every maker price.
   const DUMP_PAYLOAD = {
     event_type: "trade",
     type: "TRADE",
@@ -933,6 +999,7 @@ describe("fill-handler — production payload regressions (Ostrava: Raul Brancac
     taker_order_id: "0x874fd9d26956925641e2a13b75e7c0255ecc962d89c3d99fd447ecb9d638f01e",
     asset_id: PROD_YES_TOKEN,
     market: PROD_MARKET,
+    outcome: "Raul Brancaccio",
     side: "SELL" as const,
     size: 2.78,
     price: 0.4,

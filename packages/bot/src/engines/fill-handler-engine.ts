@@ -9,6 +9,7 @@ import type { Engine } from "./index";
 import type { MarketId, TokenId, Side } from "../domain/market";
 import type { OrderId } from "../domain/order";
 import { parseWsTimestamp } from "../pure/time";
+import { vwAvgInTakerSpace, type TakerOutcome } from "../pure/fill-attribution";
 
 type TradeMessage = Extract<UserMessage, { event_type: "trade" }>;
 
@@ -342,10 +343,19 @@ export function createFillHandlerEngine({
       tokenId = placed.tokenId;
       marketId = placed.marketId;
       // For takers, sum across ALL maker_orders — those are the levels
-      // we hit. The vw-avg gives the true clearing price (the old code's
-      // dump-detection accuracy depended on this exact computation).
+      // we hit. The vw-avg gives the true clearing price.
+      //
+      // Each maker entry is from THAT maker's perspective: `outcome` and
+      // `price` are in their token's space. On a complementary fill via
+      // the CTF / negRiskCtf split mechanism (e.g. our SELL NO matched
+      // against a YES SELLer), the maker's `price` is in YES-space and
+      // has to be flipped to NO-space (`1 − price`) before averaging.
+      // Without that flip, every dump price persisted to DB is the
+      // INVERSE of the real fill price for complementary matches —
+      // which silently destroyed the cockpit / telegram numbers for
+      // negRisk binary unwinds. `vwAvgInTakerSpace` does the flip.
       const allMakers = msg.maker_orders ?? [];
-      const agg = vwAvg(allMakers);
+      const agg = vwAvgInTakerSpace(msg.outcome as TakerOutcome, allMakers);
       size = agg.size > 0 ? agg.size : msg.size;
       price = agg.size > 0 ? agg.price : msg.price;
       orderId = msg.taker_order_id;
@@ -359,12 +369,13 @@ export function createFillHandlerEngine({
       // Case 3 — we are the taker on an order we didn't place ourselves.
       // The Polymarket UI uses the same wallet/api-key, so a manual sell
       // there shows up here. Trust msg.market because we ARE the taker;
-      // its perspective IS ours.
+      // its perspective IS ours. Same complementary-fill conversion as
+      // case 2 above.
       side = msg.side;
       tokenId = msg.asset_id as TokenId;
       marketId = msg.market as MarketId;
       const allMakers = msg.maker_orders ?? [];
-      const agg = vwAvg(allMakers);
+      const agg = vwAvgInTakerSpace(msg.outcome as TakerOutcome, allMakers);
       size = agg.size > 0 ? agg.size : msg.size;
       price = agg.size > 0 ? agg.price : msg.price;
       orderId = msg.taker_order_id;
