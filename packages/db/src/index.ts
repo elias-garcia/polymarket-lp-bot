@@ -676,6 +676,17 @@ export const botConfig = pgTable("bot_config", {
    * one gates exits. Null → fall back to the hardcoded default (8).
    */
   preEventFakThresholdHours: numeric("pre_event_fak_threshold_hours"),
+  /**
+   * Slippage allowance BELOW the stop-loss trigger, used by Phase-2 FAK
+   * limit pricing:
+   *   FAK limit = fillPrice × (1 − stopLossThreshold − maxDumpSlippage)
+   * Combined with stopLossThreshold this is the maximum acceptable
+   * loss per token sold on adverse moves. Bot validateConfig caps the
+   * sum below 0.5 so a misconfigured pair fails at boot rather than
+   * producing a non-positive FAK limit price the exchange rejects.
+   * Null → fall back to the bot's hardcoded default (0.05).
+   */
+  maxDumpSlippage: numeric("unwind_max_dump_slippage"),
 });
 
 // ─── Bot control (supervisor singleton) ──────────────────────────────────

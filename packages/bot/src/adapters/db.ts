@@ -157,6 +157,15 @@ export type BotConfigRow = {
    * stop-loss / market-removed / shutdown).
    */
   preEventFakThresholdHours: string | null;
+  /**
+   * Slippage allowance below the stop-loss trigger. Drives the Phase-2
+   * FAK limit: fillPrice × (1 − stopLossThreshold − maxDumpSlippage).
+   * null → fall back to the bot's hardcoded default
+   * (`unwind.maxDumpSlippage` from src/config.ts, currently 0.05).
+   * Bot validateConfig caps the COMBINED `stopLossThreshold + maxDumpSlippage`
+   * strictly below 0.5 — boot fails fast on a misconfigured pair.
+   */
+  maxDumpSlippage: string | null;
 };
 
 /** Values required to insert a new bot-config row. */
@@ -894,6 +903,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         unwindIntervalMs: r.unwindIntervalMs,
         periodicRepostIntervalMs: r.periodicRepostIntervalMs ?? null,
         preEventFakThresholdHours: r.preEventFakThresholdHours ?? null,
+        maxDumpSlippage: r.maxDumpSlippage ?? null,
       };
     },
 
@@ -922,6 +932,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           unwindIntervalMs: cfg.unwindIntervalMs,
           periodicRepostIntervalMs: cfg.periodicRepostIntervalMs ?? null,
           preEventFakThresholdHours: cfg.preEventFakThresholdHours ?? null,
+          maxDumpSlippage: cfg.maxDumpSlippage ?? null,
         })
         .returning({ id: schema.botConfig.id });
       return rows[0]!.id;

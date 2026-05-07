@@ -143,6 +143,13 @@ export async function POST(request: Request): Promise<Response> {
         preEventFakThresholdHours:
           body.preEventFakThresholdHours != null && body.preEventFakThresholdHours !== ""
             ? String(body.preEventFakThresholdHours) : null,
+        // Nullable: null/empty → hardcoded default (0.05); saved value
+        // (including 0) overrides. The bot's validateConfig caps the
+        // sum stopLossThreshold + maxDumpSlippage strictly below 0.5
+        // so a misconfigured pair fails at boot.
+        maxDumpSlippage:
+          body.maxDumpSlippage != null && body.maxDumpSlippage !== ""
+            ? String(body.maxDumpSlippage) : null,
       })
       .returning({ id: schema.botConfig.id });
 

@@ -157,9 +157,17 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
       preEventFakThresholdHours: row.preEventFakThresholdHours !== null
                                   ? n(row.preEventFakThresholdHours)
                                   : defaults.unwind.preEventFakThresholdHours,
-      // Not persisted in the DB — always use hardcoded defaults. Surface
-      // them via the dashboard when/if they need tuning without a redeploy.
-      maxDumpSlippage: defaults.unwind.maxDumpSlippage,
+      // Slippage allowance below the stop-loss trigger. Drives the FAK
+      // limit at fillPrice × (1 − stopLossThreshold − maxDumpSlippage).
+      // Nullable in DB: null → hardcoded default; saved value (including 0)
+      // overrides. validateConfig below caps the COMBINED sum below 0.5
+      // so a misconfigured pair fails at boot.
+      maxDumpSlippage: row.maxDumpSlippage !== null
+                                  ? n(row.maxDumpSlippage)
+                                  : defaults.unwind.maxDumpSlippage,
+      // Infrastructure-only — never persisted, no operator reason to
+      // tune (only fires for markets with no eventStartTime, which all
+      // LP-reward markets carry).
       fallbackAbsoluteTimeoutMs: defaults.unwind.fallbackAbsoluteTimeoutMs,
     },
 
@@ -236,5 +244,6 @@ export function configToDbInsert(config: Config): BotConfigInsert {
     unwindIntervalMs:           config.unwind.intervalMs,
     periodicRepostIntervalMs:   config.lp.periodicRepost.intervalMs,
     preEventFakThresholdHours:  s(config.unwind.preEventFakThresholdHours),
+    maxDumpSlippage:            s(config.unwind.maxDumpSlippage),
   };
 }

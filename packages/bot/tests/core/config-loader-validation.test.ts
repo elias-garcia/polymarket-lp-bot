@@ -46,6 +46,7 @@ function validRow(overrides: Partial<BotConfigRow> = {}): BotConfigRow {
     unwindIntervalMs: 5_000,
     periodicRepostIntervalMs: 30_000,
     preEventFakThresholdHours: "2",
+    maxDumpSlippage: "0.05",
     ...overrides,
   };
 }

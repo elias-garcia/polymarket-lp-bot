@@ -44,6 +44,7 @@ type ConfigRow = {
   unwindIntervalMs: number | null;
   periodicRepostIntervalMs: number | null;
   preEventFakThresholdHours: string | null;
+  maxDumpSlippage: string | null;
 };
 
 type ControlRow = {
@@ -81,6 +82,7 @@ const EMPTY: ConfigRow = {
   unwindIntervalMs: null,
   periodicRepostIntervalMs: null,
   preEventFakThresholdHours: null,
+  maxDumpSlippage: null,
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -326,6 +328,22 @@ export function SettingsView(): React.JSX.Element {
       const v = Number(form.preEventFakThresholdHours);
       if (Number.isNaN(v) || v < 0 || v > 48) {
         errs["preEventFakThresholdHours"] = "Pre-event FAK threshold must be between 0 and 48 hours";
+      }
+    }
+
+    // FAK slippage: empty/null = use default, otherwise must lie in [0, 0.5].
+    // Cross-validate against stopLossThreshold — bot's validateConfig caps
+    // the COMBINED sum strictly below 0.5 so a pair that sums ≥ 0.5 would
+    // fail at boot. Fail fast in the UI instead.
+    if (form.maxDumpSlippage !== null && form.maxDumpSlippage !== "") {
+      const v = Number(form.maxDumpSlippage);
+      if (Number.isNaN(v) || v < 0 || v > 0.5) {
+        errs["maxDumpSlippage"] = "FAK slippage must be between 0 and 0.5";
+      } else if (!errs["stopLossThreshold"] && form.stopLossThreshold !== "") {
+        const sl = Number(form.stopLossThreshold);
+        if (!Number.isNaN(sl) && sl + v >= 0.5) {
+          errs["maxDumpSlippage"] = `Stop-loss (${sl}) + FAK slippage (${v}) = ${sl + v} — must be < 0.5`;
+        }
       }
     }
 
@@ -664,6 +682,14 @@ export function SettingsView(): React.JSX.Element {
           >
             <input className={inputCls} type="number" step="any" min="0.001" max="1" required
               value={form.stopLossThreshold} onChange={str("stopLossThreshold")} placeholder="0.05" />
+          </Field>
+          <Field
+            label="FAK slippage (0–0.5)"
+            hint="Slippage allowance BELOW the stop-loss trigger. Drives the FAK limit price the engine signs on every retry tick: fillPrice × (1 − stopLossThreshold − FAKslippage). Combined with stop-loss this is the maximum loss per token sold on adverse moves — at the defaults of 0.075 + 0.05, the FAK never fills below 87.5% of fill price (the matching engine refuses any bid below the limit; on a hostile book the order returns 0 fills and we retry next tick). The same floor applies to ALL Phase-2 trigger paths (panic / pre-event / fallback / market-removed). Empty = hardcoded default (0.05). Tune larger to clear deeper spikes; tune smaller to hold the line tighter at the cost of capital pinned for longer. Sum (stop-loss + slippage) must stay below 0.5 — otherwise the bot fails to boot."
+            error={errors["maxDumpSlippage"]}
+          >
+            <input className={inputCls} type="number" step="any" min="0" max="0.5"
+              value={form.maxDumpSlippage ?? ""} onChange={str("maxDumpSlippage")} placeholder="0.05" />
           </Field>
           <Field
             label="Pre-event FAK threshold (hours)"

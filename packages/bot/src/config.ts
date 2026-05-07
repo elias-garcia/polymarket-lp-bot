@@ -81,7 +81,9 @@ export const config: Config = {
     //
     // Tune larger when you want exits to clear deeper spikes; tune
     // smaller to hold the line tighter at the cost of capital pinned
-    // for longer.
+    // for longer. Operator-tunable from the dashboard at runtime
+    // (Settings → Unwind engine → FAK slippage); this hardcoded value
+    // is just the boot-time default for fresh installs with no DB row.
     maxDumpSlippage: 0.05,
 
     // Independent pre-event FAK threshold for open positions. Defaults to
