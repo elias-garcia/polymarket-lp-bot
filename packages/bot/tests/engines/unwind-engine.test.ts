@@ -1775,7 +1775,80 @@ describe("unwind-engine: FAK safety floor invariants", () => {
     expect(signed!).toBeCloseTo(0.425, 5);
   });
 
-  // ── G. Multi-tick retry on hostile book ─────────────────────────
+  // ── G. Polymarket "no match" 400 response is silent ─────────────
+  // The matching engine refuses fills below the SELL's limit by
+  // returning HTTP 400 with the message "no orders found to match with
+  // FAK order. FAK orders are partially filled or killed if no match
+  // is found." This is the EXPECTED response when the book is below
+  // floor. The engine must NOT count this as an HTTP failure or escalate
+  // to a "manual intervention needed" alert after 10 retries — that's
+  // the ⏸️ FAK-held alert the redesign was meant to retire.
+  it("Polymarket 400 'no orders found to match' is treated as silent retry — no failure streak", async () => {
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makePosition({
+        avgFillPrice: 0.47,
+        size: 2216,
+        firstFilledAt: new Date(),
+      }),
+      { eventStartTime: null },
+    );
+    const log = makeLog();
+
+    // Hostile book: bestBid 0.21, floor = 0.47 × (1 − 0.075 − 0.05) = 0.41 → ceil 0.42.
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [{ price: 0.21, size: 1000 }],
+      asks: [{ price: 0.55, size: 500 }],
+      timestamp: new Date(),
+    }));
+    // Simulate Polymarket's exact 400 response for FAK with no qualifying bids.
+    const postOrder = vi.fn(async () => {
+      throw new Error(
+        `POST /order failed (400): {"error":"no orders found to match with FAK order. ` +
+        `FAK orders are partially filled or killed if no match is found.",` +
+        `"orderID":"0x40eaa53eed91b1c94f3262b18..."}`,
+      );
+    });
+    const signOrder = vi.fn(async () => signedOrder());
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.075,
+      maxDumpSlippage: 0.05,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 365 * 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+
+    // 12 ticks — well past the 10-failure escalation threshold.
+    for (let i = 0; i < 12; i++) {
+      await vi.advanceTimersByTimeAsync(50);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+
+    // Every tick attempts to post. None should escalate to the "manual
+    // intervention needed" alert — that's reserved for true HTTP errors.
+    expect(postOrder).toHaveBeenCalled();
+    const errorAlerts = (notify.mock.calls as unknown as Array<[string]>)
+      .map(([msg]) => msg)
+      .filter((msg) => msg.includes("FAK failed") || msg.includes("manual intervention"));
+    expect(errorAlerts).toHaveLength(0);
+
+    await engine.stop();
+  });
+
+  // ── H. Multi-tick retry on hostile book ─────────────────────────
   // The most important behavioural guarantee of the new design: when
   // stop-loss trips and the bid book stays below the safety floor, the
   // engine retries the FAK at the same floor on every tick. It NEVER

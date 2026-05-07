@@ -1081,6 +1081,25 @@ export function createUnwindEngine({
         });
       } catch (err: unknown) {
         const msg = err instanceof Error ? err.message : String(err);
+        // Polymarket's "no qualifying bids ≥ FAK limit" response is an
+        // HTTP 400 with the message "no orders found to match with FAK
+        // order. FAK orders are partially filled or killed if no match
+        // is found." This is the EXPECTED outcome on every retry tick
+        // when the bid book is below our safety floor — the matching
+        // engine refusing the fill is exactly what protects us. Treat
+        // it as a silent no-fill (don't increment the failure streak,
+        // don't escalate to a "manual intervention" alert). The engine
+        // will retry next tick automatically.
+        const isNoMatch =
+          msg.includes("no orders found to match with FAK order") ||
+          msg.includes("FAK orders are partially filled or killed if no match is found");
+        if (isNoMatch) {
+          log.info(
+            { tokenId, marketId, dumpPrice, bestBid, floor },
+            "Unwind Phase 2: FAK had no qualifying bids — will retry next tick",
+          );
+          return;
+        }
         log.error({ tokenId, marketId, err: msg }, "Unwind Phase 2: HTTP error posting dump FAK");
         recordFakFailureAndMaybeAlert(tokenId, marketId, "HTTP error posting FAK", size, msg);
         return;
