@@ -321,7 +321,16 @@ export function MarketsView() {
       <Card className="overflow-hidden">
         <CardContent className="p-0">
           <div className="overflow-x-auto md:overflow-auto md:max-h-[calc(100vh-10rem)]">
-            <table className="w-full text-base">
+            {/* `min-w-max` lets the table extend beyond the viewport on
+                mobile so the parent's `overflow-x-auto` actually scrolls;
+                with the previous `w-full` the table was pinned to viewport
+                width and individual cells without `whitespace-nowrap`
+                wrapped vertically (active rows ended up much taller than
+                skipped rows because they have populated metrics).
+                Desktop unaffected — `min-w-max` only kicks in when the
+                content is wider than the parent, which never happens at
+                desktop breakpoints. */}
+            <table className="min-w-max text-base">
               <thead className="sticky top-0 z-10">
                 <tr className="border-b bg-muted/30 backdrop-blur-sm">
                   <Th col="rank"            label="#"        align="left"  sortKey={sortKey} sortDir={sortDir} onSort={handleSort} />
@@ -466,8 +475,13 @@ export function MarketsView() {
                       {/* 24h consuming notional, split YES (BUY YES threat) ·
                           NO (BUY NO threat). Each leg sizes its own shield;
                           we display them side-by-side so operators can spot
-                          asymmetric markets at a glance. */}
-                      <td className="px-4 py-2 text-right tabular-nums font-mono text-sm">
+                          asymmetric markets at a glance.
+                          whitespace-nowrap: on mobile the table's `w-full`
+                          squeezes cells into the viewport, and without this
+                          guard "Y $1.2k · N $5.3k" wraps onto 2-3 lines for
+                          active markets (skipped rows show dashes and stay
+                          compact, leaving active rows visually taller). */}
+                      <td className="px-4 py-2 text-right tabular-nums font-mono text-sm whitespace-nowrap">
                         <LegTag leg="Y" />
                         <span className={cn(
                           c.bidVol24h === null ? "text-muted-foreground/40" :
@@ -494,7 +508,7 @@ export function MarketsView() {
                       {/* In-zone depth, split YES (USDC ahead of YES BUY) ·
                           NO (USDC ahead of NO BUY). Shows whether either
                           leg has thin protection. */}
-                      <td className="px-4 py-2 text-right tabular-nums font-mono text-sm">
+                      <td className="px-4 py-2 text-right tabular-nums font-mono text-sm whitespace-nowrap">
                         <LegTag leg="Y" />
                         <span className={cn(
                           c.depthBidUsdc === null ? "text-muted-foreground/40" :
@@ -520,7 +534,7 @@ export function MarketsView() {
                           NO (USDC ahead of NO BUY). The FIFO protection
                           on each leg and the denominator of each leg's
                           fill-risk component. */}
-                      <td className="px-4 py-2 text-right tabular-nums font-mono text-sm">
+                      <td className="px-4 py-2 text-right tabular-nums font-mono text-sm whitespace-nowrap">
                         <LegTag leg="Y" />
                         <span className={cn(
                           c.queueAheadUsdc === null ? "text-muted-foreground/40" :
