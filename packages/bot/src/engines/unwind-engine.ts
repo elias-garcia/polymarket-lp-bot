@@ -718,7 +718,7 @@ export function createUnwindEngine({
     //
     // See `pure/unwind-price.ts` for the full rationale. Summary: tick-improve
     // on bestAsk when the spread is wider than one tick, else join the bestAsk
-    // queue. No avgFillPrice floor — the stop-loss threshold governs downside.
+    // queue.
     const priceResult = computePassivePrice(bids, asks, tickSize);
     if (!priceResult.ok) {
       log.warn(
@@ -729,6 +729,56 @@ export function createUnwindEngine({
     }
     const desiredPrice = priceResult.price;
     const bestAsk = asks[0]!.price;
+
+    // ── Safety-floor guard ────────────────────────────────────────
+    // INVARIANT: Phase-1 refuses to place a passive ASK below the same
+    // safety floor that bounds Phase-2 FAK fills:
+    //   floor = avgFillPrice × (1 − stopLossThreshold − maxDumpSlippage)
+    //
+    // The historical contract was that `computePanicTrigger` would
+    // catch any adverse move and ESCALATE to Phase-2 FAK at the floor
+    // before Phase-1 could dump at catastrophic prices. That contract
+    // has a hole: the panic check returns `false` when `matchedSize:0`
+    // (empty bid book), so a market where buy-side liquidity has
+    // evaporated — exactly the scenario where Phase-1 is most
+    // dangerous — produces no panic. The MicroStrategy 2026/12/31
+    // BTC-sale market crashed from $0.46 NO down through $0.04 NO with
+    // nothing on the bid side; Phase-1 silently re-quoted at every
+    // level following bestAsk down (postOnly ASKs at 0.08 → 0.06 →
+    // 0.04 → 0.03 → 0.02 → 0.01) and got hit at $0.04 / $0.01 by
+    // external takers MARKET BUYing through our resting ASK.
+    //
+    // Stopping here keeps the position parked: no resting ASK below
+    // the floor means takers can't fill against us at catastrophic
+    // prices. The position waits for one of three exits:
+    //   • bid book refills above floor → panic fires → Phase-2 FAK
+    //   • bestAsk recovers above floor → Phase-1 places again
+    //   • pre-event timeout / market-removed → forced Phase-2 FAK
+    //
+    // Phase-2 FAK at the same floor on a hostile book just fills 0
+    // (matching engine refuses bids below limit), so this guard
+    // doesn't change Phase-2 behaviour — it just removes the silent
+    // Phase-1 dump path.
+    const safetyFloor = avgFillPrice * (1 - stopLossThreshold - maxDumpSlippage);
+    if (desiredPrice < safetyFloor) {
+      log.info(
+        {
+          tokenId,
+          marketId,
+          desiredPrice: desiredPrice.toFixed(4),
+          safetyFloor: safetyFloor.toFixed(4),
+          bestAsk: bestAsk.toFixed(4),
+          bestBid: bids[0]?.price?.toFixed(4) ?? "—",
+          avgFillPrice: avgFillPrice.toFixed(4),
+        },
+        "Unwind Phase 1: bestAsk−tick below safety floor — skipping placement",
+      );
+      // Cancel any stale passive ASK still resting from a previous tick
+      // when the book was friendlier. Leaving it on a now-hostile book
+      // would re-create the dump-through-the-crash failure mode.
+      await cancelTrackedPassiveAsk(tokenId);
+      return;
+    }
 
     const existing = passiveAsks.get(tokenId);
     if (existing !== undefined && existing.price === desiredPrice && existing.size === dumpSize) {

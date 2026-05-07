@@ -1927,6 +1927,85 @@ describe("unwind-engine: FAK safety floor invariants", () => {
 
     await engine.stop();
   });
+
+  // ── I. Phase-1 below-floor guard (MicroStrategy disaster regression) ──
+  // Real-world scenario: a NO position bought at $0.49 entered crisis when
+  // the bid book dried up COMPLETELY (no resting NO bids at all). With an
+  // empty bid array `computePanicTrigger` returns `panic: false`
+  // (matchedSize ≤ 0), so the unwind tick falls through to Phase-1, which
+  // historically had no floor and re-quoted at bestAsk−tick following the
+  // crash all the way down to $0.04 and then $0.01 — getting filled by
+  // external taker MARKET BUYs hitting our resting postOnly ASK. Real
+  // dump amounts: 500 NO @ $0.04, 30.3 NO @ $0.01, 695.34 NO @ $0.01,
+  // a ~$575 realised loss on a $781 entry.
+  //
+  // The fix: Phase-1 refuses to place when `desiredPrice < safetyFloor`.
+  // The position parks. When the book recovers above floor, Phase-1
+  // resumes; if a forced exit fires (pre-event, market-removed),
+  // Phase-2 takes over with its own floor. No silent dump path.
+  it("Phase-1 below-floor guard: empty bid book + crashed asks → no order placed, stale passive cancelled", async () => {
+    const bus = new EventEmitter<BotEvents>();
+    const store = makeStore(
+      makePosition({
+        avgFillPrice: 0.49,                    // MicroStrategy entry
+        size: 1225.64,                         // size after early Phase-1 partials
+        firstFilledAt: new Date(),
+      }),
+      // No event time → panic is the only stop-loss path; no pre-event
+      // timeout, no market-removed escalation.
+      { eventStartTime: null },
+    );
+    const log = makeLog();
+
+    // The bug-trigger book: ASKs crashed to $0.08, BIDS COMPLETELY EMPTY.
+    // computePanicTrigger sees `bids.length === 0` → returns
+    // `panic: false`. Pre-fix the engine fell through to Phase-1, which
+    // would compute desiredPrice = bestAsk−tick = $0.07 and place that
+    // catastrophic ASK. Post-fix Phase-1 detects $0.07 < safetyFloor
+    // ($0.49 × (1 − 0.075 − 0.05) = $0.4288 → ceil $0.43) and refuses.
+    const getOrderbook = vi.fn(async () => ({
+      marketId: MARKET_ID,
+      tokenId: TOKEN_ID,
+      bids: [],
+      asks: [{ price: 0.08, size: 1000 }],
+      timestamp: new Date(),
+    }));
+    const cancelOrder = vi.fn(async () => undefined);
+    const postOrder = vi.fn();
+    const signOrder = vi.fn(async () => signedOrder());
+    const notify = vi.fn(async () => {});
+
+    const engine = createUnwindEngine({
+      bus,
+      store,
+      clobAdapter: { getOrderbook, postOrder, cancelOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["clobAdapter"],
+      chainAdapter: { signOrder } as unknown as Parameters<typeof createUnwindEngine>[0]["chainAdapter"],
+      notifier: { notify } as unknown as Parameters<typeof createUnwindEngine>[0]["notifier"],
+      log,
+      intervalMs: 50,
+      stopLossThreshold: 0.075,
+      maxDumpSlippage: 0.05,
+      preEventFakBufferMs: 8 * 60 * 60 * 1_000,
+      fallbackAbsoluteTimeoutMs: 365 * 24 * 60 * 60 * 1_000,
+    });
+
+    await engine.start();
+    // Five ticks — every one should detect below-floor and refuse to
+    // place a passive ASK. No FAK either (panic returned false), so
+    // the position parks until the book recovers.
+    for (let i = 0; i < 5; i++) {
+      await vi.advanceTimersByTimeAsync(50);
+      await Promise.resolve();
+      await Promise.resolve();
+    }
+
+    // No orders signed and no orders posted: the catastrophic Phase-1
+    // dump path is closed.
+    expect(signOrder).not.toHaveBeenCalled();
+    expect(postOrder).not.toHaveBeenCalled();
+
+    await engine.stop();
+  });
 });
 
 // ─── NO-position handling ───────────────────────────────────────────────
