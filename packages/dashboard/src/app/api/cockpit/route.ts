@@ -24,9 +24,28 @@ const DEFAULT_PRE_EVENT_FAK_BUFFER_MS = 4 * 60 * 60 * 1_000; // 4 hours — bot 
 // UI to show the Phase-2 FAK gate floor when a card is past timeout.
 const DEFAULT_STOP_LOSS_THRESHOLD = 0.03;
 
-// Dust threshold matching the bot reducer — positions smaller than this are
-// treated as flat and don't warrant a card.
-const POSITION_DUST = 0.01;
+// Dust thresholds. The cockpit hides unwinding cards for positions
+// that are effectively flat:
+//
+//   • POSITION_DUST_TOKENS — token-count gate. Mirrors the bot
+//     reducer's grid-zero check at the typical tickSize 0.01. Catches
+//     positions whose residual is so small the bot couldn't post a
+//     valid order for it on a 2-decimal grid.
+//
+//   • POSITION_DUST_USDC — USDC cost-basis gate. Catches positions
+//     whose token count is non-trivial on a fine-grained grid (e.g.
+//     tickSize 0.001 on a negRisk market) but whose dollar value is
+//     negligible — e.g. 0.018 NO @ $0.66 = $0.012, surfaced as a
+//     "0 YES · $0.01 entry" card on the Khamenei 2026 market that
+//     was useless to the operator. Threshold of $0.50 keeps any card
+//     where the operator could plausibly care about the unwind cost
+//     and drops anything below.
+//
+// A position must clear EITHER threshold to surface as a card; we
+// keep tracking it in the bot's openPositions either way (the bot's
+// own reducer governs that, not the dashboard).
+const POSITION_DUST_TOKENS = 0.01;
+const POSITION_DUST_USDC = 0.5;
 
 // Recent-dump rows attached to each unwinding card are intentionally
 // uncapped — long-running unwinds (e.g. a stop-loss tripped on a thin
@@ -1187,9 +1206,21 @@ export async function GET(): Promise<Response> {
       const totalOpened = Number(r.total_opened);
       const totalDumped = dumpedByToken.get(r.token_id) ?? 0;
       const size = totalOpened - totalDumped;
-      if (size <= POSITION_DUST) continue;
       const avgFillPrice =
         totalOpened > 0 ? Number(r.weighted_notional) / totalOpened : 0;
+      // Dual dust check: a position must clear BOTH the token-count
+      // gate AND the USDC-cost-basis gate to surface as a card. The
+      // token-count gate alone let through residuals like 0.018 NO @
+      // $0.66 = $0.012 cost basis on negRisk markets with tickSize
+      // 0.001 — the bot's reducer correctly keeps the position
+      // tracked (floored size > 0 on the 3-decimal grid), but there's
+      // nothing meaningful for the operator to monitor. The Khamenei
+      // 2026 Iran market is the prod incident. Skip when EITHER gate
+      // signals dust; the position stays in the bot's openPositions
+      // either way (the bot's own reducer governs that, not the
+      // dashboard).
+      const costBasis = size * avgFillPrice;
+      if (size <= POSITION_DUST_TOKENS || costBasis < POSITION_DUST_USDC) continue;
       openPositionByToken.set(r.token_id, {
         size,
         avgFillPrice,
