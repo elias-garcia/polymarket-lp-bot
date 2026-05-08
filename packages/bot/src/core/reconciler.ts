@@ -8,7 +8,7 @@ import type { NotifierAdapter } from "../adapters/notifier";
 import type { StateStore } from "./state";
 import { initialMarketState } from "../domain/state";
 import { findOrphanOrders } from "../pure/orphan-orders";
-import { marketLink } from "../pure/telegram-format";
+import { formatPriceForTick, marketLink } from "../pure/telegram-format";
 
 // ─── Dependencies ─────────────────────────────────────────────────
 
@@ -525,7 +525,12 @@ export async function reconcileOrphanOrders(
     const sample = orphanDetails.slice(0, 5).map((o) => {
       const cfg = state.marketConfigs[o.market];
       const link = marketLink(cfg?.title ?? o.market.slice(0, 14), cfg?.eventSlug);
-      return `• ${link} ${o.side} @ $${o.price.toFixed(2)} (${o.originalSize.toFixed(0)})`;
+      // Render at the market's grid (2/3/4dp) so a 0.001-tick orphan
+      // at 0.651 doesn't render as $0.65 and look indistinguishable
+      // from a 0.01-tick order. Falls back to 2dp when the config
+      // isn't loaded — matches the legacy display.
+      const tickSize = cfg?.tickSize ?? 0.01;
+      return `• ${link} ${o.side} @ $${formatPriceForTick(o.price, tickSize)} (${o.originalSize.toFixed(0)})`;
     }).join("\n");
     const more = orphanDetails.length > 5
       ? `\n…and ${(orphanDetails.length - 5).toString()} more`

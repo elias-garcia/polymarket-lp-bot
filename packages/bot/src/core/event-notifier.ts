@@ -3,7 +3,10 @@ import type { BotEvents } from "../domain/events";
 import type { NotifierAdapter } from "../adapters/notifier";
 import type { StateStore } from "./state";
 import type { LogAdapter } from "../domain/log";
-import { marketLink, shortMarketId } from "../pure/telegram-format";
+import { formatPriceForTick, marketLink, shortMarketId } from "../pure/telegram-format";
+
+/** Default tick when marketConfig is unavailable — matches initialMarketState. */
+const DEFAULT_TICK_SIZE = 0.01;
 
 export type EventNotifier = {
   /** Stop listening to bus events. */
@@ -72,8 +75,13 @@ export function createEventNotifier({
     // YES vs NO label — under two-sided quoting we BUY both sides so the
     // operator needs to know which leg filled. Derived from marketConfigs
     // by matching the fill's tokenId against yesTokenId.
+    // Also pulls tickSize so prices display at the market's actual grid
+    // precision (3dp on tickSize 0.001 markets, otherwise 2dp). Falls
+    // back to the 0.01 default when the config isn't loaded — covers
+    // boot-time orphan fills where marketConfigs is still being hydrated.
     const cfg = store.getState().marketConfigs[e.marketId];
     const sideLabel = cfg?.yesTokenId === e.tokenId ? "YES" : "NO";
+    const tickSize = cfg?.tickSize ?? DEFAULT_TICK_SIZE;
     // order:filled is emitted on WS CONFIRMED, so transactionHash is always present.
     const txLink = e.transactionHash
       ? `\n<a href="${explorerTxBaseUrl}${e.transactionHash}">View on Polygonscan</a>`
@@ -81,7 +89,7 @@ export function createEventNotifier({
     const msg =
       `🔔 <b>Fill</b>\n` +
       `${titleLine(e.marketId)}\n` +
-      `BUY ${e.filledSize} ${sideLabel} @ $${e.price.toFixed(2)} = $${total.toFixed(2)}` +
+      `BUY ${e.filledSize} ${sideLabel} @ $${formatPriceForTick(e.price, tickSize)} = $${total.toFixed(2)}` +
       txLink;
     send(msg);
   };
@@ -92,9 +100,10 @@ export function createEventNotifier({
     // but possible when two-sided quoting is enabled) reads correctly.
     const cfg = store.getState().marketConfigs[e.marketId];
     const sideLabel = cfg?.yesTokenId === e.tokenId ? "YES" : "NO";
+    const tickSize = cfg?.tickSize ?? DEFAULT_TICK_SIZE;
     const baseLines =
       `${titleLine(e.marketId)}\n` +
-      `SELL ${e.size} ${sideLabel} @ $${e.dumpPrice.toFixed(2)} = $${total.toFixed(2)}\n` +
+      `SELL ${e.size} ${sideLabel} @ $${formatPriceForTick(e.dumpPrice, tickSize)} = $${total.toFixed(2)}\n` +
       `Spread cost $${e.spreadCost.toFixed(2)}`;
 
     if (e.transactionHashes.length > 0) {

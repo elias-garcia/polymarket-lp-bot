@@ -14,7 +14,11 @@ import {
   computePassivePrice,
   computePanicTrigger,
 } from "../pure/unwind-price";
-import { marketLink, shortMarketId } from "../pure/telegram-format";
+import {
+  formatPriceForTick,
+  marketLink,
+  shortMarketId,
+} from "../pure/telegram-format";
 
 /**
  * Resolve a "YES" / "NO" side label from a market config for a given token.
@@ -389,7 +393,12 @@ export function createUnwindEngine({
       const mc = store.getState().marketConfigs[marketId as MarketId];
       const sideLabel = sideOf(mc, tokenId);
       const title = marketLink(mc?.title ?? shortMarketId(marketId), mc?.eventSlug);
-      const priceFragment = price !== null ? ` @ $${price.toFixed(2)}` : "";
+      // Render at the market's grid (3dp on negRisk binaries with
+      // tickSize 0.001; 2dp otherwise). Without this the operator sees
+      // "$0.65" on a market whose actual price is 0.651 and can't
+      // distinguish the bot's behaviour at sub-cent precision.
+      const tickSize = mc?.tickSize ?? 0.01;
+      const priceFragment = price !== null ? ` @ $${formatPriceForTick(price, tickSize)}` : "";
       // Truncate the error to keep the message compact — full stack lives
       // in the structured logs so this is just a quick triage hint.
       const ERR_MAX = 180;
@@ -517,10 +526,11 @@ export function createUnwindEngine({
       mcComplete?.title ?? ledger.marketId,
       mcComplete?.eventSlug,
     );
+    const tickComplete = mcComplete?.tickSize ?? 0.01;
     void notifier.notify(
       `${outcomeEmoji} <b>Unwind complete</b>\n` +
         `${titleComplete}\n` +
-        `${ledger.openedSize.toFixed(2)} ${sideComplete} @ $${ledger.avgFillPrice.toFixed(2)} → $${avgDumpPrice.toFixed(2)} avg = ` +
+        `${ledger.openedSize.toFixed(2)} ${sideComplete} @ $${formatPriceForTick(ledger.avgFillPrice, tickComplete)} → $${formatPriceForTick(avgDumpPrice, tickComplete)} avg = ` +
         `<b>${signSymbol}$${Math.abs(realizedUsdc).toFixed(2)}</b> ` +
         `(${signSymbol}${Math.abs(realizedPct * 100).toFixed(2)}%)`,
     );
@@ -615,12 +625,13 @@ export function createUnwindEngine({
         const mc = store.getState().marketConfigs[marketId as MarketId];
         const sideLabel = sideOf(mc, tokenId);
         const title = marketLink(mc?.title ?? shortMarketId(marketId), mc?.eventSlug);
+        const tickSize = mc?.tickSize ?? 0.01;
         const ERR_MAX = 180;
         const shortErr = msg.length > ERR_MAX ? `${msg.slice(0, ERR_MAX)}…` : msg;
         void notifier.notify(
           `⚠️ <b>Unwind stuck</b> — orderbook unreachable ${count.toString()}×\n` +
             `${title}\n` +
-            `SELL ${size.toFixed(2)} ${sideLabel} (entry $${avgFillPrice.toFixed(2)})\n` +
+            `SELL ${size.toFixed(2)} ${sideLabel} (entry $${formatPriceForTick(avgFillPrice, tickSize)})\n` +
             shortErr,
         );
       }
@@ -845,8 +856,8 @@ export function createUnwindEngine({
           void notifier.notify(
             `⏸️ <b>Phase-1 parked</b> — book below safety floor\n` +
               `${titleParked}\n` +
-              `${sideLabel} ${dumpSize.toFixed(2)} · entry $${avgFillPrice.toFixed(2)} ` +
-              `· bestAsk $${bestAsk.toFixed(2)} · floor $${snappedFloor.toFixed(2)}\n` +
+              `${sideLabel} ${dumpSize.toFixed(2)} · entry $${formatPriceForTick(avgFillPrice, tickSize)} ` +
+              `· bestAsk $${formatPriceForTick(bestAsk, tickSize)} · floor $${formatPriceForTick(snappedFloor, tickSize)}\n` +
               `Resumes when bestAsk recovers above floor or panic fires (bid book refills).`,
           );
         }
@@ -967,8 +978,8 @@ export function createUnwindEngine({
         void notifier.notify(
           `📤 <b>Unwind started</b>\n` +
             `${title}\n` +
-            `SELL ${dumpSize.toFixed(2)} ${sideLabel} @ $${desiredPrice.toFixed(2)} ` +
-            `(entry $${avgFillPrice.toFixed(2)}) → ` +
+            `SELL ${dumpSize.toFixed(2)} ${sideLabel} @ $${formatPriceForTick(desiredPrice, tickSize)} ` +
+            `(entry $${formatPriceForTick(avgFillPrice, tickSize)}) → ` +
             `<b>${sign}${Math.abs(impliedPnlPct * 100).toFixed(2)}%</b>`,
         );
       }
@@ -1164,7 +1175,7 @@ export function createUnwindEngine({
       // message stays two lines for the most common case. No leading
       // emoji here — the header already carries the reason icon.
       const extra = triggers.panic && triggers.walkedAvg !== undefined
-        ? `Walked avg $${triggers.walkedAvg.toFixed(2)} &lt; floor $${triggers.panicFloor.toFixed(2)}` +
+        ? `Walked avg $${formatPriceForTick(triggers.walkedAvg, tickSize)} &lt; floor $${formatPriceForTick(triggers.panicFloor, tickSize)}` +
           (triggers.walkFilled ? "" : " · book shallow")
         : "";
       const streak = getOrCreatePhase2Streak(tokenId);
@@ -1173,8 +1184,8 @@ export function createUnwindEngine({
         void notifier.notify(
           `${reasonEmoji} <b>FAK triggered</b> — ${primaryReason}\n` +
             `${titleFak}\n` +
-            `SELL ${dumpSize.toFixed(2)} ${sideFak} @ $${dumpPrice.toFixed(2)} ` +
-            `(entry $${avgFillPrice.toFixed(2)}) = ` +
+            `SELL ${dumpSize.toFixed(2)} ${sideFak} @ $${formatPriceForTick(dumpPrice, tickSize)} ` +
+            `(entry $${formatPriceForTick(avgFillPrice, tickSize)}) = ` +
             `<b>${fakSignCost}$${Math.abs(costVsEntry).toFixed(2)}</b> ` +
             `(${fakSignCost}${Math.abs(costPct * 100).toFixed(2)}%)` +
             (extra !== "" ? `\n${extra}` : ""),

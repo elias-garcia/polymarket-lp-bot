@@ -54,3 +54,37 @@ export function shortMarketId(marketId: string): string {
   if (!marketId.startsWith("0x") || marketId.length < 14) return marketId;
   return `${marketId.slice(0, 10)}…${marketId.slice(-4)}`;
 }
+
+/**
+ * Format a price with the market's grid precision.
+ *
+ * Polymarket markets use one of three tick sizes — 0.01, 0.001, 0.0001 —
+ * and the operator-readable price string must show every digit the
+ * exchange uses, otherwise notifications round-trip through 2dp and
+ * silently lose the third (or fourth) decimal. The Khamenei 2026 Iran
+ * market is the prod reproducer: tickSize 0.001, actual SELL price
+ * 0.651, telegram showed "$0.65" and the operator couldn't tell whether
+ * the bot had honoured the safety floor on a sub-0.01 move.
+ *
+ * Decimals = `-log10(tickSize)`, clamped to [2, 4]:
+ *   tickSize 0.01   → 2dp   "$0.65"
+ *   tickSize 0.001  → 3dp   "$0.651"
+ *   tickSize 0.0001 → 4dp   "$0.6510"
+ *
+ * The clamp keeps fall-throughs safe: a non-finite or zero tickSize
+ * defaults to 2dp (the most common grid), matching the legacy display
+ * exactly so any regression surfaces only on fine-tick markets.
+ *
+ * Returns the raw decimal string — callers add the `$` prefix
+ * themselves to keep this helper composable in non-USD contexts.
+ */
+export function priceDecimalsForTick(tickSize: number): number {
+  if (!Number.isFinite(tickSize) || tickSize <= 0) return 2;
+  const decimals = Math.round(-Math.log10(tickSize));
+  if (!Number.isFinite(decimals)) return 2;
+  return Math.max(2, Math.min(4, decimals));
+}
+
+export function formatPriceForTick(price: number, tickSize: number): string {
+  return price.toFixed(priceDecimalsForTick(tickSize));
+}
