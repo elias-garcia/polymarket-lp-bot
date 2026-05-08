@@ -24,28 +24,75 @@ const DEFAULT_PRE_EVENT_FAK_BUFFER_MS = 4 * 60 * 60 * 1_000; // 4 hours — bot 
 // UI to show the Phase-2 FAK gate floor when a card is past timeout.
 const DEFAULT_STOP_LOSS_THRESHOLD = 0.03;
 
-// Dust thresholds. The cockpit hides unwinding cards for positions
-// that are effectively flat:
+// Dust filter for unwinding cards.
 //
-//   • POSITION_DUST_TOKENS — token-count gate. Mirrors the bot
-//     reducer's grid-zero check at the typical tickSize 0.01. Catches
-//     positions whose residual is so small the bot couldn't post a
-//     valid order for it on a 2-decimal grid.
+// The cockpit hides cards for positions whose residual is genuinely
+// unsellable on the exchange — i.e. the bot literally cannot post a
+// SELL for what's left. This is NOT a dollar-value threshold; it's the
+// same predicate the bot's reducer uses to drop a position from
+// `openPositions` (`floorDumpSize(remaining, tickSize) <= 0`).
 //
-//   • POSITION_DUST_USDC — USDC cost-basis gate. Catches positions
-//     whose token count is non-trivial on a fine-grained grid (e.g.
-//     tickSize 0.001 on a negRisk market) but whose dollar value is
-//     negligible — e.g. 0.018 NO @ $0.66 = $0.012, surfaced as a
-//     "0 YES · $0.01 entry" card on the Khamenei 2026 market that
-//     was useless to the operator. Threshold of $0.50 keeps any card
-//     where the operator could plausibly care about the unwind cost
-//     and drops anything below.
+// Why a grid-zero check is the right answer:
 //
-// A position must clear EITHER threshold to surface as a card; we
-// keep tracking it in the bot's openPositions either way (the bot's
-// own reducer governs that, not the dashboard).
-const POSITION_DUST_TOKENS = 0.01;
-const POSITION_DUST_USDC = 0.5;
+//   • Polymarket CLOB v2 enforces strict amount precision on signed
+//     orders. SELL maker_amount (size in tokens) caps at 2 decimals;
+//     SELL taker_amount (price × size in USDC) caps at 4 decimals.
+//     For tickSize 0.001 markets (3-decimal price), size therefore caps
+//     at 1 decimal — meaning the smallest SELL the bot can ever post is
+//     0.1 tokens. Any residual < 0.1 is structurally unsellable on a
+//     0.001-tick market; for 0.01-tick markets the floor is 0.01.
+//
+//   • The Khamenei 2026 Iran market exposed this: a 1173-token position
+//     was drained across 8 FAK fills, and because each FAK was
+//     pre-floored to the 0.1-token grid, the final fill of 746.6 (out
+//     of 746.618719 actually held) left 0.018719 tokens — below the
+//     0.1 grid, so the bot's reducer correctly drops it from
+//     `openPositions`. Polymarket's UI also rounds positions worth
+//     <~$0.01 to display as zero, which is why the operator saw "no
+//     open position" on Polymarket while the cockpit was still
+//     surfacing an unwind card.
+//
+// Earlier this filter was an arbitrary `0.01 tokens OR $0.50 USDC`
+// dual gate. The dollar leg was operator-judgmental — "below $0.50 I
+// don't care" — but the question the cockpit actually needs to answer
+// is "is there anything the bot could still do on this position?",
+// not "would the operator find this dollar amount worth their
+// attention?". The grid-zero check answers the first question
+// directly and falls out of the exchange's own rules, no magic
+// numbers.
+//
+// Implementation: see `floorDumpSizeAtGrid` below — a 4-line copy of
+// `floorDumpSize` from packages/bot/src/pure/dump.ts. The dashboard
+// doesn't depend on @polymarket/bot, so we mirror the helper rather
+// than reach across packages. The exchange's precision rules are
+// stable; if they ever change, the bot side and dashboard side need
+// to be updated together.
+
+/**
+ * Mirror of `floorDumpSize` from the bot's pure/dump module. Returns
+ * the largest size the bot could legally sign as a SELL on a market
+ * with this tickSize, or 0 if the input rounds below the grid (i.e.
+ * the residual is structurally unsellable).
+ *
+ * Polymarket SELL precision: maker_amount ≤ 2dp, taker_amount ≤ 4dp.
+ * With price at N decimals (N = -log10(tickSize)), size must have
+ * ≤ min(2, 4 − N) decimals for taker_amount to fit:
+ *
+ *   tickSize 0.01   (price 2dp) → size 2dp → grid 0.01
+ *   tickSize 0.001  (price 3dp) → size 1dp → grid 0.1
+ *   tickSize 0.0001 (price 4dp) → size 0dp → grid 1.0
+ */
+function floorDumpSizeAtGrid(size: number, tickSize: number): number {
+  if (!Number.isFinite(size) || size <= 0) return 0;
+  if (!(tickSize > 0)) return 0;
+  const priceDecimals = Math.round(-Math.log10(tickSize));
+  const sizeDecimals = Math.max(0, Math.min(2, 4 - priceDecimals));
+  const scale = Math.pow(10, sizeDecimals);
+  // Round to kill IEEE-754 noise within ~1e-9, then floor — same trick
+  // as the bot helper to avoid `1338.64 * 100 → 133863.99999999997`.
+  const stable = Math.round(size * scale * 1e9) / 1e9;
+  return Math.floor(stable) / scale;
+}
 
 // Recent-dump rows attached to each unwinding card are intentionally
 // uncapped — long-running unwinds (e.g. a stop-loss tripped on a thin
@@ -799,6 +846,7 @@ export async function GET(): Promise<Response> {
         market_id: string;
         total_opened: string;
         weighted_notional: string;
+        tick_size: string;
         first_filled_at: Date | string;
         last_filled_at: Date | string;
       }>(sql`
@@ -806,6 +854,12 @@ export async function GET(): Promise<Response> {
                market_id,
                SUM(size::numeric)                  AS total_opened,
                SUM(size::numeric * price::numeric) AS weighted_notional,
+               -- tick_size is per-token and never changes mid-position;
+               -- MIN is just a SQL-aggregate scalar. Pulling it here
+               -- lets the dust filter below mirror the bot reducer's
+               -- exchange-grid check (floorDumpSize(remaining, tickSize)
+               -- <= 0) without a second query.
+               MIN(tick_size::numeric)             AS tick_size,
                MIN(timestamp)                      AS first_filled_at,
                MAX(timestamp)                      AS last_filled_at
         FROM position_opened_events
@@ -1208,19 +1262,20 @@ export async function GET(): Promise<Response> {
       const size = totalOpened - totalDumped;
       const avgFillPrice =
         totalOpened > 0 ? Number(r.weighted_notional) / totalOpened : 0;
-      // Dual dust check: a position must clear BOTH the token-count
-      // gate AND the USDC-cost-basis gate to surface as a card. The
-      // token-count gate alone let through residuals like 0.018 NO @
-      // $0.66 = $0.012 cost basis on negRisk markets with tickSize
-      // 0.001 — the bot's reducer correctly keeps the position
-      // tracked (floored size > 0 on the 3-decimal grid), but there's
-      // nothing meaningful for the operator to monitor. The Khamenei
-      // 2026 Iran market is the prod incident. Skip when EITHER gate
-      // signals dust; the position stays in the bot's openPositions
-      // either way (the bot's own reducer governs that, not the
-      // dashboard).
-      const costBasis = size * avgFillPrice;
-      if (size <= POSITION_DUST_TOKENS || costBasis < POSITION_DUST_USDC) continue;
+      const tickSize = Number(r.tick_size);
+      // Grid-zero dust check — mirrors the bot reducer's drop predicate
+      // exactly. If `floorDumpSize(size, tickSize) <= 0`, the bot
+      // physically cannot post a SELL for this residual: the size
+      // rounds below the exchange's amount-precision grid (0.1 tokens
+      // for tickSize 0.001 markets, 0.01 for the typical 0.01 tick).
+      // The position is structurally unsellable, so there's nothing
+      // for the cockpit to surface. The Khamenei 2026 Iran market
+      // (negRisk binary, tickSize 0.001) is the prod reproducer:
+      // 1173 YES drained across 8 FAK fills, each pre-floored to 0.1,
+      // left a 0.018719-token residual that the bot's reducer
+      // correctly drops from `openPositions` and the dashboard now
+      // also drops from the unwinding section.
+      if (floorDumpSizeAtGrid(size, tickSize) <= 0) continue;
       openPositionByToken.set(r.token_id, {
         size,
         avgFillPrice,
