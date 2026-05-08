@@ -61,38 +61,11 @@ const DEFAULT_STOP_LOSS_THRESHOLD = 0.03;
 // directly and falls out of the exchange's own rules, no magic
 // numbers.
 //
-// Implementation: see `floorDumpSizeAtGrid` below — a 4-line copy of
-// `floorDumpSize` from packages/bot/src/pure/dump.ts. The dashboard
-// doesn't depend on @polymarket/bot, so we mirror the helper rather
-// than reach across packages. The exchange's precision rules are
-// stable; if they ever change, the bot side and dashboard side need
-// to be updated together.
-
-/**
- * Mirror of `floorDumpSize` from the bot's pure/dump module. Returns
- * the largest size the bot could legally sign as a SELL on a market
- * with this tickSize, or 0 if the input rounds below the grid (i.e.
- * the residual is structurally unsellable).
- *
- * Polymarket SELL precision: maker_amount ≤ 2dp, taker_amount ≤ 4dp.
- * With price at N decimals (N = -log10(tickSize)), size must have
- * ≤ min(2, 4 − N) decimals for taker_amount to fit:
- *
- *   tickSize 0.01   (price 2dp) → size 2dp → grid 0.01
- *   tickSize 0.001  (price 3dp) → size 1dp → grid 0.1
- *   tickSize 0.0001 (price 4dp) → size 0dp → grid 1.0
- */
-function floorDumpSizeAtGrid(size: number, tickSize: number): number {
-  if (!Number.isFinite(size) || size <= 0) return 0;
-  if (!(tickSize > 0)) return 0;
-  const priceDecimals = Math.round(-Math.log10(tickSize));
-  const sizeDecimals = Math.max(0, Math.min(2, 4 - priceDecimals));
-  const scale = Math.pow(10, sizeDecimals);
-  // Round to kill IEEE-754 noise within ~1e-9, then floor — same trick
-  // as the bot helper to avoid `1338.64 * 100 → 133863.99999999997`.
-  const stable = Math.round(size * scale * 1e9) / 1e9;
-  return Math.floor(stable) / scale;
-}
+// Implementation: `floorDumpSizeAtGrid` lives in `@/lib/grid` — a
+// 4-line mirror of `floorDumpSize` from packages/bot/src/pure/dump.ts.
+// The dashboard doesn't depend on @polymarket/bot, so we keep a copy
+// rather than reach across packages. The exchange's precision rules
+// are stable; if they ever change, both sides must update together.
 
 // Recent-dump rows attached to each unwinding card are intentionally
 // uncapped — long-running unwinds (e.g. a stop-loss tripped on a thin
@@ -126,12 +99,9 @@ function toIsoString(v: unknown): string {
   return String(v);
 }
 import { NextResponse } from "next/server";
-import {
-  computeCashflowPnl,
-  fetchAllActivity,
-  tradesFromActivity,
-  midnightUtcSeconds,
-} from "@/lib/activity-pnl";
+import { midnightUtcSeconds } from "@/lib/activity-pnl";
+import { fetchUserPnl } from "@/lib/user-pnl";
+import { floorDumpSizeAtGrid } from "@/lib/grid";
 
 /**
  * GET /api/cockpit
@@ -935,12 +905,18 @@ export async function GET(): Promise<Response> {
 
     // ── Live Polymarket calls — all fired in one parallel batch ───
     //
-    // `activityResult` is used as the single source of truth for P&L —
-    // both the per-market cards and the hero "24h PnL" tile derive from
-    // this same activity feed via `computeCashflowPnl`. It degrades to
-    // `[]` on error so a flaky data-api doesn't break the page.
+    // `pnlResult` is the headline 24h P&L tile, sourced from
+    // Polymarket's user-pnl endpoint (cumulative series, we report
+    // `last − first` over the 1d window — see `fetchUserPnl`). Replaces
+    // a hand-rolled cashflow ledger that excluded any (conditionId,
+    // asset) bucket whose BUY/SELL token sizes didn't match within an
+    // epsilon — that suppressed realised proceeds for any position
+    // ending in unsellable dust (Khamenei 2026 Iran market: residual
+    // 0.018719 tokens = $762 of proceeds permanently hidden). The
+    // helper is fail-soft, returning `pnlUsdc: 0, errored: true` on a
+    // network blip so a flaky upstream doesn't break the page.
     const botAddress = creds ? (creds.proxyAddress ?? creds.address) : null;
-    const [ordersResult, earningsResult, totalEarningsResult, liveBooks, marketTradesResults, activityResult] = await Promise.all([
+    const [ordersResult, earningsResult, totalEarningsResult, liveBooks, marketTradesResults, pnlResult] = await Promise.all([
       creds ? fetchOpenOrders(clobUrl, creds) : Promise.resolve({ orders: [], error: null }),
       creds ? fetchWalletEarnings(clobUrl, creds) : Promise.resolve({ earnings: [], error: null }),
       creds ? fetchTotalEarnings(creds) : Promise.resolve({ total: 0, error: null }),
@@ -955,23 +931,9 @@ export async function GET(): Promise<Response> {
         ),
       ),
       botAddress !== null
-        ? fetchAllActivity(botAddress).catch((err: unknown) => {
-            const message = err instanceof Error ? err.message : String(err);
-            return { _error: message } as const;
-          })
-        : Promise.resolve([] as const),
+        ? fetchUserPnl(botAddress, "1d", "1h")
+        : Promise.resolve({ pnlUsdc: 0, points: [], errored: false, errorMessage: null }),
     ]);
-
-    // Normalize activity into { items, error } so the rest of the handler
-    // always sees a trade list.
-    const activityItems = Array.isArray(activityResult) ? activityResult : [];
-    const activityError =
-      !Array.isArray(activityResult) && "_error" in activityResult
-        ? activityResult._error
-        : null;
-    const { totalPnl: activityTotalPnl, perMarket: pnlByMarket } = computeCashflowPnl(
-      tradesFromActivity(activityItems),
-    );
 
     const openOrders = ordersResult.orders;
     const walletEarnings = earningsResult.earnings;
@@ -979,7 +941,7 @@ export async function GET(): Promise<Response> {
       ...(ordersResult.error ? [`orders: ${ordersResult.error}`] : []),
       ...(earningsResult.error ? [`earnings: ${earningsResult.error}`] : []),
       ...(totalEarningsResult.error ? [`totalEarnings: ${totalEarningsResult.error}`] : []),
-      ...(activityError !== null ? [`activity: ${activityError}`] : []),
+      ...(pnlResult.errored ? [`user-pnl: ${pnlResult.errorMessage ?? "unknown"}`] : []),
     ];
     const liveBooksMap = new Map(liveBooks.map((r) => [r.marketId, r.book]));
     const marketTradesMap = new Map(marketTradesResults.map((r) => [r.marketId, r.trades]));
@@ -1164,12 +1126,6 @@ export async function GET(): Promise<Response> {
         state: s
           ? {
               midpoint: Number(s.midpoint),
-              // P&L is the cashflow (SELLs − BUYs) for this market from the
-              // wallet's activity feed — the single source of truth for P&L.
-              // Only fully round-tripped (conditionId, asset) buckets count;
-              // a position with open inventory contributes 0 here until it
-              // closes out. Prevents partial-sell phantom-loss / phantom-gain.
-              pnl: pnlByMarket[c.marketId] ?? 0,
               updatedAt: s.updatedAt.toISOString(),
             }
           : null,
@@ -1473,9 +1429,12 @@ export async function GET(): Promise<Response> {
     });
 
     // ── Totals ────────────────────────────────────────────────────
-    // Hero P&L tile is pure cashflow across all activity — same definition
-    // as the per-market cards, so totals equal the sum of the cards.
-    const totalPnl = activityTotalPnl;
+    // Hero P&L tile sources the 24h delta from Polymarket's user-pnl
+    // endpoint (see `pnlResult` plumbing above). Mark-to-market on open
+    // positions is included server-side, so partial-fill dust no longer
+    // suppresses realised proceeds the way the in-house cashflow ledger
+    // did.
+    const totalPnl = pnlResult.pnlUsdc;
     // Use the dedicated totalEarnings endpoint for the hero banner —
     // it covers ALL markets today, not just ones with current open orders.
     // Fall back to summing per-market if the total endpoint failed.

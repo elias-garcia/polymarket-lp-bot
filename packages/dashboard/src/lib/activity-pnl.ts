@@ -1,43 +1,35 @@
 /**
- * Cashflow-only P&L from Polymarket activity records.
+ * Polymarket data-api `/activity` fetcher and the row shape it returns.
  *
- * The dashboard P&L must always be derived from the wallet's actual trade
- * history (data-api `/activity`), not from the bot's DB. The DB-stored
- * `realizedPnl` was based on dump spread cost only and missed the BUY-side
- * cost basis entirely, which led to a +$3k headline figure when the wallet
- * was actually down ~$2k.
- *
- * Formula (per closed (conditionId, asset) bucket, then summed):
- *   pnl = Σ SELL.usdcSize  −  Σ BUY.usdcSize
- *
- * "Closed" means the bucket's BUY token size equals its SELL token size
- * (within an epsilon). Buckets with open inventory are EXCLUDED — counting
- * a partial sell against the full BUY cost would overstate losses today
- * and overstate gains tomorrow when the rest of the position dumps.
- *
- * Open inventory is intentionally NOT marked-to-market here. Tokens the bot
- * still holds simply don't appear in the headline P&L until the position
- * round-trips. This matches the actual realized USDC movement and is the
- * same number a user would compute by hand from Polymarket's UI.
+ * The dashboard used to derive its headline P&L from this feed via an
+ * in-house `computeCashflowPnl` helper; that approach was retired in
+ * favour of Polymarket's own `user-pnl` endpoint (see lib/user-pnl.ts).
+ * This file now only owns the activity-row plumbing — rewards / maker
+ * rebates / fill counts — that the upstream PnL endpoint doesn't cover.
  */
 
-export type RawTradeActivity = Readonly<{
-  /** "BUY" or "SELL" — case-sensitive as returned by the activity endpoint. */
-  side: string;
-  /** USDC notional for this fill (price × size, no fees). */
-  usdcSize: number;
-  /** Token count for this fill (positive). Used for round-trip detection. */
-  size: number;
-  /** Outcome token id (uint256 as decimal string). Distinguishes YES vs NO. */
-  asset: string;
-  /** Polymarket marketId (conditionId). Used to bucket per-market P&L. */
-  conditionId: string;
-}>;
+const DATA_API = "https://data-api.polymarket.com";
+const PAGE_SIZE = 100;
+/**
+ * Hard ceiling on pages fetched — protects against an unbounded history.
+ *
+ * 1000 pages × 100 rows = 100k activity rows. Each maker rebate, reward, and
+ * partial trade fill is one row, so an active LP wallet can accumulate rows
+ * fast: a bot at 100 placements/day with 2 partial fills each + daily LP +
+ * one rebate per fill = ~300 rows/day, hitting 100k around day 330.
+ *
+ * Hitting the cap raises a `truncated` flag so the UI can warn the
+ * operator that older history rows weren't fetched. The headline P&L
+ * itself is now sourced from `fetchUserPnl` (server-side over the full
+ * wallet history), so truncation no longer affects that figure — only
+ * fillCount, rewardsUsdc and the rewards/rebate listing rendered from
+ * this feed.
+ */
+const SAFETY_PAGES = 1000;
 
 /**
  * A fully-typed activity item as returned by data-api `/activity`.
- * Includes reward/rebate entries plus trades; used by the shared
- * `fetchAllActivity` / `fetch24hActivity` helpers below.
+ * Includes reward/rebate entries plus trades.
  */
 export type RawActivity = Readonly<{
   type: string;
@@ -51,115 +43,6 @@ export type RawActivity = Readonly<{
   transactionHash: string;
   conditionId: string;
 }>;
-
-export type CashflowPnlResult = Readonly<{
-  /** Sum of per-market P&L. */
-  totalPnl: number;
-  /** Per-market P&L keyed by conditionId. Includes only markets with trades. */
-  perMarket: Record<string, number>;
-}>;
-
-/**
- * Bucket trades by (conditionId, asset), sum SELL proceeds and subtract BUY
- * costs, and return per-market and total — but ONLY for buckets where the
- * position has been fully round-tripped (BUY size ≈ SELL size).
- *
- * Why per-(conditionId, asset)? A single market has two outcome tokens
- * (YES and NO). The bot may close out one side while still holding the
- * other; counting a closed YES round-trip in the same conditionId where
- * NO is still open is correct — the YES cashflow is realized — and is
- * cleanly handled by tokenId-level bucketing.
- *
- * Why "closed only"?
- *
- *   Partial sell (BUY 800 then SELL 200, still hold 600): counting the
- *     full BUY cost against just $200-worth of proceeds would show a
- *     phantom $230 loss that disappears later when the rest dumps.
- *
- *   BUY-only  (fill with no dump yet): position still open — no realized
- *     P&L yet.
- *
- *   SELL-only (dump whose buy fell outside the window): cost basis is
- *     missing, so counting just the proceeds would show phantom profit.
- *
- * All three are excluded by the same rule: |buySize − sellSize| > epsilon.
- *
- * Trades with empty conditionId or asset are bucketed under "unknown" so
- * they're still reflected when round-tripped — silently dropping them
- * would hide money movement from the operator.
- */
-export function computeCashflowPnl(
-  trades: ReadonlyArray<RawTradeActivity>,
-): CashflowPnlResult {
-  // Per (conditionId, asset) bucket, accumulate token sizes and signed cashflow.
-  type Bucket = Readonly<{
-    conditionId: string;
-    /** Mutable accumulators — reassigned in place to keep the shape simple. */
-  }> & { buySize: number; sellSize: number; cashflow: number };
-  const buckets = new Map<string, Bucket>(); // key = `${conditionId}|${asset}`
-
-  for (const t of trades) {
-    if (!Number.isFinite(t.usdcSize) || t.usdcSize === 0) continue;
-    if (!Number.isFinite(t.size) || t.size === 0) continue;
-    const cond = t.conditionId !== "" ? t.conditionId : "unknown";
-    const asset = t.asset !== "" ? t.asset : "unknown";
-    const key = `${cond}|${asset}`;
-    const b = buckets.get(key) ?? { conditionId: cond, buySize: 0, sellSize: 0, cashflow: 0 };
-    if (t.side === "BUY") {
-      b.buySize += t.size;
-      b.cashflow -= t.usdcSize;
-    } else if (t.side === "SELL") {
-      b.sellSize += t.size;
-      b.cashflow += t.usdcSize;
-    } else {
-      continue; // unknown side — ignore
-    }
-    buckets.set(key, b);
-  }
-
-  // Epsilon for "closed". Polymarket sizes are token counts (not USDC) and
-  // can carry sub-cent dust from price/size rounding at the matcher. 0.01
-  // tokens = 1¢ worth at price 1.00 — well below any minOrderSize.
-  const CLOSED_EPSILON = 0.01;
-
-  const perMarket: Record<string, number> = {};
-  for (const b of buckets.values()) {
-    const open = b.buySize - b.sellSize;
-    if (Math.abs(open) > CLOSED_EPSILON) continue; // position still open
-    perMarket[b.conditionId] = (perMarket[b.conditionId] ?? 0) + b.cashflow;
-  }
-
-  let totalPnl = 0;
-  for (const v of Object.values(perMarket)) totalPnl += v;
-
-  return { totalPnl, perMarket };
-}
-
-// ─── Shared data-api `/activity` fetcher ────────────────────────────
-//
-// Both `/api/history` (all-time) and `/api/cockpit` (needs per-market
-// cashflow) call the same endpoint with the same shape. Keeping the
-// pagination loop here means the two routes can never drift on row
-// parsing or the cutoff semantics.
-
-const DATA_API = "https://data-api.polymarket.com";
-const PAGE_SIZE = 100;
-/**
- * Hard ceiling on pages fetched — protects against an unbounded history.
- *
- * 1000 pages × 100 rows = 100k activity rows. Each maker rebate, reward, and
- * partial trade fill is one row, so an active LP wallet can accumulate rows
- * fast: a bot at 100 placements/day with 2 partial fills each + daily LP +
- * one rebate per fill = ~300 rows/day, hitting 100k around day 330.
- *
- * The previous 200-page (20k row) cap was hitting wallets after only ~2
- * months of activity, silently truncating older history and undercounting
- * BUYs that had been dumped — the visible symptom was a closed-bucket
- * showing as "still open" (SELL inside the window, BUY outside) and being
- * dropped from the all-time P&L. When the cap is hit we surface a
- * `truncated` flag so the UI can warn the operator.
- */
-const SAFETY_PAGES = 1000;
 
 function parseActivityRow(raw: unknown): RawActivity {
   const row = (raw ?? {}) as Record<string, unknown>;
@@ -204,10 +87,8 @@ export type FetchActivityResult = Readonly<{
   /**
    * True when the fetch hit `SAFETY_PAGES` without seeing an empty page.
    * Caller-visible signal that older rows may exist beyond what was
-   * returned — the all-time P&L computed from `rows` is then a lower
-   * bound on activity volume (and could under- or over-state realized
-   * P&L depending on whether the truncated period had net wins or
-   * losses).
+   * returned. Headline P&L is unaffected (see `fetchUserPnl`); only
+   * fill counts and rewards/rebate aggregates are lower-bound when set.
    */
   truncated: boolean;
   /** Total number of pages actually fetched (1-based count). */
@@ -287,22 +168,4 @@ export async function fetchRecentActivity(address: string): Promise<RawActivity[
   } catch {
     return [];
   }
-}
-
-/** Extract just the TRADE rows from an activity list, shaped for `computeCashflowPnl`. */
-export function tradesFromActivity(
-  items: ReadonlyArray<RawActivity>,
-): RawTradeActivity[] {
-  const trades: RawTradeActivity[] = [];
-  for (const it of items) {
-    if (it.type !== "TRADE") continue;
-    trades.push({
-      side: it.side,
-      usdcSize: it.usdcSize,
-      size: it.size,
-      asset: it.asset,
-      conditionId: it.conditionId,
-    });
-  }
-  return trades;
 }

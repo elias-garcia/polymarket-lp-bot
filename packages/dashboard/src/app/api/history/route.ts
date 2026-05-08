@@ -2,11 +2,8 @@ export const dynamic = "force-dynamic";
 
 import { NextResponse } from "next/server";
 import { getPolyCredentials } from "@/lib/env";
-import {
-  computeCashflowPnl,
-  fetchAllActivityWithMeta,
-  tradesFromActivity,
-} from "@/lib/activity-pnl";
+import { fetchAllActivityWithMeta } from "@/lib/activity-pnl";
+import { fetchUserPnl } from "@/lib/user-pnl";
 
 // ─── Types ─────────────────────────────────────────────────────────
 
@@ -22,13 +19,21 @@ export type HistoryStats = {
   rewardsUsdc: number;
   makerRebateUsdc: number;
   /**
-   * Cashflow P&L: Σ SELL.usdcSize − Σ BUY.usdcSize across ALL time.
-   * Matches the definition used by `/api/activity-stats` and the cockpit
-   * per-market cards — there is one source of truth for P&L.
+   * All-time wallet PnL from Polymarket's user-pnl endpoint
+   * (`interval=all&fidelity=1d`). Cumulative figure that includes both
+   * realised cashflow on closed positions and mark-to-market on open
+   * inventory — the same number Polymarket shows on its own dashboard.
+   *
+   * Was previously a hand-rolled `computeCashflowPnl` over data-api
+   * activity rows; that approach permanently excluded any (conditionId,
+   * asset) bucket whose BUY size didn't match SELL size within an
+   * epsilon, so structurally-unsellable dust (Khamenei 2026 Iran:
+   * residual 0.018719 tokens after the bot drained 1173 across 8 FAK
+   * fills, each pre-floored to the 0.001-tick grid) suppressed $762 of
+   * realised proceeds forever. Using upstream PnL sidesteps the
+   * "is this position closed?" question entirely.
    */
   pnlUsdc: number;
-  /** Per-market cashflow P&L keyed by conditionId — for drill-down/audit. */
-  pnlByMarket: Record<string, number>;
   /** Number of unique markets filled all-time (conditionIds with at least one BUY trade). */
   fillCount: number;
 };
@@ -39,10 +44,12 @@ export type HistoryResponse = {
   activities: RewardActivity[];
   /**
    * True when the activity pagination hit the SAFETY_PAGES cap without
-   * reaching the start of history. Means `pnlUsdc` and `fillCount` are
-   * computed over the most-recent window only — older rows exist on
-   * Polymarket but weren't fetched. UI surfaces this so the operator
-   * knows the headline figures are a lower bound.
+   * reaching the start of history. The PnL number itself is unaffected
+   * (the upstream user-pnl endpoint computes server-side over the full
+   * wallet history) — but `fillCount`, `rewardsUsdc`, `makerRebateUsdc`
+   * and the rewards/rebate listing in `activities` are all derived from
+   * the paginated activity feed and therefore lower-bound when the cap
+   * is hit. UI surfaces this so the operator knows.
    */
   truncated: boolean;
   /** Diagnostic — number of pages we walked through the activity API. */
@@ -69,7 +76,15 @@ export async function GET(): Promise<NextResponse> {
     }
 
     const address = creds.proxyAddress ?? creds.address;
-    const { rows: all, truncated, pagesFetched } = await fetchAllActivityWithMeta(address);
+    // Two parallel fetches — independent endpoints, same wallet.
+    const [activityResult, pnlResult] = await Promise.all([
+      fetchAllActivityWithMeta(address),
+      // `interval=all&fidelity=1d` — daily samples spanning the full
+      // wallet history. Last point's `p` is the all-time cumulative PnL
+      // we want for the headline tile.
+      fetchUserPnl(address, "all", "1d"),
+    ]);
+    const { rows: all, truncated, pagesFetched } = activityResult;
 
     // Reward + rebate entries (for the table)
     const activities: RewardActivity[] = [];
@@ -112,8 +127,6 @@ export async function GET(): Promise<NextResponse> {
     }
     const fillCount = filledMarkets.size;
 
-    const { totalPnl, perMarket } = computeCashflowPnl(tradesFromActivity(all));
-
     // Sort newest first
     activities.sort((a, b) => b.timestamp - a.timestamp);
 
@@ -122,8 +135,7 @@ export async function GET(): Promise<NextResponse> {
       stats: {
         rewardsUsdc,
         makerRebateUsdc,
-        pnlUsdc: totalPnl,
-        pnlByMarket: perMarket,
+        pnlUsdc: pnlResult.pnlUsdc,
         fillCount,
       },
       activities,

@@ -78,8 +78,6 @@ type MarketConfig = {
 
 type MarketState = {
   midpoint: number;
-  /** Cashflow P&L from activity feed: Σ SELL.usdcSize − Σ BUY.usdcSize. */
-  pnl: number;
   updatedAt: string;
 } | null;
 

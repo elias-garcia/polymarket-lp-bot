@@ -2,11 +2,8 @@ export const dynamic = "force-dynamic";
 
 import { NextResponse } from "next/server";
 import { getPolyCredentials } from "@/lib/env";
-import {
-  computeCashflowPnl,
-  fetchRecentActivity,
-  tradesFromActivity,
-} from "@/lib/activity-pnl";
+import { fetchRecentActivity } from "@/lib/activity-pnl";
+import { fetchUserPnl } from "@/lib/user-pnl";
 
 // ─── Types ─────────────────────────────────────────────────────────
 
@@ -15,19 +12,17 @@ export type ActivityStats = {
     /** REWARD + MAKER_REBATE usdcSize in the last 24h */
     rewardsUsdc: number;
     /**
-     * Pure cashflow P&L: sum(SELL.usdcSize) − sum(BUY.usdcSize), bucketed
-     * per (conditionId, asset) and counted ONLY for fully round-tripped
-     * positions (BUY token size ≈ SELL token size). Per-conditionId values
-     * are then summed for the response.
+     * 24-hour wallet PnL from Polymarket's user-pnl endpoint
+     * (`interval=1d&fidelity=1h`). Cumulative series; we report
+     * `last − first` (delta over the window) so a flat day reads ~$0
+     * instead of the wallet's all-time figure.
      *
-     * Open inventory is excluded entirely — partial sells never produce a
-     * misleading "phantom loss" that disappears when the rest of the
-     * position dumps. Once a token is fully sold, its full cashflow joins
-     * the headline figure.
+     * Includes mark-to-market on open positions, so partial-fill
+     * residuals (e.g. Khamenei: 0.018719 unsellable tokens) don't
+     * suppress the realised proceeds the way the old in-house
+     * cashflow ledger did.
      */
     pnlUsdc: number;
-    /** Per-market cashflow P&L for drill-down/audit. */
-    pnlByMarket: Record<string, number>;
     /** Number of unique markets filled today (conditionIds with a BUY trade since midnight). */
     fillCount: number;
   };
@@ -43,7 +38,14 @@ export async function GET(): Promise<NextResponse> {
     }
 
     const address = creds.proxyAddress ?? creds.address;
-    const items = await fetchRecentActivity(address);
+    // Two parallel fetches: data-api `/activity` for rewards + fillCount,
+    // user-pnl-api for the 24h PnL delta.
+    const [items, pnlResult] = await Promise.all([
+      fetchRecentActivity(address),
+      // 1d window, hourly fidelity → 24 cumulative points; the helper
+      // returns `last − first` so this is "today's PnL change".
+      fetchUserPnl(address, "1d", "1h"),
+    ]);
 
     let rewardsUsdc = 0;
     // Count fills as unique markets (conditionIds) that had at least one BUY
@@ -61,13 +63,10 @@ export async function GET(): Promise<NextResponse> {
     }
     const fillCount = filledMarkets.size;
 
-    const { totalPnl, perMarket } = computeCashflowPnl(tradesFromActivity(items));
-
     const body: ActivityStats = {
       h24: {
         rewardsUsdc,
-        pnlUsdc: totalPnl,
-        pnlByMarket: perMarket,
+        pnlUsdc: pnlResult.pnlUsdc,
         fillCount,
       },
     };
