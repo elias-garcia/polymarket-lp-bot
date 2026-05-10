@@ -72,6 +72,22 @@ const gammaRawSchema = z.object({
    * for the per-market CLOB fetch.
    */
   gameStartTime: z.string().nullable().optional(),
+  /**
+   * Parent-event metadata. Polymarket renders multi-market events under a
+   * SINGLE event page (e.g. "MLB: 2026 AL Central Champion"
+   * `/event/mlb-2026-al-central-champion`), and each per-market row inside
+   * carries its own `slug` (`will-detroit-tigers-win-the-2026-al-central-title`).
+   * The market's `slug` does not resolve to a working URL on the multi-market
+   * frontend route — only the parent `events[0].slug` does. We pick the first
+   * event because Polymarket's data model only ever carries one parent event
+   * per market today (the array shape is forward-compatibility surface, not a
+   * real one-to-many relationship). For binary YES/NO markets that aren't
+   * grouped under a multi-market event, `events[0].slug` typically equals the
+   * market's own `slug` so callers see no behavioural change.
+   */
+  events: z
+    .array(z.object({ slug: z.string().nullable().optional() }))
+    .optional(),
 });
 
 type GammaRaw = z.output<typeof gammaRawSchema>;
@@ -441,7 +457,20 @@ export function createHttpGammaAdapter({
               makerFeeRate: 0,
               minOrderSize: m.orderMinSize ?? 5,
               title: deriveTitle(m),
-              eventSlug: m.slug ?? "",
+              // Prefer the PARENT event's slug — that's the URL Polymarket
+              // routes /event/<slug> against. The market's own `slug` is the
+              // per-row identifier inside a multi-market event (e.g. the AL
+              // Central Champion event has one row per team) and does NOT
+              // resolve to a working frontend route. For binary YES/NO
+              // markets that aren't grouped under a multi-market event, the
+              // event slug usually equals the market slug, so the fallback
+              // matches the legacy behaviour. http-rewards.ts already reads
+              // event_slug from the rewards endpoint directly; this fix
+              // brings the Gamma path (used by orphan recovery + scanner
+              // enrichment) to parity. Reproducer: Detroit Tigers AL Central
+              // — market slug `will-detroit-tigers-win-the-2026-al-central-title`
+              // 404s, event slug `mlb-2026-al-central-champion` resolves.
+              eventSlug: m.events?.[0]?.slug ?? m.slug ?? "",
               outcomeYes: names.yes,
               outcomeNo: names.no,
             });
