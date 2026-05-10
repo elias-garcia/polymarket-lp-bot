@@ -19,6 +19,21 @@ import { desc, eq, not, gte, sql } from "drizzle-orm";
 // of the scanner's skip-quoting window.
 const DEFAULT_PRE_EVENT_FAK_BUFFER_MS = 4 * 60 * 60 * 1_000; // 4 hours — bot default.
 
+// Fallback elapsed timeout used by the unwind engine when a market has NO
+// `event_start_time` to anchor the pre-event FAK buffer to. Mirror of
+// `unwind.fallbackAbsoluteTimeoutMs` in packages/bot/src/config.ts (24h).
+//
+// NOT configurable from bot_config today — the bot pulls it straight from
+// config.ts. The cockpit countdown used to mistakenly substitute
+// `preEventFakBufferMs` (2–4h) when eventStartTime was null, producing a
+// wildly-wrong "FAK in 30m" display while the bot was actually waiting
+// the full 24h. Mirroring the bot's constant here keeps the two views
+// agreeing by construction; if the bot ever moves this knob into
+// bot_config we'll plumb the column through. Until then, a stale clone
+// is the right tradeoff — accurate display matters more than runtime
+// flexibility for an emergency knob nobody touches.
+const DEFAULT_FALLBACK_ABSOLUTE_TIMEOUT_MS = 24 * 60 * 60 * 1_000; // 24 hours — bot default.
+
 // Default dump slippage gate used when bot_config has no row — matches the
 // hardcoded fallback in packages/bot/src/domain/config.ts. Used by the cockpit
 // UI to show the Phase-2 FAK gate floor when a card is past timeout.
@@ -1452,6 +1467,9 @@ export async function GET(): Promise<Response> {
       markets: quotingMarkets,
       unwindingMarkets,
       preEventFakBufferMs,
+      // Fallback timer surfaced for the unwind-card countdown when the
+      // market has no eventStartTime — see DEFAULT_FALLBACK_ABSOLUTE_TIMEOUT_MS.
+      fallbackAbsoluteTimeoutMs: DEFAULT_FALLBACK_ABSOLUTE_TIMEOUT_MS,
       stopLossThreshold,
       totals: {
         totalPnl,

@@ -201,6 +201,17 @@ type CockpitData = {
   /** Phase-2 (force-FAK) timeout budget from bot_config, in ms. */
   preEventFakBufferMs: number;
   /**
+   * Fallback timeout used when a market has no `eventStartTime` to anchor
+   * the pre-event buffer to. The bot's unwind engine fires Phase-2 FAK at
+   * `firstFilledAt + fallbackAbsoluteTimeoutMs` in that branch (mirror of
+   * `unwind.fallbackAbsoluteTimeoutMs` from packages/bot/src/config.ts —
+   * 24h today). Surfaced separately because `preEventFakBufferMs` is
+   * typically 2–4h and using it as the null-eventStart fallback was
+   * displaying a 30-minute countdown for markets the bot wouldn't
+   * actually FAK for another 22+ hours.
+   */
+  fallbackAbsoluteTimeoutMs: number;
+  /**
    * Stop-loss threshold from bot_config (0–1). When the best bid drops below
    * avgFillPrice × (1 − threshold), the bot escalates passive → FAK. Surfaced
    * on the unwind card so operators see the trigger.
@@ -1100,10 +1111,12 @@ function ScenarioRow({
 function UnwindCard({
   row,
   preEventFakBufferMs,
+  fallbackAbsoluteTimeoutMs,
   stopLossThreshold,
 }: {
   row: UnwindRow;
   preEventFakBufferMs: number;
+  fallbackAbsoluteTimeoutMs: number;
   stopLossThreshold: number;
 }): React.JSX.Element {
   const {
@@ -1123,9 +1136,14 @@ function UnwindCard({
   // remaining immediately; a long-dated position counts down to the buffer
   // boundary rather than a stale 90-minute budget.
   //
-  // When the market has no eventStartTime we fall back to the old
-  // firstFilledAt + buffer display so the card still has a meaningful
-  // countdown (though in practice all LP markets carry event times).
+  // When the market has no eventStartTime we fall back to
+  // `firstFilledAt + fallbackAbsoluteTimeoutMs` (24h default) — the SAME
+  // cap the bot's unwind engine uses in that branch. Earlier this code
+  // re-used `preEventFakBufferMs` (2–4h) here, which under-counted the
+  // bot's actual escalation window by 20+ hours: a market filled an hour
+  // ago with no eventStart would display "FAK in 30m" while the bot was
+  // really waiting another 23h. The two values must mirror the bot, not
+  // be reused interchangeably.
   const firstFilledMs = new Date(openPosition.firstFilledAt).getTime();
   const elapsedMs = now - firstFilledMs;
   const eventStartIso = config.eventStartTime;
@@ -1136,7 +1154,7 @@ function UnwindCard({
   const preEventTriggerMs =
     eventStartMs !== null && Number.isFinite(eventStartMs)
       ? eventStartMs - preEventFakBufferMs
-      : firstFilledMs + preEventFakBufferMs;
+      : firstFilledMs + fallbackAbsoluteTimeoutMs;
   const rawRemainingMs = preEventTriggerMs - now;
   // Clamp negative values to 0 for display — the bot fires on the next tick
   // regardless, so showing "−3m 14s" just confuses operators. The `tone`
@@ -1786,6 +1804,11 @@ export function CockpitView(): React.JSX.Element {
   const markets = data?.markets ?? [];
   const unwindingMarkets = data?.unwindingMarkets ?? [];
   const preEventFakBufferMs = data?.preEventFakBufferMs ?? 8 * 60 * 60 * 1_000;
+  // Server is the source of truth here — these mirror packages/bot/src/config.ts
+  // and the route hardcodes them. Local fallback only matters during the very
+  // first SWR hydration tick (`data` undefined) and uses the same 24h figure
+  // as the bot so the countdown is correct from the first render.
+  const fallbackAbsoluteTimeoutMs = data?.fallbackAbsoluteTimeoutMs ?? 24 * 60 * 60 * 1_000;
   const stopLossThreshold = data?.stopLossThreshold ?? 0.03;
 
   // Unwinding section can be collapsed — cards are dense and operators often
@@ -1922,6 +1945,7 @@ export function CockpitView(): React.JSX.Element {
                   key={row.config.marketId}
                   row={row}
                   preEventFakBufferMs={preEventFakBufferMs}
+                  fallbackAbsoluteTimeoutMs={fallbackAbsoluteTimeoutMs}
                   stopLossThreshold={stopLossThreshold}
                 />
               ))}
