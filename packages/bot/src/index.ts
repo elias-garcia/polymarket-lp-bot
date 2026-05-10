@@ -16,6 +16,7 @@ import { createEventNotifier } from "./core/event-notifier";
 import { createNotifierFromEnv } from "./adapters/notifier";
 import { createHttpRewardsAdapter } from "./adapters/http-rewards";
 import { createHttpGammaAdapter } from "./adapters/http-gamma";
+import { resolveMarketDeadline } from "./pure/market-filter";
 import {
   createTickEngine,
   createDataFeedEngine,
@@ -558,7 +559,19 @@ async function main(): Promise<void> {
             competitiveness: 1,
             rewardScore: 0,
             maxPosition: 100_000, // permissive; the position is already filled
-            eventStartTime: g.gameStartTime,
+            // Mirror the scanner's deadline resolution: prefer gameStartTime
+            // (sports kickoff), fall back to endDateIso (political markets,
+            // season-winner markets that resolve at a fixed date but don't
+            // have a kickoff). Earlier this used `g.gameStartTime` directly
+            // — fine for sports but produced `null` for non-sports markets
+            // (e.g. California "Billionaire one-time wealth tax", endDate
+            // Nov 3 2026, gameStartTime null). The unwind engine then fell
+            // through to the 24h fallback timer instead of force-FAKing 4h
+            // before the actual event, and the cockpit countdown surfaced
+            // the wrong escalation moment. Calling `resolveMarketDeadline`
+            // here keeps the orphan-recovery path consistent with the
+            // primary scanner write path in http-rewards.ts.
+            eventStartTime: resolveMarketDeadline(g.gameStartTime, g.endDateIso),
             eventSlug: g.eventSlug || null,
             outcomeYes: g.outcomeYes || null,
             outcomeNo: g.outcomeNo || null,
