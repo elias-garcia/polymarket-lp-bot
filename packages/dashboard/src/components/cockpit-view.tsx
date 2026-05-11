@@ -17,6 +17,7 @@ import {
   WifiOff,
   ExternalLink,
   Timer,
+  PauseCircle,
 } from "lucide-react";
 import { cn, fmtUsdc, fmtPct, fmtCents, fmtRelTime, fmtCountdown, fmtTokenSize } from "@/lib/utils";
 
@@ -217,6 +218,14 @@ type CockpitData = {
    * on the unwind card so operators see the trigger.
    */
   stopLossThreshold: number;
+  /**
+   * Top-level operating mode. "unwind_only" means the bot is intentionally
+   * not quoting — the cockpit renders an info banner above the sections so
+   * an empty Quoting list reads as "by design" instead of "something is
+   * wrong". Always populated; legacy bot_config rows collapse to "normal"
+   * on the API side.
+   */
+  operatingMode: "normal" | "unwind_only";
   totals: Totals;
 };
 
@@ -1855,6 +1864,20 @@ export function CockpitView(): React.JSX.Element {
         </div>
       </div>
 
+      {/* ── Unwind-only mode notice ──────────────────────────
+          Rendered when bot_config.operating_mode = "unwind_only" so an
+          empty Quoting section reads as "by design" instead of
+          "something is broken". The bot intentionally skips the reward
+          scanner / LP-spread / order-manager engines in this mode —
+          existing positions still drain through the unwind engine. */}
+      {data?.operatingMode === "unwind_only" && (
+        <div className="flex items-start gap-2 rounded-md bg-blue-50 dark:bg-blue-950/30 px-3 py-2 text-sm text-blue-700 dark:text-blue-400">
+          <PauseCircle className="h-4 w-4 mt-0.5 shrink-0" />
+          <span>
+            <strong>Unwind-only mode</strong> — quoting is off. Existing positions are still draining via the unwind engine. Switch to <strong>Normal</strong> in Settings → Operating mode to resume quoting.
+          </span>
+        </div>
+      )}
       {/* ── Live data notice ───────────────────────────────── */}
       {!hasLiveData && !isLoading && markets.length > 0 && (
         <div className="flex items-center gap-2 rounded-md bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-sm text-amber-700 dark:text-amber-400">

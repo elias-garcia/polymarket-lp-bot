@@ -660,6 +660,27 @@ export const botConfig = pgTable("bot_config", {
   tickIntervalMs: integer("tick_interval_ms").notNull(),
   unwindIntervalMs: integer("unwind_interval_ms").notNull(),
 
+  // ── Operating mode ───────────────────────────────────────────────
+  /**
+   * Top-level operating mode for the bot.
+   *
+   *   • "normal"      — full LP behaviour: scanner discovers markets, order
+   *                     manager places + maintains quotes, unwind engine
+   *                     drains any acquired positions.
+   *   • "unwind_only" — quoting is OFF. The reward scanner, LP spread, and
+   *                     order manager engines are NOT started, so no new
+   *                     quotes are ever placed. The unwind engine and the
+   *                     orphan reconciler still run, so any open position
+   *                     drains to exit and any LP orders left on CLOB get
+   *                     cancelled as orphans. Use this to "wind down" the
+   *                     bot without stopping it.
+   *
+   * Stored as text (no enum) so adding a future mode doesn't require a
+   * migration. Runtime validation in config-loader rejects unknown values
+   * at boot. Null → fall back to the hardcoded default ("normal").
+   */
+  operatingMode: text("operating_mode"),
+
   // ── Unwind engine ────────────────────────────────────────────────
   /**
    * DEPRECATED — column retained to avoid a migration, but no longer read

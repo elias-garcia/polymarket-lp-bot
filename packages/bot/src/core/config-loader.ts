@@ -67,6 +67,19 @@ function validateConfig(config: Config): void {
       `filter to the rewards API. Update the bot_config row or src/config.ts.`,
     );
   }
+  // Operating mode is the top-level "normal" vs "unwind_only" toggle. Same
+  // rationale as scannerMode: plain text column, no DB CHECK, so an unknown
+  // value could slip through a manual SQL edit. Fail at boot rather than
+  // silently fall back, because the gating in index.ts depends on the union.
+  const om = config.operatingMode;
+  if (om !== "normal" && om !== "unwind_only") {
+    throw new Error(
+      `Invalid operatingMode: ${String(om)} (must be "normal" or "unwind_only"). ` +
+      `"normal" runs the full LP loop; "unwind_only" disables quoting (reward ` +
+      `scanner, LP spread, and order manager engines are not started) while ` +
+      `the unwind engine and orphan reconciler still drain existing positions.`,
+    );
+  }
   // Phase-2 FAK safety floor = `fillPrice × (1 − stopLossThreshold − maxDumpSlippage)`.
   // The sum of the two knobs must stay strictly below 1 — at sum = 1 the floor is
   // exactly 0; above 1 the floor is negative; either makes ceilToTick produce a
@@ -126,6 +139,11 @@ export function mergeDbConfig(defaults: Config, row: BotConfigRow | null): Confi
 
   const merged: Config = {
     tickIntervalMs: row.tickIntervalMs,
+
+    // Operating mode: null in DB → fall back to hardcoded default ("normal").
+    // Cast at the boundary; validateConfig below rejects any non-{normal,unwind_only}
+    // value before it propagates to the engines-array gating in index.ts.
+    operatingMode: (row.operatingMode ?? defaults.operatingMode) as Config["operatingMode"],
 
     lp: {
       depthShieldMultiplier: n(row.depthShieldMultiplier),
@@ -245,5 +263,6 @@ export function configToDbInsert(config: Config): BotConfigInsert {
     periodicRepostIntervalMs:   config.lp.periodicRepost.intervalMs,
     preEventFakThresholdHours:  s(config.unwind.preEventFakThresholdHours),
     maxDumpSlippage:            s(config.unwind.maxDumpSlippage),
+    operatingMode:              config.operatingMode,
   };
 }

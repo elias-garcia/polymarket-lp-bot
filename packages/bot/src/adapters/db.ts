@@ -166,6 +166,15 @@ export type BotConfigRow = {
    * strictly below 0.5 — boot fails fast on a misconfigured pair.
    */
   maxDumpSlippage: string | null;
+  /**
+   * Top-level operating mode: "normal" | "unwind_only".
+   * Null → fall back to the hardcoded default ("normal"). Validated at boot
+   * by config-loader (rejects unknown strings). In "unwind_only" the reward
+   * scanner, LP spread, and order manager engines are not started, so no
+   * new quotes are placed; the unwind engine and orphan reconciler still
+   * run, so existing positions drain and leftover LP orders get cancelled.
+   */
+  operatingMode: string | null;
 };
 
 /** Values required to insert a new bot-config row. */
@@ -904,6 +913,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
         periodicRepostIntervalMs: r.periodicRepostIntervalMs ?? null,
         preEventFakThresholdHours: r.preEventFakThresholdHours ?? null,
         maxDumpSlippage: r.maxDumpSlippage ?? null,
+        operatingMode: r.operatingMode ?? null,
       };
     },
 
@@ -933,6 +943,7 @@ export function createDbAdapter(databaseUrl: string): DbAdapter {
           periodicRepostIntervalMs: cfg.periodicRepostIntervalMs ?? null,
           preEventFakThresholdHours: cfg.preEventFakThresholdHours ?? null,
           maxDumpSlippage: cfg.maxDumpSlippage ?? null,
+          operatingMode: cfg.operatingMode ?? null,
         })
         .returning({ id: schema.botConfig.id });
       return rows[0]!.id;

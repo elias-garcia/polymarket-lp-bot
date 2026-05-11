@@ -581,8 +581,34 @@ export type UnwindConfig = {
   fallbackAbsoluteTimeoutMs: number;
 };
 
+/**
+ * Top-level operating mode.
+ *
+ *   • "normal"      — full LP behaviour. The reward scanner discovers
+ *                     markets, the LP spread + order manager engines
+ *                     quote them, and the unwind engine drains any
+ *                     fills.
+ *   • "unwind_only" — quoting is OFF. The reward scanner, LP spread, and
+ *                     order manager engines are not started, so no new
+ *                     orders are ever placed. The unwind engine still
+ *                     runs (so existing positions drain to exit), and
+ *                     the periodic orphan reconciler still runs (so
+ *                     LP orders that were live at the time of the mode
+ *                     flip get cancelled within a minute as orphans).
+ *
+ * Operators flip this from the dashboard to wind the bot down without
+ * stopping the process — useful for end-of-week shutdowns, planned
+ * maintenance windows, or "let me empty out before pausing".
+ */
+export type OperatingMode = "normal" | "unwind_only";
+
 export type Config = {
   tickIntervalMs: number;
+  /**
+   * Operating mode — see `OperatingMode` for semantics. Dashboard-editable
+   * via a radio button in Settings.
+   */
+  operatingMode: OperatingMode;
   lp: LpConfig;
   unwind: UnwindConfig;
   orderSizing: OrderSizingConfig;

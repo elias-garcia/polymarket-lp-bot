@@ -811,6 +811,62 @@ async function main(): Promise<void> {
     fallbackAbsoluteTimeoutMs: config.unwind.fallbackAbsoluteTimeoutMs,
   });
 
+  // Quoting engines are the three responsible for "go quote a market":
+  //   • reward-scanner discovers candidate markets
+  //   • lp-spread emits target bid/ask prices
+  //   • order-manager places + maintains the actual quotes
+  //
+  // In `operatingMode: "unwind_only"` they are NOT started. Anything else
+  // (data feed, fill handler, unwind engine, snapshot, event schedule,
+  // tick, periodic orphan reconciler) still runs — so existing positions
+  // continue to drain via the unwind engine and any LP orders left on
+  // CLOB at the moment of the flip get nuked by the boot reconciler
+  // (which cancels every CLOB-open order unconditionally) and any that
+  // re-appear later are caught by the periodic orphan sweep. The unwind
+  // engine reads its books via HTTP `getOrderbook`, independent of the
+  // user-WS subscription set, so unwind FAKs work on every position
+  // regardless of the WS scope at boot.
+  //
+  // Each quoting engine is constructed (or set to null) here and
+  // dropped from the engines array by the trailing `.filter`. Naming
+  // them explicitly — rather than splicing two slices of a sub-array
+  // into the engines list — keeps the engine ordering obvious and makes
+  // future re-orderings (or additions of a 4th quoting engine) safe.
+  const isUnwindOnly = config.operatingMode === "unwind_only";
+  log.info(
+    { operatingMode: config.operatingMode, quotingEnabled: !isUnwindOnly },
+    "Operating mode resolved",
+  );
+
+  const rewardScannerEngine: Engine | null = isUnwindOnly ? null : createRewardScannerEngine({
+    bus,
+    store,
+    config,
+    rewardsAdapter,
+    wsAdapter: userWs,
+    db,
+    log: log.child("reward-scanner"),
+    getBook: (marketId) => dataFeedEngine.getBook(marketId),
+  });
+  const lpSpreadEngine: Engine | null = isUnwindOnly ? null : createLpSpreadEngine({
+    bus,
+    store,
+    getBook: (marketId) => dataFeedEngine.getBook(marketId),
+    log: log.child("lp-spread"),
+  });
+  const orderManagerEngine: Engine | null = isUnwindOnly ? null : createOrderManagerEngine({
+    bus,
+    store,
+    config,
+    clobAdapter,
+    chainAdapter,
+    getBook: (marketId) => dataFeedEngine.getBook(marketId),
+    log: log.child("order-manager"),
+  });
+
+  // event-schedule is kept on in unwind-only mode because the unwind
+  // engine consults schedule data for the pre-event FAK gate; ditto
+  // snapshot (keeps the dashboard live) and tick (heartbeats).
   const engines: ReadonlyArray<Engine> = [
     dataFeedEngine,
     createFillHandlerEngine({
@@ -829,36 +885,14 @@ async function main(): Promise<void> {
       db,
       log: log.child("snapshot"),
     }),
-    createRewardScannerEngine({
-      bus,
-      store,
-      config,
-      rewardsAdapter,
-      wsAdapter: userWs,
-      db,
-      log: log.child("reward-scanner"),
-      getBook: (marketId) => dataFeedEngine.getBook(marketId),
-    }),
+    rewardScannerEngine,
     createEventScheduleEngine({
       bus,
       store,
       log: log.child("event-schedule"),
     }),
-    createLpSpreadEngine({
-      bus,
-      store,
-      getBook: (marketId) => dataFeedEngine.getBook(marketId),
-      log: log.child("lp-spread"),
-    }),
-    createOrderManagerEngine({
-      bus,
-      store,
-      config,
-      clobAdapter,
-      chainAdapter,
-      getBook: (marketId) => dataFeedEngine.getBook(marketId),
-      log: log.child("order-manager"),
-    }),
+    lpSpreadEngine,
+    orderManagerEngine,
     createTickEngine({
       bus,
       store,
@@ -866,7 +900,7 @@ async function main(): Promise<void> {
       db,
       log: log.child("tick"),
     }),
-  ];
+  ].filter((e): e is Engine => e !== null);
   enginesRef = engines;
 
   for (const engine of engines) {

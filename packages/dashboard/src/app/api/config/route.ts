@@ -150,6 +150,16 @@ export async function POST(request: Request): Promise<Response> {
         maxDumpSlippage:
           body.maxDumpSlippage != null && body.maxDumpSlippage !== ""
             ? String(body.maxDumpSlippage) : null,
+        // Operating mode — null falls back to the bot's hardcoded default
+        // ("normal") in the loader. Defensive normalisation rejects bad
+        // strings here as well as in the bot's validateConfig (which is
+        // the authoritative gate). In "unwind_only" the bot skips the
+        // reward-scanner / LP-spread / order-manager engines so no new
+        // quotes are placed; existing positions still drain.
+        operatingMode:
+          body.operatingMode === "normal" || body.operatingMode === "unwind_only"
+            ? body.operatingMode
+            : null,
       })
       .returning({ id: schema.botConfig.id });
 

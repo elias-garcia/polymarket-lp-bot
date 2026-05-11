@@ -912,6 +912,10 @@ export async function GET(): Promise<Response> {
            */
           depthShieldMultiplier: botConfig.depthShieldMultiplier,
           depthShieldMinUsdc: botConfig.depthShieldMinUsdc,
+          // Top-level operating mode. Null on legacy rows that pre-date
+          // the column — the bot's loader falls back to "normal" and so
+          // does the cockpit (banner only renders for the unwind branch).
+          operatingMode: botConfig.operatingMode,
         })
         .from(botConfig)
         .orderBy(desc(botConfig.createdAt))
@@ -1294,6 +1298,14 @@ export async function GET(): Promise<Response> {
       botCfgRows[0].stopLossThreshold !== null
         ? Number(botCfgRows[0].stopLossThreshold)
         : DEFAULT_STOP_LOSS_THRESHOLD;
+    // Top-level operating mode. Null on legacy rows → fall back to "normal"
+    // (matches the bot's config-loader). Defensive enum narrowing so any
+    // garbage value that landed via direct SQL surfaces as "normal" (bot's
+    // validateConfig would have failed at boot, so a cockpit fetch is the
+    // wrong place to surface that as an error).
+    const operatingModeRaw = botCfgRows[0]?.operatingMode ?? "normal";
+    const operatingMode: "normal" | "unwind_only" =
+      operatingModeRaw === "unwind_only" ? "unwind_only" : "normal";
 
     // Partition: unwinding (FILL_TRIPPED + open position) vs. quoting (the rest).
     // Flat-position FILL_TRIPPED markets are dropped from both lists.
@@ -1471,6 +1483,10 @@ export async function GET(): Promise<Response> {
       // market has no eventStartTime — see DEFAULT_FALLBACK_ABSOLUTE_TIMEOUT_MS.
       fallbackAbsoluteTimeoutMs: DEFAULT_FALLBACK_ABSOLUTE_TIMEOUT_MS,
       stopLossThreshold,
+      // Drives the unwind-only banner at the top of the cockpit — in
+      // unwind-only mode the quoting engines aren't started so the
+      // Quoting section is intentionally empty.
+      operatingMode,
       totals: {
         totalPnl,
         // Daily P&L uses the same cashflow basis as totalPnl.

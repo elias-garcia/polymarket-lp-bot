@@ -47,6 +47,7 @@ function validRow(overrides: Partial<BotConfigRow> = {}): BotConfigRow {
     periodicRepostIntervalMs: 30_000,
     preEventFakThresholdHours: "2",
     maxDumpSlippage: "0.05",
+    operatingMode: "normal",
     ...overrides,
   };
 }
@@ -184,6 +185,64 @@ describe("mergeDbConfig validation: scannerMode", () => {
     // path runs validateConfig on defaults and would catch it.
     const cfg = mergeDbConfig(defaults, null);
     expect(["sports", "all"]).toContain(cfg.rewardScanner.scannerMode);
+  });
+});
+
+describe("mergeDbConfig validation: operatingMode", () => {
+  // Top-level mode flag that gates the reward-scanner / lp-spread / order-
+  // manager engines in src/index.ts. Same protection rationale as
+  // scannerMode: plain text column with no DB CHECK, so an unknown value
+  // could land via direct SQL and silently put the bot in a state that
+  // doesn't match any of the union members. The engine-array gating in
+  // index.ts depends on this being one of the two allowed values.
+
+  it('accepts "normal" and resolves Config.operatingMode to it', () => {
+    const cfg = mergeDbConfig(defaults, validRow({ operatingMode: "normal" }));
+    expect(cfg.operatingMode).toBe("normal");
+  });
+
+  it('accepts "unwind_only" and resolves Config.operatingMode to it', () => {
+    const cfg = mergeDbConfig(defaults, validRow({ operatingMode: "unwind_only" }));
+    expect(cfg.operatingMode).toBe("unwind_only");
+  });
+
+  it("falls back to the hardcoded default when null", () => {
+    // Legacy rows from before the column existed (operating_mode added 2026-05)
+    // read as null. The loader must pick up defaults.operatingMode ("normal")
+    // rather than throwing or silently selecting the unwind branch.
+    const cfg = mergeDbConfig(defaults, validRow({ operatingMode: null }));
+    expect(cfg.operatingMode).toBe(defaults.operatingMode);
+  });
+
+  it("rejects unknown mode strings", () => {
+    expect(() => mergeDbConfig(defaults, validRow({ operatingMode: "paused" })))
+      .toThrow(/operatingMode/);
+    expect(() => mergeDbConfig(defaults, validRow({ operatingMode: "" })))
+      .toThrow(/operatingMode/);
+    // Case-sensitive — "Normal" is not the same as "normal" (would catch
+    // a copy-paste mistake from a different convention).
+    expect(() => mergeDbConfig(defaults, validRow({ operatingMode: "Normal" })))
+      .toThrow(/operatingMode/);
+    expect(() => mergeDbConfig(defaults, validRow({ operatingMode: "unwind-only" }))) // hyphen, not underscore
+      .toThrow(/operatingMode/);
+  });
+
+  it("error message mentions both the offending value and the allowed set", () => {
+    let captured: Error | undefined;
+    try {
+      mergeDbConfig(defaults, validRow({ operatingMode: "shutdown" }));
+    } catch (err) {
+      captured = err as Error;
+    }
+    expect(captured).toBeDefined();
+    expect(captured!.message).toContain("shutdown");
+    expect(captured!.message).toContain("normal");
+    expect(captured!.message).toContain("unwind_only");
+  });
+
+  it("hardcoded default is a valid mode (defends against bad commits)", () => {
+    const cfg = mergeDbConfig(defaults, null);
+    expect(["normal", "unwind_only"]).toContain(cfg.operatingMode);
   });
 });
 

@@ -11,11 +11,36 @@ import { NextResponse } from "next/server";
  * Shows all markets considered in the most recent scan, ranked by
  * rewardScore, with outcome badges indicating what happened to each.
  *
- * Returns { scannedAt: null, candidates: [] } when the table doesn't
- * exist yet (migration pending) or when no scan has run yet.
+ * Also surfaces `operatingMode` from `bot_config` so the markets page
+ * can render a banner when the bot is in `unwind_only` mode (where it
+ * intentionally stops running the scanner — without the banner, an empty
+ * table after a mode flip looks like a scanner failure).
+ *
+ * Returns { scannedAt: null, candidates: [], operatingMode: "normal" }
+ * when the table doesn't exist yet (migration pending) or when no scan
+ * has run yet.
  */
 export async function GET(): Promise<Response> {
   const db = getDb();
+
+  // Operating-mode lookup is fail-soft: if the column / table is missing
+  // we default to "normal" so the markets page renders without the banner
+  // rather than 500-ing. Same fallback semantics as the bot's loader for
+  // null DB values.
+  async function loadOperatingMode(): Promise<"normal" | "unwind_only"> {
+    try {
+      const cfgRows = await db.execute<{ operating_mode: string | null }>(sql`
+        SELECT operating_mode
+        FROM bot_config
+        ORDER BY created_at DESC
+        LIMIT 1
+      `);
+      const raw = cfgRows[0]?.operating_mode ?? "normal";
+      return raw === "unwind_only" ? "unwind_only" : "normal";
+    } catch {
+      return "normal";
+    }
+  }
 
   try {
     // Single query: grab the latest scanned_at, then return all rows for that batch.
@@ -102,8 +127,12 @@ export async function GET(): Promise<Response> {
       ORDER BY sc.rank ASC
     `);
 
+    // operatingMode is fetched in parallel with the candidate list — one
+    // extra round-trip but the table is tiny (latest of ~10 rows).
+    const operatingMode = await loadOperatingMode();
+
     if (rows.length === 0) {
-      return NextResponse.json({ scannedAt: null, candidates: [] });
+      return NextResponse.json({ scannedAt: null, candidates: [], operatingMode });
     }
 
     const scannedAt = rows[0]!.scanned_at;
@@ -154,12 +183,12 @@ export async function GET(): Promise<Response> {
       dumpBookFailedSide: toFailedSide(r.dump_book_failed_side),
     }));
 
-    return NextResponse.json({ scannedAt, candidates });
+    return NextResponse.json({ scannedAt, candidates, operatingMode });
   } catch (err: unknown) {
     // Table doesn't exist yet (migration pending) or other DB error —
     // return empty state so the dashboard shows the "waiting for first scan" placeholder.
     const message = err instanceof Error ? err.message : String(err);
     console.error("[/api/markets] Error:", message);
-    return NextResponse.json({ scannedAt: null, candidates: [] });
+    return NextResponse.json({ scannedAt: null, candidates: [], operatingMode: "normal" });
   }
 }

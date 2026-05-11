@@ -45,6 +45,12 @@ type ConfigRow = {
   periodicRepostIntervalMs: number | null;
   preEventFakThresholdHours: string | null;
   maxDumpSlippage: string | null;
+  // Top-level operating mode. "normal" runs the full LP loop; "unwind_only"
+  // disables the reward-scanner / lp-spread / order-manager engines so the
+  // bot stops quoting and only drains existing positions via the unwind
+  // engine. Null = legacy row (column added 2026-05) → falls back to
+  // "normal" in the bot's config-loader.
+  operatingMode: "normal" | "unwind_only" | null;
 };
 
 type ControlRow = {
@@ -83,6 +89,7 @@ const EMPTY: ConfigRow = {
   periodicRepostIntervalMs: null,
   preEventFakThresholdHours: null,
   maxDumpSlippage: null,
+  operatingMode: null,
 };
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -314,6 +321,12 @@ export function SettingsView(): React.JSX.Element {
     if (form.scannerMode !== null && form.scannerMode !== "sports" && form.scannerMode !== "all") {
       errs["scannerMode"] = "Scanner mode must be 'sports' or 'all'";
     }
+    // operatingMode is a radio group with two valid values; null falls back
+    // to the bot's hardcoded default in the loader. Catch out-of-band values
+    // before they reach the API route.
+    if (form.operatingMode !== null && form.operatingMode !== "normal" && form.operatingMode !== "unwind_only") {
+      errs["operatingMode"] = "Operating mode must be 'normal' or 'unwind_only'";
+    }
     gte("skipMarketsStartingWithinHours", form.skipMarketsStartingWithinHours, 0, "Skip markets starting within");
     gte("absentScanTolerance",         form.absentScanTolerance, 1,      "Absent scan tolerance");
     range("hysteresisMarginPct",       form.hysteresisMarginPct, 0, 100, "Hysteresis margin");
@@ -497,6 +510,55 @@ export function SettingsView(): React.JSX.Element {
 
       {/* ── Config form ────────────────────────────────────────────── */}
       <form onSubmit={(e) => void handleSave(e)} className={cn("space-y-6", hasDbConfig === false && "pointer-events-none opacity-40")}>
+
+        {/* Operating mode — radio group, gates the quoting engines */}
+        <Section title="Operating mode">
+          <Field
+            label="Mode"
+            hint={
+              "Normal — full LP behaviour: the reward scanner discovers markets, the LP-spread and order-manager engines place + maintain quotes, and the unwind engine drains any fills. " +
+              "Unwind only — quoting is OFF. The reward-scanner / LP-spread / order-manager engines are not started, so no new quotes are placed. The unwind engine still drains existing positions to exit, and the periodic orphan reconciler cancels any LP orders that were live at the moment of the flip (typically within ~60s of save+restart). Use this to wind the bot down without stopping the process."
+            }
+            error={errors["operatingMode"]}
+          >
+            <div className="flex flex-col gap-2">
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="radio"
+                  name="operatingMode"
+                  value="normal"
+                  className="mt-0.5 h-4 w-4 accent-primary"
+                  checked={(form.operatingMode ?? "normal") === "normal"}
+                  onChange={() => {
+                    setForm({ ...form, operatingMode: "normal" });
+                    clearError("operatingMode");
+                  }}
+                />
+                <span className="text-sm text-foreground leading-tight">
+                  <span className="font-medium">Normal</span>
+                  <span className="block text-xs text-muted-foreground">Quote markets + unwind fills.</span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2 cursor-pointer">
+                <input
+                  type="radio"
+                  name="operatingMode"
+                  value="unwind_only"
+                  className="mt-0.5 h-4 w-4 accent-primary"
+                  checked={form.operatingMode === "unwind_only"}
+                  onChange={() => {
+                    setForm({ ...form, operatingMode: "unwind_only" });
+                    clearError("operatingMode");
+                  }}
+                />
+                <span className="text-sm text-foreground leading-tight">
+                  <span className="font-medium">Unwind only</span>
+                  <span className="block text-xs text-muted-foreground">Stop quoting. Drain existing positions only.</span>
+                </span>
+              </label>
+            </div>
+          </Field>
+        </Section>
 
         {/* LP Strategy */}
         <Section title="LP Strategy">

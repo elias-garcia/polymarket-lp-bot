@@ -3,6 +3,16 @@ import type { Config } from "./domain/config";
 export const config: Config = {
   tickIntervalMs: 1_000,
 
+  // ─── Operating mode ──────────────────────────────────────────────
+  // "normal" runs the full LP loop (scan → quote → unwind on fills).
+  // "unwind_only" disables quoting entirely: the reward scanner, LP
+  // spread, and order manager engines are not started. The unwind
+  // engine + orphan reconciler still run, so existing positions drain
+  // and leftover LP orders are cancelled by the periodic orphan sweep.
+  // Operators flip this from the dashboard's "Operating mode" radio
+  // group to wind the bot down without stopping the process.
+  operatingMode: "normal",
+
   // ─── LP Strategy ─────────────────────────────────────────────────
   lp: {
     // Depth shield scales with bid-consuming 24h notional: bidVol24h × multiplier.

@@ -7,7 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { DetailTooltip } from "@/components/detail-tooltip";
 import { cn, fmtRelTime, fmtCountdown } from "@/lib/utils";
-import { ScanSearch, RefreshCw, ChevronUp, ChevronDown, ChevronsUpDown } from "lucide-react";
+import { ScanSearch, RefreshCw, ChevronUp, ChevronDown, ChevronsUpDown, PauseCircle } from "lucide-react";
 
 // ─── Types ────────────────────────────────────────────────────────
 
@@ -53,6 +53,14 @@ type Candidate = {
 type ScanData = {
   scannedAt: string | null;
   candidates: Candidate[];
+  /**
+   * Top-level operating mode. "unwind_only" tells the markets page to
+   * render an info banner above the table — the scanner isn't running
+   * by design, so an empty candidate list should read as expected
+   * rather than as a failure. Defaults to "normal" on legacy rows /
+   * DB errors (matches the API's fail-soft fallback).
+   */
+  operatingMode?: "normal" | "unwind_only";
 };
 
 // ─── Outcome Styling ──────────────────────────────────────────────
@@ -264,6 +272,18 @@ export function MarketsView() {
   }
 
   if (data.scannedAt === null || data.candidates.length === 0) {
+    // In unwind-only mode the scanner is intentionally not running, so
+    // the "waiting for first scan" copy is wrong. Surface the actual
+    // reason and a pointer to the switch.
+    if (data.operatingMode === "unwind_only") {
+      return (
+        <div className="flex flex-col items-center justify-center py-20 gap-3 text-muted-foreground">
+          <PauseCircle className="h-8 w-8 opacity-40" />
+          <p className="text-base">Scanner is paused — bot is in unwind-only mode.</p>
+          <p className="text-sm">Switch to <strong>Normal</strong> in Settings → Operating mode to resume scanning.</p>
+        </div>
+      );
+    }
     return (
       <div className="flex flex-col items-center justify-center py-20 gap-3 text-muted-foreground">
         <ScanSearch className="h-8 w-8 opacity-40" />
@@ -290,6 +310,17 @@ export function MarketsView() {
           <p className="text-base text-muted-foreground">Reward scanner candidates</p>
         </div>
       </div>
+
+      {/* Unwind-only mode banner — surfaces above the (now stale) candidate
+          list so operators don't mistake old scan rows for fresh ones. */}
+      {data.operatingMode === "unwind_only" && (
+        <div className="flex items-start gap-2 rounded-md bg-blue-50 dark:bg-blue-950/30 px-3 py-2 text-sm text-blue-700 dark:text-blue-400">
+          <PauseCircle className="h-4 w-4 mt-0.5 shrink-0" />
+          <span>
+            <strong>Unwind-only mode</strong> — scanner is paused. The candidates below are from the last scan before the mode flip and aren't being refreshed. Switch to <strong>Normal</strong> in Settings → Operating mode to resume scanning.
+          </span>
+        </div>
+      )}
 
       {/* Scan info bar */}
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
