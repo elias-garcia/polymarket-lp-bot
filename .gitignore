@@ -6,3 +6,5 @@ node_modules
 dist
 packages/bot/logs.ndjson
 packages/bot/db-export.json
+.env*.local
+*.log

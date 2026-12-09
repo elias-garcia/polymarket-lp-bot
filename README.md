@@ -8,13 +8,13 @@
 
 A liquidity-rewards bot for [Polymarket](https://polymarket.com). It quotes both sides of the markets that pay the most in [liquidity rewards](https://docs.polymarket.com/developers/rewards/overview), earns those rewards for keeping orders inside the reward band, and exits any position it gets filled into before it turns into a directional bet. It comes with a dashboard to watch it and steer it.
 
-It's a TypeScript monorepo with three packages: the bot, a Next.js dashboard and the shared Postgres schema. I built it between April and May 2026.
+It's a TypeScript monorepo with three packages: the bot, a Next.js dashboard and the shared Postgres schema, built between April and May 2026.
 
 ## How it works
 
 1. **Pick markets.** The reward scanner reads every market with rewards, filters out the ones that start too soon, have a thin book or too little volume to exit, and keeps the top N by expected reward per dollar.
 2. **Quote.** For each market the bot posts post-only BUY orders on YES and on NO at the best bid. Post-only means it is always the maker and never crosses the spread. A depth shield keeps enough USDC queued ahead of its orders so it isn't the first in line when the price moves. Orders are cancelled and reposted every 30 seconds, at an offset per market, to stay near the front of the queue.
-3. **Unwind fills.** If an order gets filled, the market is tripped and stops quoting. The unwind engine first tries to sell passively one tick above the best bid, then falls back to a fill-and-kill sell when a stop-loss triggers, the event is about to start, or the market leaves its safe price range.
+3. **Unwind fills.** If an order gets filled, the market is tripped and stops quoting. The unwind engine first tries to sell passively, with a post-only order one tick inside the best ask, then falls back to a fill-and-kill sell when a stop-loss triggers, the event is about to start, or the market leaves its safe price range.
 4. **Report.** Every event goes to Postgres, Telegram gets the fills and exits, and the dashboard shows it all live.
 
 <picture>
@@ -33,7 +33,7 @@ Paper mode runs the whole loop on live Polymarket data with simulated fills and 
 
 ## Architecture
 
-- **Engines and an event bus.** The bot is a set of small engines (tick, data feed, reward scanner, spread, order manager, fill handler, unwind, snapshot) that talk only through a typed event bus. Emitting the wrong payload is a compile error.
+- **Engines and an event bus.** The bot is a set of small engines (tick, data feed, reward scanner, event schedule, spread, order manager, fill handler, unwind, snapshot) that talk only through a typed event bus. Emitting the wrong payload is a compile error.
 - **One reducer for state.** All market, order and position state goes through a single pure reducer, so every transition can be tested without a network.
 - **Pure functions for the maths.** Spread, depth shield, queue position, fill attribution, dump sizing and reward estimates live in `src/pure/` with no I/O.
 - **Adapters at the edges.** CLOB REST and WebSocket, Gamma, rewards, chain, Postgres and Telegram are adapters, and paper mode swaps the trading ones for simulated versions.
@@ -59,6 +59,8 @@ The screenshots show the dashboard with demo data seeded on top of a real scan: 
 - PostgreSQL
 - A Polygon wallet with USDC for live trading. Paper mode works with any private key.
 
+Live mode places real orders with real money. Start in paper mode.
+
 ## Getting started
 
 ```sh
@@ -69,7 +71,7 @@ cp packages/bot/.env.example packages/bot/.env   # TRADING_MODE=paper to start
 npm start -w @polymarket/bot                     # builds, runs the migrations and starts the supervisor
 
 # The dashboard, in another terminal
-cp packages/dashboard/.env.example packages/dashboard/.env.local
+cp packages/dashboard/.env.example packages/dashboard/.env.local   # the database and the dashboard's login
 npm run dev -w @polymarket/dashboard
 ```
 
