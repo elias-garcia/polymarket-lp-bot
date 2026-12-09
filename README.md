@@ -114,3 +114,7 @@ Run them with `-w @polymarket/bot` or `-w @polymarket/dashboard`.
   <source media="(prefers-color-scheme: light)" srcset=".github/readme/history-light.png">
   <img src=".github/readme/history-light.png" alt="The History page: total rewards, all-time P&L and fills, and a list of daily reward payouts.">
 </picture>
+
+## License
+
+[MIT](LICENSE)
