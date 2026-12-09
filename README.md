@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/readme/cockpit-dark.png">
   <source media="(prefers-color-scheme: light)" srcset=".github/readme/cockpit-light.png">
-  <img src=".github/readme/cockpit-light.png" alt="The dashboard's Cockpit: today's rewards, P&L, fills and active markets, and the markets being quoted in two columns, each with the order book, the bot's bids on YES and NO, recent trades and the rewards earned today." width="840">
+  <img src=".github/readme/cockpit-light.png" alt="The dashboard's Cockpit: today's rewards, P&L, fills and active markets, and the markets being quoted in two columns, each with the order book, the bot's bids on YES and NO, recent trades and the rewards earned today.">
 </picture>
 
 A liquidity-rewards bot for [Polymarket](https://polymarket.com). It quotes both sides of the markets that pay the most in [liquidity rewards](https://docs.polymarket.com/developers/rewards/overview), earns those rewards for keeping orders inside the reward band, and exits any position it gets filled into before it turns into a directional bet. It comes with a dashboard to watch it and steer it.
@@ -20,7 +20,7 @@ It's a TypeScript monorepo with three packages: the bot, a Next.js dashboard and
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/readme/unwinding-dark.png">
   <source media="(prefers-color-scheme: light)" srcset=".github/readme/unwinding-light.png">
-  <img src=".github/readme/unwinding-light.png" alt="Two positions being unwound: for each, the time left before a forced exit, the position and its P&L for each way out, and the order book with the bot's sell order in it." width="840">
+  <img src=".github/readme/unwinding-light.png" alt="Two positions being unwound: for each, the time left before a forced exit, the position and its P&L for each way out, and the order book with the bot's sell order in it.">
 </picture>
 
 Paper mode runs the whole loop on live Polymarket data with simulated fills and no real orders.
@@ -28,7 +28,7 @@ Paper mode runs the whole loop on live Polymarket data with simulated fills and 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/readme/markets-dark.png">
   <source media="(prefers-color-scheme: light)" srcset=".github/readme/markets-light.png">
-  <img src=".github/readme/markets-light.png" alt="The Markets page: the reward scanner's candidates ranked by expected reward per day, with rate, competition, share and 24h volume; active markets highlighted, skipped ones greyed out." width="840">
+  <img src=".github/readme/markets-light.png" alt="The Markets page: the reward scanner's candidates ranked by expected reward per day, with rate, competition, share and 24h volume; active markets highlighted, skipped ones greyed out.">
 </picture>
 
 ## Architecture
@@ -44,7 +44,7 @@ The bot has 773 unit tests across 38 files.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/readme/orders-dark.png">
   <source media="(prefers-color-scheme: light)" srcset=".github/readme/orders-light.png">
-  <img src=".github/readme/orders-light.png" alt="The Orders page: today's placed, cancelled, filled and dumped orders, with market, side, price and size." width="840">
+  <img src=".github/readme/orders-light.png" alt="The Orders page: today's placed, cancelled, filled and dumped orders, with market, side, price and size.">
 </picture>
 
 ## Status
@@ -110,5 +110,5 @@ Run them with `-w @polymarket/bot` or `-w @polymarket/dashboard`.
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/readme/history-dark.png">
   <source media="(prefers-color-scheme: light)" srcset=".github/readme/history-light.png">
-  <img src=".github/readme/history-light.png" alt="The History page: total rewards, all-time P&L and fills, and a list of daily reward payouts." width="840">
+  <img src=".github/readme/history-light.png" alt="The History page: total rewards, all-time P&L and fills, and a list of daily reward payouts.">
 </picture>
