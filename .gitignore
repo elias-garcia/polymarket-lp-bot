@@ -4,7 +4,9 @@ node_modules
 .env
 *.tsbuildinfo
 dist
-packages/bot/logs.ndjson
-packages/bot/db-export.json
 .env*.local
+
+# Runtime data: logs and database exports
 *.log
+*.ndjson
+db-export.json
